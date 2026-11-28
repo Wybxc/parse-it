@@ -29,6 +29,7 @@ pub struct Middle {
     pub mod_name: syn::Ident,
     pub items: Vec<syn::Item>,
     pub lexers: Vec<LexerImpl>,
+    pub lint_warnings: TokenStream,
     pub debug: bool,
     pub longest_match: bool,
 }

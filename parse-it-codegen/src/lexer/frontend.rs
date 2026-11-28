@@ -5,9 +5,9 @@ use quote::{quote, quote_spanned};
 use syn::visit_mut::VisitMut;
 
 use crate::{
-    hash::HashMap,
+    hash::{HashMap, HashSet},
     lexer::middle::{Action, LexerImpl, Middle, Rule},
-    syntax::{Lexer, LexerMod, LexerPattern, LexerRule},
+    syntax::{Lexer, LexerMod, LexerPattern, LexerRule, LintLevel},
     utils::RewriteSelfVisitor,
 };
 
@@ -39,12 +39,42 @@ impl LexerMod {
             .map(|lexer| lexer.compile(&lexers, &ctx))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let lint_level = self
+            .config
+            .lint_overrides
+            .unreachable_lexer_rule
+            .unwrap_or(self.config.lints);
+        let mut lint_warnings = TokenStream::new();
+        if !matches!(lint_level, LintLevel::Allow) {
+            for lexer in &lexers {
+                let mut patterns = HashSet::default();
+                for rule in &lexer.rules {
+                    if patterns.insert(rule.pattern.value()) {
+                        continue;
+                    }
+                    let span = rule.pattern.span();
+                    let message = format!("an earlier rule of lexer `{}` already matches this pattern [unreachable_lexer_rule]", lexer.name);
+                    if matches!(lint_level, LintLevel::Deny) {
+                        return Err(syn::Error::new(span, message).to_compile_error());
+                    }
+                    lint_warnings.extend(quote_spanned! {span=>
+                        const _: () = {
+                            #[deprecated(note = #message)]
+                            const GRAMMAR_LINT: () = ();
+                            GRAMMAR_LINT
+                        };
+                    });
+                }
+            }
+        }
+
         let middle = Middle {
             attrs: self.attrs,
             crate_name,
             mod_name: self.mod_name,
             items: self.items,
             lexers,
+            lint_warnings,
             debug: self.config.debug,
             longest_match: self.config.longest_match,
         };

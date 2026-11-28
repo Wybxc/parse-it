@@ -90,6 +90,7 @@ pub struct LintOverrides {
     pub shadowed_alternative: Option<LintLevel>,
     pub unused_rule: Option<LintLevel>,
     pub unused_capture: Option<LintLevel>,
+    pub unreachable_lexer_rule: Option<LintLevel>,
 }
 
 impl LintOverrides {
@@ -116,6 +117,7 @@ impl LintOverrides {
                 "shadowed_alternative" => &mut self.shadowed_alternative,
                 "unused_rule" => &mut self.unused_rule,
                 "unused_capture" => &mut self.unused_capture,
+                "unreachable_lexer_rule" => &mut self.unreachable_lexer_rule,
                 _ => {
                     remaining.push(lint);
                     continue;
@@ -263,29 +265,40 @@ impl ParserMod {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
         let fragments = fragments::Fragments::load(content.parse()?)?;
-        let (mut items, raw_parsers, externals) = (|content: syn::parse::ParseStream| {
-            let mut parsers = Vec::new();
-            let mut items = Vec::new();
-            let mut externals = Vec::new();
-            while !content.is_empty() {
-                let fork = content.fork();
-                let attrs = fork.call(Attribute::parse_outer)?;
-                if fork.peek(Token![extern]) && fork.peek2(syn::Ident) {
-                    externals.push(External::parse(content, attrs)?);
-                } else if fork.parse::<syn::Visibility>().is_ok()
-                    && fork.parse::<syn::Ident>().is_ok()
-                    && (fork.peek(Token![->])
-                        || fork.peek(syn::token::Paren)
-                        || fork.peek(Token![<]))
-                {
-                    parsers.push(RawParser::parse(content)?);
-                } else {
-                    items.push(content.parse::<syn::Item>()?);
+        let mut items = Vec::new();
+        let mut raw_parsers = Vec::new();
+        let mut externals = Vec::new();
+        for chunk in fragments.chunks {
+            let source = chunk.source;
+            let parsed = (|content: syn::parse::ParseStream| {
+                while !content.is_empty() {
+                    let fork = content.fork();
+                    let attrs = fork.call(Attribute::parse_outer)?;
+                    if fork.peek(Token![extern]) && fork.peek2(syn::Ident) {
+                        externals.push(External::parse(content, attrs)?);
+                    } else if fork.parse::<syn::Visibility>().is_ok()
+                        && fork.parse::<syn::Ident>().is_ok()
+                        && (fork.peek(Token![->])
+                            || fork.peek(syn::token::Paren)
+                            || fork.peek(Token![<]))
+                    {
+                        let mut raw = RawParser::parse(content)?;
+                        raw.parser.origin = source
+                            .as_ref()
+                            .map(|source| source.origin(Some(&raw.parser.name)));
+                        raw_parsers.push(raw);
+                    } else {
+                        items.push(content.parse::<syn::Item>()?);
+                    }
                 }
-            }
-            Ok((items, parsers, externals))
-        })
-        .parse2(fragments.tokens)?;
+                Ok(())
+            })
+            .parse2(chunk.tokens);
+            parsed.map_err(|error| match &source {
+                Some(source) => source.origin(None).annotate(error),
+                None => error,
+            })?;
+        }
         let signatures = raw_parsers
             .iter()
             .filter_map(|raw| {
@@ -383,6 +396,20 @@ pub struct Parser {
     pub recovery: Option<Recovery>,
     pub label: Option<syn::LitStr>,
     pub lints: LintOverrides,
+    pub(crate) origin: Option<fragments::Origin>,
+}
+
+impl Parser {
+    pub(crate) fn contextualize(&self, error: syn::Error) -> syn::Error {
+        match &self.origin {
+            Some(origin) => origin.annotate(error),
+            None => error,
+        }
+    }
+
+    pub(crate) fn compile_error(&self, error: syn::Error) -> proc_macro2::TokenStream {
+        self.contextualize(error).to_compile_error()
+    }
 }
 
 type Signatures = HashMap<syn::Ident, CallSyntax>;
@@ -522,6 +549,7 @@ impl RawParser {
                 recovery,
                 label,
                 lints,
+                origin: None,
             },
             body: content.parse()?,
         })
@@ -535,7 +563,8 @@ impl RawParser {
             }
             Ok(rules)
         })
-        .parse2(self.body)?;
+        .parse2(self.body)
+        .map_err(|error| self.parser.contextualize(error))?;
         Ok(self.parser)
     }
 }
@@ -1235,6 +1264,21 @@ fn requires_comma_to_be_match_arm(expr: &syn::Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Mod, ParseIt};
+
+    #[test]
+    fn duplicate_lexer_patterns_have_a_named_lint() {
+        let input: ParseIt = syn::parse_quote! {
+            #[lexer]
+            #[deny(unreachable_lexer_rule)]
+            mod words { Word -> () { "a" => (), "a" => (), } }
+        };
+        let Mod::Lexer(lexer) = input.mods.into_iter().next().unwrap() else {
+            panic!("expected lexer module");
+        };
+        let error = lexer.compile().unwrap_err().to_string();
+        assert!(error.contains("earlier rule of lexer"));
+        assert!(error.contains("unreachable_lexer_rule"));
+    }
 
     #[test]
     fn lexer_options_use_the_same_validation_as_parser_options() {

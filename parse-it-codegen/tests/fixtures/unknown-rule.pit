@@ -1,0 +1,5 @@
+// Source locations are reported relative to the declaring crate.
+
+    pub Bad -> () {
+        Missing => (),
+    }

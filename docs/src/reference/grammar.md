@@ -194,24 +194,42 @@ recognition state order. Successful complete parses commit the selected
 effects. Failed complete parses roll them back. Checking preserves changes
 needed during recognition and rolls back its session when it finishes.
 
+A fragment's grammar diagnostics can identify its file and enclosing rule
+declaration. Rust type errors still use the expansion site. Include paths
+are relative to the consuming crate.
+
+For compiled rules shared across crates, pass a function path to
+`extern parser`. The function takes the same lexer-specific session as the
+caller. It can delegate to a compatible `ParseIt::parse_stream` entry and
+convert the error to a `Failure`. For source-level sharing, a library can
+export a `macro_rules!` wrapper that accepts additional DSL tokens and invokes
+`parse_it!` on the combined grammar. Both sets of rules then participate in
+the same static analysis.
+
 ## Static analysis and automatic optimization
 
 The compiler computes rule facts for productivity, zero-width matches and
 opaque operations. It rejects unbounded repetition when it can prove the
 operand succeeds at end of input without consuming a token. Unknown cases
-keep the runtime progress check. Finite repetition permits empty matches.
+keep the runtime progress check. Finite repetition permits consecutive empty
+matches up to `ResourceLimits::max_empty_iterations`.
 
 Alternatives with distinct required literal heads can dispatch directly on
 the first token. The generated recognizer preserves the grammar's choice
 order, cuts and expected tokens. Repeated calls without opaque effects can
 reuse a strict mismatch at the same input position and rule depth. Failure
-tables never hold output values. Set `#[parse_it(optimize = false)]` to
-disable these two automatic optimizations.
+tables never hold output values. Check-only tables can also replay a
+successful cursor and its diagnostic hints. Each entrypoint creates its own
+tables for the supplied context. Mutable environments keep this automatic
+caching disabled. Set `#[parse_it(optimize = false)]` to disable automatic
+dispatch and memoization.
 
 The grammar lints `shadowed_alternative`, `unused_rule`, and `unused_capture`
 can be configured with `#[allow(...)]`, `#[warn(...)]`, or `#[deny(...)]` on
 the module or rule. An unused private rule is diagnosed when the module
-defines public entries and none can reach that rule.
+defines public entries and none can reach that rule. On lexer modules,
+`unreachable_lexer_rule` detects a pattern already matched by an earlier
+rule in the same lexer.
 
 ## Lossless syntax trees
 

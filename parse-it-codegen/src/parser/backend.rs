@@ -106,9 +106,8 @@ impl Grammar {
                 };
                 quote! { #emit: #runtime::memo::#table<#output>, #check: #runtime::memo::#table<()>, }
             } else {
-                let (emit_cache, check_cache) = rule.memo_failures;
-                let emit = emit_cache.then(|| quote!(#emit: #runtime::memo::FailureMemo,));
-                let check = check_cache.then(|| quote!(#check: #runtime::memo::FailureMemo,));
+                let emit = rule.memo.emit_failures.then(|| quote!(#emit: #runtime::memo::FailureMemo,));
+                let check = rule.memo.check_results.then(|| quote!(#check: #runtime::memo::CheckMemo,));
                 quote!(#emit #check)
             }
         });
@@ -506,12 +505,12 @@ impl Rule {
         } else {
             quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
         };
-        let memo_failures = if checking {
-            self.memo_failures.1
+        let memoize = if checking {
+            self.memo.check_results
         } else {
-            self.memo_failures.0
+            self.memo.emit_failures
         };
-        let parse = if memo_failures {
+        let parse = if memoize {
             let table = memo_field(self.id, checking);
             quote!(#memos.#table.parse(#state, |#state| #parse))
         } else {

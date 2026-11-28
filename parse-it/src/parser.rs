@@ -110,13 +110,15 @@ impl Checkpoint {
     }
 }
 
-/// Bounds on recursive parser calls and consecutive zero-width lexer tokens.
+/// Bounds on recursive parsing and work that does not advance the input.
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceLimits {
     /// Maximum number of active rule invocations.
     pub max_rule_depth: usize,
     /// Maximum number of consecutive virtual tokens at one source offset.
     pub max_virtual_tokens: usize,
+    /// Maximum consecutive empty successes of a bounded repetition.
+    pub max_empty_iterations: usize,
     /// Maximum number of zero-width repairs committed in one parse.
     pub max_insertions: usize,
 }
@@ -126,6 +128,7 @@ impl Default for ResourceLimits {
         Self {
             max_rule_depth: 128,
             max_virtual_tokens: 1024,
+            max_empty_iterations: 1024,
             max_insertions: 64,
         }
     }
@@ -985,23 +988,32 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             )));
         }
         let mut count = 0;
+        let mut empty_run = 0;
         while maximum.is_none_or(|max| count < max) {
             let mut fork = self.fork();
             match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
-                Ok(value)
-                    if maximum.is_some()
-                        || fork.position.index > self.position.index
-                        || fork.repair_snapshot() != self.repair_snapshot() =>
-                {
+                Ok(value) => {
+                    let progressed = fork.position.index > self.position.index
+                        || fork.repair_snapshot() != self.repair_snapshot();
+                    if progressed {
+                        empty_run = 0;
+                    } else if maximum.is_none() {
+                        return Err(Failure::Fatal(Error::no_progress(Span::empty(
+                            self.offset(),
+                        ))));
+                    } else {
+                        empty_run += 1;
+                        if empty_run > self.limits.max_empty_iterations {
+                            return Err(Failure::Fatal(Error::resource(
+                                Span::empty(self.offset()),
+                                "bounded repetition exceeded the consecutive empty match limit",
+                            )));
+                        }
+                    }
                     self.cut |= fork.cut;
                     self.commit_from(fork);
                     push(&mut output, value);
                     count += 1;
-                }
-                Ok(_) => {
-                    return Err(Failure::Fatal(Error::no_progress(Span::empty(
-                        self.offset(),
-                    ))))
                 }
                 Err(Failure::Mismatch(error)) if count >= minimum => {
                     self.effects.retry_repetition |= error.has_recovery_point();

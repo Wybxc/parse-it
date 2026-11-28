@@ -490,6 +490,50 @@ mod tests {
     }
 
     #[test]
+    fn sampled_grammars_keep_flat_captures_after_grouping_and_silent_insertions() {
+        use proc_macro2::{Span, TokenStream};
+        use quote::quote;
+
+        fn compile(body: TokenStream) -> Grammar {
+            let Program { mut mods } = syn::parse2(quote! {
+                #[parser]
+                mod sampled {
+                    type Lexer = parse_it::CharLexer;
+                    pub Entry -> (char, char, char) { #body end => self, }
+                }
+            })
+            .unwrap();
+            let Mod::Parser(parser) = mods.pop().unwrap() else {
+                panic!("parser fixture");
+            };
+            parser.compile().expect("valid grammar")
+        }
+
+        let alphabet = ['a', 'b', 'c', 'é', '日', '🙂'];
+        let mut seed = 2718_u64;
+        for _ in 0..128 {
+            let values = std::array::from_fn::<_, 3, _>(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                alphabet[(seed >> 32) as usize % alphabet.len()]
+            });
+            let [a, b, c] = values.map(|ch| syn::LitChar::new(ch, Span::call_site()));
+            let flat = compile(quote! { @#a @#b @#c });
+            let nested = compile(quote! { @((#a #b) #c) });
+            let silent = compile(quote! { @#a ~('!' '?') @#b @#c });
+            let input: String = values.into_iter().collect();
+            let noisy = format!("{}!?{}{}", values[0], values[1], values[2]);
+            let expected = Value::Tuple(values.into_iter().map(Value::Character).collect());
+            for (grammar, source) in [(flat, &input), (nested, &input), (silent, &noisy)] {
+                assert_eq!(
+                    Interpreter::prefix(&grammar, "Entry", source),
+                    Ok((expected.clone(), source.len()))
+                );
+                assert!(grammar.expand().is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn interpreter_and_generated_rust_agree_on_short_inputs() {
         fn walk(prefix: &mut String, depth: usize, compare: &mut impl FnMut(&str)) {
             compare(prefix);

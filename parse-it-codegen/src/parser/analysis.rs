@@ -101,11 +101,10 @@ impl ParserMod {
             .enumerate()
             .find(|(index, _)| analysis.productive(RuleId(*index)) == Approximation::Impossible)
         {
-            return Err(syn::Error::new(
+            return Err(parser.compile_error(syn::Error::new(
                 parser.name.span(),
                 format!("parser `{}` has no nonrecursive base case", parser.name),
-            )
-            .to_compile_error());
+            )));
         }
 
         Ok(RecursionAnalysis { recursive, groups })
@@ -610,6 +609,25 @@ mod tests {
             .compile()
             .expect("allowed lints should generate a parser");
         assert!(middle.lint_warnings.is_empty());
+    }
+
+    #[test]
+    fn fragment_errors_report_the_authored_rule_location() {
+        let error = grammar(
+            TokenStream::new(),
+            quote! {
+                include!("tests/fixtures/unknown-rule.pit");
+            },
+        )
+        .compile()
+        .err()
+        .expect("missing referenced rule")
+        .to_string();
+        assert!(
+            error.contains("tests/fixtures/unknown-rule.pit:3:9"),
+            "{error}"
+        );
+        assert!(error.contains("Parser `Missing` not found"), "{error}");
     }
 
     #[test]

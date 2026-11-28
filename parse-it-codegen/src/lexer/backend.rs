@@ -31,11 +31,13 @@ impl Middle {
         let mod_name = self.mod_name;
         let attrs = self.attrs;
         let items = self.items;
+        let warnings = self.lint_warnings;
         Ok(quote! {
             #[allow(non_snake_case)]
             #(#attrs)*
             mod #mod_name {
                 #(#items)*
+                #warnings
                 #result
             }
         })

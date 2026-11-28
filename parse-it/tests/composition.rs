@@ -32,6 +32,8 @@ parse_it! {
             n:Length ':' items:Elements(n) => items,
         }
 
+        pub EmptyItems(size: usize) -> () { empty{size} => (), }
+
         pub Elements(size: usize) -> Vec<char> {
             @'a'{size} => self,
         }
@@ -75,6 +77,7 @@ parse_it! {
         type Lexer = parse_it::CharLexer;
 
         extern parser Pair -> char = super::pair;
+        extern parser MaybeEmpty = super::no_progress;
         #[consumes_input]
         extern parser Lying = super::no_progress;
 
@@ -84,6 +87,7 @@ parse_it! {
         }
 
         pub Bad -> () { Lying => self, }
+        pub Stuck -> () { ~MaybeEmpty* => (), }
     }
 }
 
@@ -153,4 +157,22 @@ fn templates_are_instantiated_with_inferred_or_explicit_types() {
         vec!['a', 'b', 'b']
     );
     assert!(templates::RightRecursive::default().check("abb").is_ok());
+}
+
+#[test]
+fn empty_dynamic_repetition_is_bounded_and_unknown_progress_is_checked() {
+    let parser = counted::EmptyItems::default();
+    parser.parse("", 2).unwrap();
+    assert_eq!(
+        parser.parse("", usize::MAX).unwrap_err().kind(),
+        parse_it::ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        parser.check("", usize::MAX).unwrap_err().kind(),
+        parse_it::ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        external::Stuck::default().parse("").unwrap_err().kind(),
+        parse_it::ErrorKind::NoProgress
+    );
 }

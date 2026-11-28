@@ -159,8 +159,8 @@ impl<'a> Analysis<'a> {
         self.call_counts[id.0]
     }
 
-    pub(super) fn check_repetitions(&self) -> syn::Result<()> {
-        for rule in self.rules {
+    pub(super) fn check_repetitions(&self) -> Result<(), (RuleId, syn::Error)> {
+        for (index, rule) in self.rules.iter().enumerate() {
             let mut invalid = None;
             rule.walk(&mut |node| {
                 let operand = match &node.kind {
@@ -178,8 +178,9 @@ impl<'a> Analysis<'a> {
                 }
             });
             if let Some(span) = invalid {
-                return Err(syn::Error::new(span,
-                    "an unbounded repetition operand can succeed without consuming tokens at end of input"));
+                let error = syn::Error::new(span,
+                    "an unbounded repetition operand can succeed without consuming tokens at end of input");
+                return Err((RuleId(index), error));
             }
         }
         Ok(())

@@ -65,12 +65,18 @@ pub(super) struct Rule {
     pub(super) left_recursive: bool,
     pub(super) recursion_group: Option<(usize, usize)>,
     pub(super) iterative_prefix: usize,
-    pub(super) memo_failures: (bool, bool),
+    pub(super) memo: MemoPolicy,
     pub(super) recovery: Option<Recovery>,
     pub(super) label: Option<syn::LitStr>,
     pub(super) vis: syn::Visibility,
     pub(super) output: syn::Type,
     pub(super) parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MemoPolicy {
+    pub(super) emit_failures: bool,
+    pub(super) check_results: bool,
 }
 
 pub(super) struct Node {

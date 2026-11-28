@@ -87,7 +87,7 @@ impl FailureMemo {
         state: &mut ParserState<'src, L, E>,
         parse: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        if state.is_recovering() {
+        if E::TRANSACTIONAL || state.is_recovering() {
             return parse(state);
         }
         let key = state.memo_position();
@@ -99,6 +99,68 @@ impl FailureMemo {
             self.failures.borrow_mut().insert(key, error.clone());
         }
         result
+    }
+}
+
+/// Memoizes matches and mismatches in effect-free check mode.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CheckMemo {
+    entries: RefCell<FxHashMap<(Checkpoint, usize), CheckEntry>>,
+}
+
+#[derive(Clone)]
+enum CheckEntry {
+    Match {
+        end: Checkpoint,
+        effects: ParseEffects,
+    },
+    Mismatch(Error),
+}
+
+impl CheckMemo {
+    pub fn parse<'src, L: LexIt, E: Environment>(
+        &self,
+        state: &mut ParserState<'src, L, E>,
+        check: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        if E::TRANSACTIONAL || state.is_recovering() {
+            return check(state);
+        }
+        let key = state.memo_position();
+        if let Some(result) = self.entries.borrow().get(&key).cloned() {
+            return match result {
+                CheckEntry::Match { end, effects } => {
+                    state.apply(end, effects);
+                    Ok(())
+                }
+                CheckEntry::Mismatch(error) => Err(Failure::Mismatch(error)),
+            };
+        }
+        let mut fork = state.fork();
+        match check(&mut fork) {
+            Ok(()) => {
+                let end = fork.cursor();
+                let effects = fork.take_effects();
+                self.entries.borrow_mut().insert(
+                    key,
+                    CheckEntry::Match {
+                        end,
+                        effects: effects.clone(),
+                    },
+                );
+                state.apply(end, effects);
+                Ok(())
+            }
+            Err(failure) => {
+                if let Failure::Mismatch(error) = &failure {
+                    self.entries
+                        .borrow_mut()
+                        .insert(key, CheckEntry::Mismatch(error.clone()));
+                }
+                Err(failure)
+            }
+        }
     }
 }
 
@@ -246,6 +308,29 @@ mod tests {
     use crate::CharLexer;
 
     use super::*;
+
+    #[test]
+    fn check_tables_replay_the_position_and_diagnostic_hints() {
+        let table = CheckMemo::default();
+        let calls = Cell::new(0);
+        let input = ParserState::<CharLexer>::new("é!");
+        let check = |state: &mut ParserState<'_, CharLexer>| {
+            calls.set(calls.get() + 1);
+            state.parse_char('é')?;
+            let hint = state.parse_char('x').unwrap_err();
+            state.finish_growth(Failure::Mismatch(hint))
+        };
+        let mut first = input.fork();
+        let mut second = input.fork();
+        table.parse(&mut first, check).unwrap();
+        table.parse(&mut second, check).unwrap();
+        assert_eq!(first.cursor(), second.cursor());
+        assert_eq!(
+            first.require_end().unwrap_err(),
+            second.require_end().unwrap_err()
+        );
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn failure_tables_reuse_mismatches_only_in_the_same_session() {

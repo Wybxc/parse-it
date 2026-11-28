@@ -199,6 +199,7 @@ impl Engine {
                     recovery: None,
                     label: None,
                     lints: Default::default(),
+                    origin: parser.origin.clone(),
                 });
                 Atom::NonTerminal(helper)
             };

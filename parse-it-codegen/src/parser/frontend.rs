@@ -13,8 +13,8 @@ use crate::{
 use super::{
     capture::{bindings_of, CaptureShape, References},
     core::{
-        Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, Node, Rule, RuleId,
-        Terminal,
+        Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, MemoPolicy, Node, Rule,
+        RuleId, Terminal,
     },
     summary::Analysis,
 };
@@ -54,18 +54,16 @@ impl ParserMod {
         let mut names = HashMap::default();
         for (i, rule) in self.parsers.iter().enumerate() {
             if names.insert(rule.name.clone(), RuleId(i)).is_some() {
-                return Err(syn::Error::new(
+                return Err(rule.compile_error(syn::Error::new(
                     rule.name.span(),
                     format!("duplicate parser `{}`", rule.name),
-                )
-                .into_compile_error());
+                )));
             }
             if rule.rules.is_empty() {
-                return Err(syn::Error::new(
+                return Err(rule.compile_error(syn::Error::new(
                     rule.name.span(),
                     "parser must have at least one rule",
-                )
-                .into_compile_error());
+                )));
             }
         }
         let mut externals = HashMap::default();
@@ -99,7 +97,7 @@ impl ParserMod {
             for alt in &rule.rules {
                 let body = builder
                     .production(&alt.production, Demand::Natural)
-                    .map_err(syn::Error::into_compile_error)?;
+                    .map_err(|error| rule.compile_error(error))?;
                 let mut action = alt.action.clone();
                 let mut predicate = alt.predicate.clone();
                 let mut rewrite = RewriteSelfVisitor::new(builder.parse_macros.clone());
@@ -117,9 +115,9 @@ impl ParserMod {
                         recognition_uses.visit_expr(&action);
                     }
                     if recognition_uses.contains_name("state") {
-                        return Err(syn::Error::new(alt.action.span(),
+                        return Err(rule.compile_error(syn::Error::new(alt.action.span(),
                             "construction state cannot drive recognition; declare a RecognitionState",
-                        ).into_compile_error());
+                        )));
                     }
                 }
                 let mut references = References::default();
@@ -144,7 +142,7 @@ impl ParserMod {
             rules.push(
                 builder
                     .choice(branches, rule.name.span())
-                    .map_err(syn::Error::into_compile_error)?,
+                    .map_err(|error| rule.compile_error(error))?,
             );
         }
 
@@ -154,7 +152,7 @@ impl ParserMod {
         let recursion = self.left_recursive_rules(&analysis)?;
         analysis
             .check_repetitions()
-            .map_err(syn::Error::into_compile_error)?;
+            .map_err(|(id, error)| self.parsers[id.0].compile_error(error))?;
         let auto_memo = self.config.optimize && !self.config.debug && !environment.transactional();
         let memo_policies = self
             .parsers
@@ -167,10 +165,10 @@ impl ParserMod {
                     && analysis.call_count(id) > 1
                     && rule.parameters.is_empty();
                 let effects = analysis.effects(id);
-                (
-                    eligible && !effects.opaque_emit,
-                    eligible && !effects.opaque_check,
-                )
+                MemoPolicy {
+                    emit_failures: eligible && !effects.opaque_emit,
+                    check_results: eligible && !effects.opaque_check,
+                }
             })
             .collect::<Vec<_>>();
         let mut membership = vec![None; rules.len()];
@@ -205,7 +203,7 @@ impl ParserMod {
                     left_recursive,
                     recursion_group,
                     iterative_prefix,
-                    memo_failures: memo_policies[id.0],
+                    memo: memo_policies[id.0],
                     name: rule.name,
                     body,
                     recovery: rule.recovery,
