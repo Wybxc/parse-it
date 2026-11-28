@@ -33,6 +33,23 @@ impl fmt::Display for Expected {
     }
 }
 
+/// A repair applied before continuing from a syntax error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repair {
+    /// A missing terminal was accepted without consuming real input.
+    Insert {
+        /// An empty source span at the insertion point.
+        at: Span,
+        /// The terminal that was inserted.
+        expected: Expected,
+    },
+    /// A region was discarded to reach a synchronization token or EOF.
+    Synchronize {
+        /// The discarded byte range.
+        skipped: Span,
+    },
+}
+
 /// Why parsing failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -62,7 +79,7 @@ pub struct Error {
     pub span: Span,
     kind: ErrorKind,
     expected: Vec<Expected>,
-    skipped: Option<Span>,
+    repair: Option<Box<Repair>>,
     lexical: Option<Box<LexError>>,
     detail: Option<Box<str>>,
     recovery_available: bool,
@@ -133,9 +150,17 @@ impl Error {
         }
     }
 
-    /// Get the source range discarded by a successful recovery, if any.
+    /// The repair applied to this diagnostic, if any.
+    pub fn repair(&self) -> Option<&Repair> {
+        self.repair.as_deref()
+    }
+
+    /// Get the source range discarded by synchronization, if any.
     pub fn skipped(&self) -> Option<Span> {
-        self.skipped
+        match self.repair() {
+            Some(Repair::Synchronize { skipped }) => Some(*skipped),
+            _ => None,
+        }
     }
 
     pub(super) fn has_recovery_point(&self) -> bool {
@@ -162,15 +187,15 @@ impl Error {
             span,
             kind,
             expected: expected.into_iter().collect(),
-            skipped: None,
+            repair: None,
             lexical: None,
             detail: None,
             recovery_available: false,
         }
     }
 
-    pub(super) fn with_skipped(mut self, span: Span) -> Self {
-        self.skipped = Some(span);
+    pub(super) fn with_repair(mut self, repair: Repair) -> Self {
+        self.repair = Some(Box::new(repair));
         self
     }
 

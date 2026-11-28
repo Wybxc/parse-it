@@ -67,7 +67,7 @@ pub fn left_rec<'src, L: LexIt, T: Clone>(
     .map_err(Failure::into_error)
 }
 
-type Key = (Checkpoint, bool);
+type Key = (Checkpoint, bool, usize);
 
 /// The typed seed and final-result table of a recursive rule.
 #[doc(hidden)]
@@ -107,7 +107,11 @@ impl<T: Clone> ParserMemo<T> {
         mut parser: impl FnMut(&mut ParserState<'src, L>) -> Result<T, Failure>,
         recover: impl FnOnce(&mut ParserState<'src, L>, Failure) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let key = (state.cursor(), state.is_recovering());
+        let key = (
+            state.cursor(),
+            state.is_recovering(),
+            state.repair_snapshot(),
+        );
         if let Some(entry) = self.entries.borrow().get(&key).cloned() {
             return match entry {
                 MemoEntry::Evaluating => Err(state.error().into()),

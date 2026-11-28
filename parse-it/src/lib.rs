@@ -62,7 +62,7 @@ pub use crate::{
     memo::{left_rec, memorize, Memo},
     parser::{
         Checkpoint, Error, ErrorKind, Expected, Failure, IntoDiagnostic, ParseReport, ParserState,
-        Prefix, ResourceLimits, Spanned, TokenIndex,
+        Prefix, Repair, ResourceLimits, Spanned, TokenIndex,
     },
 };
 
@@ -127,6 +127,14 @@ pub trait ParseIt {
         let output = self.parse_stream(&mut state)?;
         state.require_end()?;
         Ok(output)
+    }
+
+    /// Recognize a complete token stream.
+    ///
+    /// Generated parsers skip actions used only to construct the output.
+    /// Predicates and fallible actions still run where they affect recognition.
+    fn check(&self, input: &str) -> Result<(), Error> {
+        self.parse(input).map(|_| ())
     }
 
     /// An alias for [`Self::parse`].

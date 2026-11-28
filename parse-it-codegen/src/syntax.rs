@@ -257,6 +257,7 @@ impl syn::parse::Parse for Parser {
 pub struct Recovery {
     pub until: Vec<syn::LitStr>,
     pub before: Vec<syn::LitStr>,
+    pub balanced: Vec<(syn::LitStr, syn::LitStr)>,
     pub fallback: syn::Expr,
 }
 
@@ -265,7 +266,26 @@ impl Recovery {
         let mut until = None;
         let mut before = None;
         let mut fallback = None;
+        let mut balanced = Vec::new();
         attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("balanced") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let open = synchronization_literal(content.parse()?)?;
+                content.parse::<Token![,]>()?;
+                let close = synchronization_literal(content.parse()?)?;
+                if !content.is_empty() {
+                    return Err(content.error("balanced requires an opening and closing token"));
+                }
+                if balanced
+                    .iter()
+                    .any(|(old, _): &(syn::LitStr, syn::LitStr)| old.value() == open.value())
+                {
+                    return Err(meta.error("an opening token can have only one closing token"));
+                }
+                balanced.push((open, close));
+                return Ok(());
+            }
             let target = if meta.path.is_ident("until") {
                 &mut until
             } else if meta.path.is_ident("before") {
@@ -277,7 +297,9 @@ impl Recovery {
                 fallback = Some(meta.value()?.parse()?);
                 return Ok(());
             } else {
-                return Err(meta.error("expected until(...), before(...), or with = expression"));
+                return Err(meta.error(
+                    "expected until(...), before(...), balanced(...), or with = expression",
+                ));
             };
             if target.is_some() {
                 return Err(meta.error("duplicate synchronization list"));
@@ -289,21 +311,12 @@ impl Recovery {
             if literals.is_empty() {
                 return Err(content.error("expected at least one synchronization token"));
             }
-            let mut tokens = Vec::new();
-            for literal in literals {
-                let token = match literal {
-                    syn::Lit::Char(ch) => syn::LitStr::new(&ch.value().to_string(), ch.span()),
-                    syn::Lit::Str(text) if !text.value().is_empty() => text,
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            other,
-                            "expected a character or nonempty string literal",
-                        ))
-                    }
-                };
-                tokens.push(token);
-            }
-            *target = Some(tokens);
+            *target = Some(
+                literals
+                    .into_iter()
+                    .map(synchronization_literal)
+                    .collect::<syn::Result<_>>()?,
+            );
             Ok(())
         })?;
         if until.is_none() && before.is_none() {
@@ -315,9 +328,21 @@ impl Recovery {
         Ok(Self {
             until: until.unwrap_or_default(),
             before: before.unwrap_or_default(),
+            balanced,
             fallback: fallback
                 .ok_or_else(|| syn::Error::new_spanned(&attr, "missing with = expression"))?,
         })
+    }
+}
+
+fn synchronization_literal(literal: syn::Lit) -> syn::Result<syn::LitStr> {
+    match literal {
+        syn::Lit::Char(ch) => Ok(syn::LitStr::new(&ch.value().to_string(), ch.span())),
+        syn::Lit::Str(text) if !text.value().is_empty() => Ok(text),
+        other => Err(syn::Error::new_spanned(
+            other,
+            "expected a character or nonempty string literal",
+        )),
     }
 }
 
@@ -506,6 +531,7 @@ pub enum Atom {
     Empty(proc_macro2::Span),
     End(proc_macro2::Span),
     Cut(proc_macro2::Span),
+    Expect(syn::Lit),
     SpanCapture(Box<Production>, bool, proc_macro2::Span),
     Bounded(Box<Atom>, Box<syn::Expr>, Option<Box<syn::Expr>>),
     Terminal(syn::Lit),
@@ -554,6 +580,13 @@ impl syn::parse::Parse for Atom {
         } else if lookahead.peek(syn::Ident) {
             let peek = input.fork();
             let ident = peek.parse::<syn::Ident>()?;
+            if ident == "Expect" && peek.peek(Token![<]) {
+                input.advance_to(&peek);
+                input.parse::<Token![<]>()?;
+                let literal = input.parse()?;
+                input.parse::<Token![>]>()?;
+                return Ok(Atom::Expect(literal));
+            }
             if (ident == "Spanned" || ident == "Lexeme") && peek.peek(Token![<]) {
                 input.advance_to(&peek);
                 input.parse::<Token![<]>()?;

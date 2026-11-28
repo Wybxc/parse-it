@@ -351,6 +351,7 @@ impl Atom {
                 text.len() == ch.value().len_utf8() && text.starts_with(ch.value())
             }
             (Self::NonTerminal(a), Self::NonTerminal(b)) => a == b,
+            (Self::Expect(a), Self::Expect(b)) => a == b,
             (Self::PatTerminal(a), Self::PatTerminal(b)) => a == b,
             (Self::TypePterminal(a), Self::TypePterminal(b)) => a == b,
             (Self::Sub(a), Self::Sub(b)) | (Self::SpanCapture(a, ..), Self::SpanCapture(b, ..)) => {

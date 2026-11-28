@@ -54,3 +54,32 @@ A match with no input events has an empty span at its starting byte boundary.
 
 Semantic actions participate in speculative parsing. Keep their effect on
 recognition confined to explicit predicates and fallible actions.
+
+## Checking and recursive expressions
+
+Use `ParseIt::check` to recognize a full input without constructing its AST.
+The generated specialization omits ordinary actions when the value they
+produce does not participate in a later recognition operation. Predicates
+and fallible actions still run where required.
+
+A direct left-recursive prefix with required terminal suffixes can be
+evaluated as a loop. Recursive alternatives must all precede the seeds.
+Their own actions must be ordinary constructions. Each suffix starts with
+a terminal and cannot call the current rule directly. The compiler keeps
+suffix choices in source order and moves the accumulator into an action
+only after matching its entire suffix. This preserves recognition and
+semantic values for ordinary actions whose results depend on their inputs.
+More general recursive shapes still use typed seed growth.
+
+## Explicit recovery
+
+`Expect<')'>` matches the closing token in strict mode. In a recovering
+parse it can record a synthetic insertion without consuming the next token.
+A recovery site can insert at most once per token position, and the session
+also has an insertion limit. Repetition treats such an insertion as
+progress only when it actually changes the selected repair history.
+
+Use `balanced('(', ')')` inside `#[recover(...)]` to skip over nested pairs
+while looking for a synchronizer. The scanner leaves an enclosing
+`before(...)` token for the caller. A report's `Error::repair` identifies
+an insertion or synchronization.

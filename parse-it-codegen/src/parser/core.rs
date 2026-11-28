@@ -24,6 +24,7 @@ pub(super) struct Rule {
     pub(super) name: syn::Ident,
     pub(super) body: Node,
     pub(super) left_recursive: bool,
+    pub(super) iterative_prefix: usize,
     pub(super) recovery: Option<Recovery>,
     pub(super) vis: syn::Visibility,
     pub(super) output: syn::Type,
@@ -51,6 +52,104 @@ impl Node {
         }
         Self::new(Kind::Sequence(parts), shape, span)
     }
+
+    pub(super) fn iterative_prefix(&self, rule: RuleId) -> usize {
+        let Kind::Choice { branches, .. } = &self.kind else {
+            return 0;
+        };
+        let prefix = branches
+            .iter()
+            .take_while(|branch| branch.iterative_suffix(rule).is_some())
+            .count();
+        if prefix == 0
+            || prefix == branches.len()
+            || branches[prefix..]
+                .iter()
+                .any(|branch| branch.may_call_at_start(rule))
+        {
+            return 0;
+        }
+        prefix
+    }
+
+    pub(super) fn iterative_suffix(&self, rule: RuleId) -> Option<(&Construction, &[Node])> {
+        let Kind::Construct(construction) = &self.kind else {
+            return None;
+        };
+        let Kind::Sequence(parts) = &construction.body.kind else {
+            return None;
+        };
+        let (head, suffix) = parts.split_first()?;
+        let head_call = match &head.kind {
+            Kind::Bind(body) => &body.kind,
+            kind => kind,
+        };
+        if !matches!(head_call, Kind::Call(id) if *id == rule)
+            || head.captures.len() != 1
+            || construction.predicate.is_some()
+            || construction.fallible
+            || !suffix
+                .first()
+                .is_some_and(|part| matches!(part.kind, Kind::Terminal(_)))
+            || suffix.iter().any(|part| part.calls(rule))
+        {
+            return None;
+        }
+        Some((construction, suffix))
+    }
+
+    fn calls(&self, searched: RuleId) -> bool {
+        match &self.kind {
+            Kind::Call(rule) => *rule == searched,
+            Kind::Sequence(parts)
+            | Kind::Choice {
+                branches: parts, ..
+            } => parts.iter().any(|node| node.calls(searched)),
+            Kind::Repeat { body, .. }
+            | Kind::Lookahead { body, .. }
+            | Kind::WithSpan { body, .. }
+            | Kind::Bind(body) => body.calls(searched),
+            Kind::Construct(action) => action.body.calls(searched),
+            _ => false,
+        }
+    }
+
+    fn may_call_at_start(&self, searched: RuleId) -> bool {
+        match &self.kind {
+            Kind::Call(rule) => *rule == searched,
+            Kind::Sequence(parts) => {
+                for part in parts {
+                    if part.may_call_at_start(searched) {
+                        return true;
+                    }
+                    if part.requires_token() {
+                        break;
+                    }
+                }
+                false
+            }
+            Kind::Choice { branches, .. } => branches
+                .iter()
+                .any(|branch| branch.may_call_at_start(searched)),
+            Kind::Repeat { body, .. }
+            | Kind::Lookahead { body, .. }
+            | Kind::WithSpan { body, .. }
+            | Kind::Bind(body) => body.may_call_at_start(searched),
+            Kind::Construct(action) => action.body.may_call_at_start(searched),
+            _ => false,
+        }
+    }
+
+    fn requires_token(&self) -> bool {
+        match &self.kind {
+            Kind::Terminal(_) => true,
+            Kind::Sequence(parts) => parts.iter().any(Self::requires_token),
+            Kind::Choice { branches, .. } => branches.iter().all(Self::requires_token),
+            Kind::Bind(body) | Kind::WithSpan { body, .. } => body.requires_token(),
+            Kind::Construct(action) => action.body.requires_token(),
+            _ => false,
+        }
+    }
 }
 
 pub(super) enum Terminal {
@@ -75,6 +174,7 @@ pub(super) enum Kind {
     Empty,
     End,
     Cut,
+    Expect { site: u32, terminal: Terminal },
     Terminal(Terminal),
     Call(RuleId),
     Sequence(Vec<Node>),

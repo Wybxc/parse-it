@@ -21,6 +21,19 @@ parse_it! {
 
         pub Single -> Option<char> { Statement => self, }
 
+        pub Balanced -> Vec<bool> { '[' BalancedStatement* ']' => self, }
+
+        #[recover(until(';'), before(']'), balanced('(', ')'), balanced('[', ']'), with = false)]
+        BalancedStatement -> bool {
+            'f' '(' 'a' ')' ';' => true,
+            'b' ';' => true,
+        }
+
+        pub Call -> () { 'f' '(' 'a' Expect<')'> ';' end => (), }
+
+        pub InsertOncePerSite -> () { 'x' Expect<')'> Expect<';'>* '!' end => (), }
+
+
         pub LocallyStrict -> &'static str { value:Alternative Terminator => value, }
 
         #[recover(until(';'), with = ())]
@@ -175,4 +188,46 @@ fn cut_preserves_nested_choice_and_is_scoped_to_lookahead() {
         &[Expected::Char('a'), Expected::Char('b')]
     );
     assert!(grammar::SpeculativeCut::default().parse("lc").is_ok());
+}
+
+#[test]
+fn synchronization_respects_nested_and_enclosing_delimiters() {
+    let parser = grammar::Balanced::default();
+    let input = "[f(?;);b;]";
+    let report = parser.parse_recovering(input);
+    assert_eq!(report.output, Some(vec![false, true]));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].found(input), Some("?"));
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 1, end: 7 }));
+
+    let report = parser.parse_recovering("[f(?]");
+    assert_eq!(report.output, Some(vec![false]));
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 1, end: 4 }));
+}
+
+#[test]
+fn explicit_expect_inserts_a_missing_terminal_without_consuming_the_next_token() {
+    use parse_it::{Expected, Repair};
+
+    let parser = grammar::Call::default();
+    assert!(parser.parse("f(a;").is_err());
+    assert!(parser.check("f(a;").is_err());
+    let report = parser.parse_recovering("f(a;");
+    assert_eq!(report.output, Some(()));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(
+        report.errors[0].repair(),
+        Some(&Repair::Insert {
+            at: Span::empty(3),
+            expected: Expected::Char(')')
+        })
+    );
+}
+
+#[test]
+fn a_zero_width_repair_cannot_repeat_at_the_same_site() {
+    let report = grammar::InsertOncePerSite::default().parse_recovering("x!");
+    assert_eq!(report.output, Some(()));
+    assert_eq!(report.errors.len(), 2);
+    assert!(report.errors.iter().all(|error| error.skipped().is_none()));
 }

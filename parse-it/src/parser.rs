@@ -6,7 +6,7 @@ mod error;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use self::buffer::{Entry, TokenBuffer};
-pub use self::error::{Error, ErrorKind, Expected, Failure, IntoDiagnostic};
+pub use self::error::{Error, ErrorKind, Expected, Failure, IntoDiagnostic, Repair};
 
 use crate::{
     lexer::{Span, TryConvert},
@@ -83,6 +83,8 @@ pub struct ResourceLimits {
     pub max_rule_depth: usize,
     /// Maximum number of consecutive virtual tokens at one source offset.
     pub max_virtual_tokens: usize,
+    /// Maximum number of zero-width repairs committed in one parse.
+    pub max_insertions: usize,
 }
 
 impl Default for ResourceLimits {
@@ -90,6 +92,7 @@ impl Default for ResourceLimits {
         Self {
             max_rule_depth: 128,
             max_virtual_tokens: 1024,
+            max_insertions: 64,
         }
     }
 }
@@ -99,6 +102,7 @@ pub(crate) struct ParseEffects {
     pub(crate) farthest: Option<Error>,
     pub(crate) recovered: Vec<Error>,
     retry_repetition: bool,
+    insertion: Option<Rc<Insertion>>,
 }
 
 impl ParseEffects {
@@ -108,6 +112,14 @@ impl ParseEffects {
             None => error,
         });
     }
+}
+
+#[derive(Debug)]
+struct Insertion {
+    id: usize,
+    key: (TokenIndex, u32),
+    count: usize,
+    previous: Option<Rc<Self>>,
 }
 
 /// A parser position and its speculative effects over a shared input session.
@@ -136,6 +148,7 @@ pub struct ParserState<'src, L: LexIt> {
     limits: ResourceLimits,
     choice: Option<u32>,
     cut: bool,
+    insertions: Option<Rc<Insertion>>,
 }
 
 impl<'src, L: LexIt> ParserState<'src, L> {
@@ -164,6 +177,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             limits,
             choice: None,
             cut: false,
+            insertions: None,
         }
     }
 
@@ -299,14 +313,18 @@ impl<'src, L: LexIt> ParserState<'src, L> {
         if let Some(error) = &other.effects.farthest {
             self.effects.note(error.clone());
         }
-        self.effects.recovered.extend(
-            other
-                .effects
-                .recovered
-                .iter()
-                .filter(|error| error.skipped().is_some_and(|span| span.end > start))
-                .cloned(),
-        );
+        if let Some(insertion) = &other.effects.insertion {
+            self.insertions = Some(insertion.clone());
+            self.effects.insertion = Some(insertion.clone());
+        }
+        for error in &other.effects.recovered {
+            if error.skipped().is_some_and(|span| span.end > start)
+                || (matches!(error.repair(), Some(Repair::Insert { .. }))
+                    && !self.effects.recovered.contains(error))
+            {
+                self.effects.recovered.push(error.clone());
+            }
+        }
     }
 
     /// Advance to a checkpoint from this session.
@@ -333,6 +351,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             limits: self.limits,
             choice: self.choice,
             cut: false,
+            insertions: self.insertions.clone(),
         }
     }
 
@@ -342,6 +361,10 @@ impl<'src, L: LexIt> ParserState<'src, L> {
 
     pub(crate) fn is_recovering(&self) -> bool {
         self.recovering
+    }
+
+    pub(crate) fn repair_snapshot(&self) -> usize {
+        self.insertions.as_ref().map_or(0, |insertion| insertion.id)
     }
 
     pub(crate) fn rule_fork(&self) -> Result<Self, Failure> {
@@ -368,9 +391,14 @@ impl<'src, L: LexIt> ParserState<'src, L> {
         }
         self.effects.recovered.extend(effects.recovered);
         self.effects.retry_repetition |= effects.retry_repetition;
+        if let Some(insertion) = effects.insertion {
+            self.insertions = Some(insertion.clone());
+            self.effects.insertion = Some(insertion);
+        }
     }
 
-    pub(crate) fn require_end(&mut self) -> Result<(), Error> {
+    #[doc(hidden)]
+    pub fn require_end(&mut self) -> Result<(), Error> {
         self.end()
             .map_err(|failure| self.take_error(failure.into_error()))
     }
@@ -515,6 +543,17 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     }
 
     #[doc(hidden)]
+    pub fn finish_growth(&mut self, failure: Failure) -> Result<(), Failure> {
+        match failure {
+            Failure::Mismatch(error) => {
+                self.effects.note(error);
+                Ok(())
+            }
+            failure => Err(failure),
+        }
+    }
+
+    #[doc(hidden)]
     pub fn optional<T>(
         &mut self,
         parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
@@ -573,7 +612,11 @@ impl<'src, L: LexIt> ParserState<'src, L> {
         while maximum.is_none_or(|max| count < max) {
             let mut fork = self.fork();
             match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
-                Ok(value) if maximum.is_some() || fork.position.index > self.position.index => {
+                Ok(value)
+                    if maximum.is_some()
+                        || fork.position.index > self.position.index
+                        || fork.repair_snapshot() != self.repair_snapshot() =>
+                {
                     self.cut |= fork.cut;
                     self.apply(fork.cursor(), fork.effects);
                     push(&mut output, value);
@@ -628,27 +671,88 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     }
 
     #[doc(hidden)]
+    pub fn expect(
+        &mut self,
+        site: u32,
+        expected: impl FnOnce() -> Expected,
+        terminal: impl FnOnce(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let error = match terminal(self) {
+            Ok(()) => return Ok(()),
+            Err(Failure::Mismatch(error)) if self.recovering => error,
+            Err(failure) => return Err(failure),
+        };
+        let key = (self.position.index, site);
+        let mut entry = self.insertions.as_deref();
+        while let Some(insertion) = entry {
+            if insertion.key == key {
+                return Err(Failure::Mismatch(error));
+            }
+            entry = insertion.previous.as_deref();
+        }
+
+        let count = self
+            .insertions
+            .as_ref()
+            .map_or(0, |insertion| insertion.count);
+        if count >= self.limits.max_insertions {
+            return Err(Failure::Fatal(Error::resource(
+                Span::empty(error.span.start),
+                "insertion budget exhausted",
+            )));
+        }
+        let insertion = Rc::new(Insertion {
+            id: self.input.borrow_mut().next_repair_id(),
+            key,
+            count: count + 1,
+            previous: self.insertions.clone(),
+        });
+        self.effects.insertion = Some(insertion.clone());
+        self.insertions = Some(insertion);
+        let at = Span::empty(error.span.start);
+        self.effects
+            .recovered
+            .push(error.with_repair(Repair::Insert {
+                at,
+                expected: expected(),
+            }));
+        Ok(())
+    }
+
+    #[doc(hidden)]
     pub fn recover_until(
         &mut self,
         failure: Failure,
         until: &[&str],
         before: &[&str],
+        balanced: &[(&str, &str)],
     ) -> Result<(), Failure> {
         let mut end = self.position;
         let mut input = self.input.borrow_mut();
         let source = input.source();
         let error_offset = failure.error().span.start;
+        let mut closers: Vec<&str> = Vec::new();
         loop {
             match input.at(end.index.0) {
                 Entry::Token { span, .. } => {
                     let lexeme = &source[span.start..span.end];
-                    if before.contains(&lexeme) {
+                    let nested_close = closers.iter().rposition(|&close| close == lexeme);
+                    if nested_close.is_none() && before.contains(&lexeme) {
                         break;
                     }
                     end.index.0 += 1;
                     end.offset = span.end;
-                    if span.start >= error_offset && until.contains(&lexeme) {
+                    if let Some(depth) = nested_close {
+                        closers.truncate(depth);
+                    } else if closers.is_empty()
+                        && span.start >= error_offset
+                        && until.contains(&lexeme)
+                    {
                         break;
+                    } else if let Some((_, close)) =
+                        balanced.iter().find(|(open, _)| *open == lexeme)
+                    {
+                        closers.push(close);
                     }
                 }
                 Entry::Error {
@@ -673,9 +777,11 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             end: end.offset,
         };
         self.position = end;
-        self.effects
-            .recovered
-            .push(failure.into_error().with_skipped(skipped));
+        self.effects.recovered.push(
+            failure
+                .into_error()
+                .with_repair(Repair::Synchronize { skipped }),
+        );
         Ok(())
     }
 }

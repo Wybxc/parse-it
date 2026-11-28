@@ -20,6 +20,7 @@ pub(super) struct TokenBuffer<'src, L: LexIt> {
     virtual_run: usize,
     end_pending: bool,
     max_virtual: usize,
+    next_repair: usize,
 }
 
 impl<'src, L: LexIt> TokenBuffer<'src, L> {
@@ -31,11 +32,17 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
             virtual_run: 0,
             end_pending: false,
             max_virtual,
+            next_repair: 0,
         }
     }
 
     pub(super) fn source(&self) -> &'src str {
         self.input.source()
+    }
+
+    pub(super) fn next_repair_id(&mut self) -> usize {
+        self.next_repair += 1;
+        self.next_repair
     }
 
     pub(super) fn at(&mut self, index: usize) -> &Entry<L::Token<'src>> {

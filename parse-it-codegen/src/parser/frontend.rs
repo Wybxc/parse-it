@@ -119,14 +119,24 @@ impl ParserMod {
             .parsers
             .into_iter()
             .zip(rules)
-            .map(|(rule, body)| Rule {
-                id: builder.names[&rule.name],
-                left_recursive: left_recursive.contains(&rule.name),
-                name: rule.name,
-                body,
-                recovery: rule.recovery,
-                vis: rule.vis,
-                output: rule.ty,
+            .map(|(rule, body)| {
+                let id = builder.names[&rule.name];
+                let left_recursive = left_recursive.contains(&rule.name);
+                let iterative_prefix = if left_recursive {
+                    body.iterative_prefix(id)
+                } else {
+                    0
+                };
+                Rule {
+                    id,
+                    left_recursive,
+                    iterative_prefix,
+                    name: rule.name,
+                    body,
+                    recovery: rule.recovery,
+                    vis: rule.vis,
+                    output: rule.ty,
+                }
             })
             .collect();
 
@@ -212,6 +222,21 @@ impl Builder {
             Atom::Empty(_) => (Kind::Empty, CaptureShape::default()),
             Atom::End(_) => (Kind::End, CaptureShape::default()),
             Atom::Cut(_) => (Kind::Cut, CaptureShape::default()),
+            Atom::Expect(literal) => {
+                let terminal = match literal {
+                    syn::Lit::Char(literal) => Terminal::Character(literal.clone()),
+                    syn::Lit::Str(literal) => Terminal::Literal(literal.clone()),
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            literal,
+                            "Expect requires a character or string terminal",
+                        ))
+                    }
+                };
+                let site = self.next_choice;
+                self.next_choice += 1;
+                (Kind::Expect { site, terminal }, CaptureShape::default())
+            }
             Atom::Terminal(syn::Lit::Char(literal)) => (
                 Kind::Terminal(Terminal::Character(literal.clone())),
                 demand.shape(false),
@@ -382,7 +407,7 @@ impl Atom {
             | Self::End(span)
             | Self::Cut(span)
             | Self::SpanCapture(_, _, span) => *span,
-            Self::Terminal(literal) => literal.span(),
+            Self::Terminal(literal) | Self::Expect(literal) => literal.span(),
             Self::PatTerminal(pattern) => pattern.span(),
             Self::TypePterminal(ty) => ty.span(),
             Self::NonTerminal(name) => name.span(),

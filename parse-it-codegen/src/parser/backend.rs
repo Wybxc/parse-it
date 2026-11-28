@@ -29,11 +29,12 @@ impl Grammar {
         let fields = self
             .rules
             .iter()
-            .filter(|rule| rule.left_recursive)
+            .filter(|rule| rule.left_recursive && rule.iterative_prefix == 0)
             .map(|rule| {
-                let field = memo_field(rule.id);
+                let emit = memo_field(rule.id, false);
+                let check = memo_field(rule.id, true);
                 let output = &rule.output;
-                quote! { #field: #runtime::memo::ParserMemo<#output> }
+                quote! { #emit: #runtime::memo::ParserMemo<#output>, #check: #runtime::memo::ParserMemo<()> }
             });
         let attrs = self.attrs;
         let module = self.mod_name;
@@ -57,70 +58,28 @@ impl Grammar {
     }
 }
 
-fn memo_field(id: RuleId) -> Ident {
+fn memo_field(id: RuleId, checking: bool) -> Ident {
     let id = id.0;
-    format_ident!("__memo_{}", id, span = Span::mixed_site())
+    let prefix = if checking { "check" } else { "emit" };
+    format_ident!("__memo_{}_{}", prefix, id, span = Span::mixed_site())
 }
 
 impl Rule {
     fn emit(&self, context: &Context) -> TokenStream {
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
-        let memos = &context.memos;
         let name = &self.name;
         let vis = &self.vis;
         let output = &self.output;
-        let state = generated("__parse_it_state");
-
-        let mut emitter = Emitter {
-            context,
-            next_ident: 0,
-        };
-        let parser = emitter.node(&self.body, &state, !self.left_recursive);
-        let recovery_point = self.recovery.is_some();
-        let recover = match &self.recovery {
-            Some(recovery) => {
-                let until = &recovery.until;
-                let before = &recovery.before;
-                let fallback = &recovery.fallback;
-                let recovery_state = generated("__recovery_state");
-                let error = generated("__recovery_error");
-                quote! {
-                    |#recovery_state, #error| {
-                        #recovery_state.recover_until(#error, &[#(#until),*], &[#(#before),*])?;
-                        Ok(#fallback)
-                    }
-                }
-            }
-            None => quote!(|_, error| Err(error)),
-        };
-        let parse = if self.left_recursive {
-            let field = memo_field(self.id);
-            quote! { #memos.#field.parse(#state, #recovery_point, |#state| #parser, #recover) }
-        } else {
-            quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
-        };
-        let trace = if context.debug {
-            quote! {
-                ::std::eprintln!("{} at byte {}: {}", ::std::stringify!(#name), #state.offset(),
-                    if result.is_ok() { "matched" } else { "failed" });
-            }
-        } else {
-            TokenStream::new()
-        };
+        let emit = self.method(context, false);
+        let check = self.method(context, true);
         quote! {
             #[derive(Debug, Default, Clone, Copy)]
             #vis struct #name { _entry: () }
 
             impl #name {
-                fn parse_rule<'src>(
-                    #state: &mut #runtime::ParserState<'src, Lexer>,
-                    #memos: &#memo_type<'src>,
-                ) -> ::std::result::Result<#output, #runtime::Failure> {
-                    let result = #parse;
-                    #trace
-                    result
-                }
+                #emit
+                #check
             }
 
             impl #runtime::ParseIt for #name {
@@ -134,6 +93,84 @@ impl Rule {
                     let memos = #memo_type::default();
                     Self::parse_rule(state, &memos).map_err(#runtime::Failure::into_error)
                 }
+
+                fn check(&self, input: &str) -> ::std::result::Result<(), #runtime::Error> {
+                    let mut state = #runtime::ParserState::new(input);
+                    let memos = #memo_type::default();
+                    Self::check_rule(&mut state, &memos).map_err(#runtime::Failure::into_error)?;
+                    state.require_end()
+                }
+            }
+        }
+    }
+
+    fn method(&self, context: &Context, checking: bool) -> TokenStream {
+        let runtime = &context.crate_name;
+        let memo_type = &context.memo_type;
+        let memos = &context.memos;
+        let name = &self.name;
+        let state = generated("__parse_it_state");
+        let (method, output) = if checking {
+            (generated("check_rule"), quote!(()))
+        } else {
+            let output = &self.output;
+            (generated("parse_rule"), quote!(#output))
+        };
+        let mut emitter = Emitter {
+            context,
+            next_ident: 0,
+            checking,
+            rule_output: &self.output,
+        };
+        let parser = if self.iterative_prefix != 0 {
+            emitter.iterate(self, &state)
+        } else {
+            emitter.node(&self.body, &state, !self.left_recursive)
+        };
+        let recovery = self.recovery.as_ref().filter(|_| !checking);
+        let recovery_point = recovery.is_some();
+        let recover = match recovery {
+            Some(recovery) => {
+                let until = &recovery.until;
+                let before = &recovery.before;
+                let balanced = recovery
+                    .balanced
+                    .iter()
+                    .map(|(open, close)| quote!((#open, #close)));
+                let fallback = &recovery.fallback;
+                let recovery_state = generated("__recovery_state");
+                let error = generated("__recovery_error");
+                quote! {
+                    |#recovery_state, #error| {
+                        #recovery_state.recover_until(#error, &[#(#until),*], &[#(#before),*], &[#(#balanced),*])?;
+                        Ok(#fallback)
+                    }
+                }
+            }
+            None => quote!(|_, error| Err(error)),
+        };
+        let parse = if self.left_recursive && self.iterative_prefix == 0 {
+            let field = memo_field(self.id, checking);
+            quote! { #memos.#field.parse(#state, #recovery_point, |#state| #parser, #recover) }
+        } else {
+            quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
+        };
+        let trace = if context.debug {
+            quote! {
+                ::std::eprintln!("{} at byte {}: {}", ::std::stringify!(#name), #state.offset(),
+                    if result.is_ok() { "matched" } else { "failed" });
+            }
+        } else {
+            TokenStream::new()
+        };
+        quote! {
+            fn #method<'src>(
+                #state: &mut #runtime::ParserState<'src, Lexer>,
+                #memos: &#memo_type<'src>,
+            ) -> ::std::result::Result<#output, #runtime::Failure> {
+                let result = #parse;
+                #trace
+                result
             }
         }
     }
@@ -142,6 +179,8 @@ impl Rule {
 struct Emitter<'a> {
     context: &'a Context,
     next_ident: usize,
+    checking: bool,
+    rule_output: &'a syn::Type,
 }
 
 impl Emitter<'_> {
@@ -154,34 +193,42 @@ impl Emitter<'_> {
     fn node(&mut self, node: &Node, state: &Ident, strict_first: bool) -> TokenStream {
         let runtime = &self.context.crate_name;
         let span = node.span;
-        let silent = node.captures.is_empty();
+        let silent = self.checking || node.captures.is_empty();
         match &node.kind {
             Kind::Empty => quote_spanned! {span=> Ok::<(), #runtime::Failure>(()) },
             Kind::End => quote_spanned! {span=> #state.end() },
             Kind::Cut => quote_spanned! {span=> { #state.cut(); Ok::<(), #runtime::Failure>(()) } },
             Kind::Terminal(terminal) => terminal.emit(state, runtime, span, silent),
+            Kind::Expect { site, terminal } => {
+                let fork = self.local("expect");
+                let body = terminal.emit(&fork, runtime, span, true);
+                let expected = match terminal {
+                    Terminal::Character(ch) => quote!(#runtime::Expected::Char(#ch)),
+                    Terminal::Literal(lit) => quote!(#runtime::Expected::Literal(#lit.into())),
+                    _ => unreachable!("expect is elaborated from a literal"),
+                };
+                quote_spanned! {span=> #state.expect(#site, || #expected, |#fork| #body) }
+            }
             Kind::Call(rule) => {
                 let name = &self.context.names[rule.0];
                 let memos = &self.context.memos;
-                let call = quote_spanned! {span=> #name::parse_rule(#state, #memos) };
-                discard(call, silent)
+                if self.checking {
+                    quote_spanned! {span=> #name::check_rule(#state, #memos) }
+                } else {
+                    discard(
+                        quote_spanned! {span=> #name::parse_rule(#state, #memos) },
+                        silent,
+                    )
+                }
             }
             Kind::Sequence(parts) => self.sequence(parts, state, span),
             Kind::Choice { id, branches } => {
                 let fork = self.local("fork");
-                let index = self.local("index");
-                let count = branches.len();
-                let indices = 0..count;
                 let branches = branches
                     .iter()
                     .map(|branch| self.node(branch, &fork, true))
                     .collect::<Vec<_>>();
-                quote_spanned! {span=>
-                    #state.choose(#id, #count, #strict_first, |#fork, #index| match #index {
-                        #(#indices => #branches,)*
-                        _ => ::std::unreachable!(),
-                    })
-                }
+                emit_choice(state, &fork, *id, &branches, strict_first)
             }
             Kind::Repeat { body, bounds } => {
                 let fork = self.local("repeat");
@@ -225,6 +272,9 @@ impl Emitter<'_> {
                 quote_spanned! {span=> #state.#method(|#fork| #body) }
             }
             Kind::WithSpan { body, lexeme } => {
+                if self.checking {
+                    return self.node(body, state, true);
+                }
                 let start = self.local("start");
                 let value = self.local("spanned_value");
                 let range = self.local("range");
@@ -252,7 +302,11 @@ impl Emitter<'_> {
         let mut slots = Vec::new();
         for part in parts {
             let child = self.node(part, state, true);
-            let width = part.captures.len();
+            let width = if self.checking {
+                0
+            } else {
+                part.captures.len()
+            };
             if width == 0 {
                 bindings.push(quote!(#child?;));
             } else {
@@ -276,9 +330,15 @@ impl Emitter<'_> {
 
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
         let runtime = &self.context.crate_name;
+        let checking = self.checking;
+        if checking && construction.predicate.is_none() && !construction.fallible {
+            return self.node(&construction.body, state, true);
+        }
         let source_span = self.local("action_start");
         let matched = self.local("matched");
+        self.checking = false;
         let body = self.node(&construction.body, state, true);
+        self.checking = checking;
         let action = &construction.action;
         let checkpoint = (construction.predicate.is_some() || construction.fallible)
             .then(|| quote!(let #source_span = #state.cursor();));
@@ -296,9 +356,17 @@ impl Emitter<'_> {
             }
         });
         let build = if construction.fallible {
-            quote! {
+            let value = quote! {
                 (|| #action)().map_err(|error| #runtime::Failure::semantic(#state.span_since(#source_span), error))
+            };
+            if self.checking {
+                let output = self.rule_output;
+                quote! { let _: #output = #value?; Ok::<(), #runtime::Failure>(()) }
+            } else {
+                value
             }
+        } else if self.checking {
+            quote!(Ok::<(), #runtime::Failure>(()))
         } else {
             quote!(Ok::<_, #runtime::Failure>((|| #action)()))
         };
@@ -309,6 +377,103 @@ impl Emitter<'_> {
             #verify
             #build
         })()}
+    }
+
+    fn iterate(&mut self, rule: &Rule, state: &Ident) -> TokenStream {
+        let Kind::Choice { id, branches } = &rule.body.kind else {
+            unreachable!()
+        };
+        let runtime = &self.context.crate_name;
+        let branch_state = self.local("seed");
+        let seed_branches = branches[rule.iterative_prefix..]
+            .iter()
+            .map(|branch| self.node(branch, &branch_state, true))
+            .collect::<Vec<_>>();
+        let seed = emit_choice(state, &branch_state, *id, &seed_branches, true);
+        let fork = self.local("extension");
+        let mut suffixes = Vec::new();
+
+        if self.checking {
+            for branch in &branches[..rule.iterative_prefix] {
+                let (_, suffix) = branch
+                    .iterative_suffix(rule.id)
+                    .expect("validated iterative rule");
+                suffixes.push(self.sequence(suffix, &fork, branch.span));
+            }
+            let suffix = emit_choice(state, &fork, *id, &suffixes, true);
+            return quote! { (|| {
+                #seed?;
+                loop {
+                    if let Err(failure) = #suffix {
+                        #state.finish_growth(failure)?;
+                        break;
+                    }
+                }
+                Ok::<(), #runtime::Failure>(())
+            })() };
+        }
+
+        let accumulator = self.local("accumulator");
+        let choice_type = self.local("Suffix");
+        let mut variant_names = Vec::new();
+        let mut variant_types = Vec::new();
+        let mut extensions = Vec::new();
+        for (i, branch) in branches[..rule.iterative_prefix].iter().enumerate() {
+            let (action, suffix) = branch
+                .iterative_suffix(rule.id)
+                .expect("validated iterative rule");
+            let variant = format_ident!("Branch{}", i, span = Span::mixed_site());
+            let ty = format_ident!("T{}", i, span = Span::mixed_site());
+            let body = self.sequence(suffix, &fork, branch.span);
+            suffixes.push(quote! { #body.map(#choice_type::#variant) });
+            let width = action.body.captures.len() - 1;
+            let rhs = (0..width)
+                .map(|_| {
+                    let name = self.local("rhs");
+                    quote!(#name)
+                })
+                .collect::<Vec<_>>();
+            let pattern = materialize(rhs.clone());
+            let mut slots = vec![quote!(#accumulator)];
+            slots.extend(rhs);
+            let matched = self.local("matched_extension");
+            let values = materialize(slots);
+            let bind = action.body.captures.bind_action(
+                &matched,
+                action.uses_aggregate,
+                &action.used_names,
+                runtime,
+            );
+            let build = &action.action;
+            extensions.push(quote_spanned! {branch.span=>
+                Ok(#choice_type::#variant(#pattern)) => {
+                    let #matched = #values;
+                    #bind
+                    #[allow(clippy::redundant_closure_call)]
+                    let next = (|| #build)();
+                    #accumulator = next;
+                }
+            });
+            variant_names.push(variant);
+            variant_types.push(ty);
+        }
+        let suffix = emit_choice(state, &fork, *id, &suffixes, true);
+        quote! { (|| {
+            enum #choice_type<#(#variant_types),*> {
+                #(#variant_names(#variant_types)),*
+            }
+            let mut #accumulator = #seed?;
+            loop {
+                match #suffix {
+                    #(#extensions)*
+                    Err(failure) => {
+                        #state.finish_growth(failure)?;
+                        break;
+                    }
+                }
+            }
+            Ok::<_, #runtime::Failure>(#accumulator)
+        })() }
     }
 }
 
@@ -324,7 +489,11 @@ impl Terminal {
                 if silent {
                     RemoveBindings.visit_pat_mut(&mut pattern);
                 }
-                let fields = materialize(names.iter().map(|name| quote!(#name)).collect());
+                let fields = if silent {
+                    quote!(())
+                } else {
+                    materialize(names.iter().map(|name| quote!(#name)).collect())
+                };
                 quote_spanned! {span=>
                     #state.parse_pattern(::std::stringify!(#original), |token| match *token {
                         #pattern => Some(#fields),
@@ -337,6 +506,24 @@ impl Terminal {
             quote_spanned! {span=> #call.map_err(#runtime::Failure::from) },
             silent,
         )
+    }
+}
+
+fn emit_choice(
+    state: &Ident,
+    fork: &Ident,
+    boundary: u32,
+    branches: &[TokenStream],
+    strict_first: bool,
+) -> TokenStream {
+    let index = generated("__parse_it_choice_index");
+    let count = branches.len();
+    let indices = 0..count;
+    quote! {
+        #state.choose(#boundary, #count, #strict_first, |#fork, #index| match #index {
+            #(#indices => #branches,)*
+            _ => ::std::unreachable!(),
+        })
     }
 }
 
