@@ -29,6 +29,11 @@ parse_it! {
             '(' Sum ')' => self,
         }
 
+        pub Mixed -> String {
+            left:Mixed '^' right:Mixed => format!("({left}^{right})"),
+            'a' => String::from("a"),
+        }
+
         pub Conditional -> char {
             <char> if self.is_ascii_digit() => self,
         }
@@ -61,6 +66,14 @@ fn direct_left_recursion_moves_non_clone_outputs_and_preserves_order() {
     let error = parser.parse("a+").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert_eq!(error.span.start, 2);
+}
+
+#[test]
+fn a_rule_containing_left_and_right_recursion_keeps_the_first_maximal_derivation() {
+    let parser = grammar::Mixed::default();
+    assert_eq!(parser.parse("a^a^a").unwrap(), "(a^(a^a))");
+    parser.check("a^a^a").unwrap();
+    assert!(parser.parse("a^a^").is_err());
 }
 
 #[test]

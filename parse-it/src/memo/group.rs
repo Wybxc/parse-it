@@ -106,7 +106,9 @@ impl RecursionGroup {
             .unwrap_or_else(|| Err(state.error().into()));
         cleanup(&growth);
         self.active.borrow_mut().remove(&key);
-        if !matches!(&result, Err(failure) if failure.error().kind() == ErrorKind::ResourceLimit) {
+        if !state.is_tracing()
+            && !matches!(&result, Err(failure) if failure.error().kind() == ErrorKind::ResourceLimit)
+        {
             memo.finished.borrow_mut().insert(key, result.clone());
         }
         apply(state, result)

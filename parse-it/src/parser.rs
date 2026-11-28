@@ -141,6 +141,7 @@ pub(crate) struct ParseEffects {
     retry_repetition: bool,
     insertion: Option<Rc<Insertion>>,
     events: Vec<Event>,
+    inspected: usize,
 }
 
 impl ParseEffects {
@@ -523,13 +524,19 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         if !self.tracing {
             return parse(self);
         }
-        let start = self.effects.events.len();
+        let event_start = self.effects.events.len();
+        let token_start = self.position.index;
+        self.input.borrow_mut().start_inspection(token_start.0);
         self.effects.events.push(Event::Start(name));
         let result = parse(self);
+        let end = TokenIndex(self.input.borrow_mut().finish_inspection());
         if result.is_ok() {
-            self.effects.events.push(Event::Finish);
+            self.effects.events.push(Event::Finish(DependencyRange {
+                consumed: token_start..self.position.index,
+                inspected: token_start..end,
+            }));
         } else {
-            self.effects.events.truncate(start);
+            self.effects.events.truncate(event_start);
         }
         result
     }
@@ -615,6 +622,10 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         self.recovering
     }
 
+    pub(crate) fn is_tracing(&self) -> bool {
+        self.tracing
+    }
+
     pub(crate) fn memo_position(&self) -> (Checkpoint, usize) {
         (self.cursor(), self.depth)
     }
@@ -637,6 +648,9 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     }
 
     pub(crate) fn take_effects(&mut self) -> ParseEffects {
+        if self.tracing {
+            self.effects.inspected = self.input.borrow().current_inspection().unwrap_or(0);
+        }
         std::mem::take(&mut self.effects)
     }
 
@@ -647,6 +661,9 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         }
         self.effects.recovered.extend(effects.recovered);
         self.effects.events.extend(effects.events);
+        if self.tracing {
+            self.input.borrow_mut().extend_inspection(effects.inspected);
+        }
         self.effects.retry_repetition |= effects.retry_repetition;
         if let Some(insertion) = effects.insertion {
             self.insertions = Some(insertion.clone());

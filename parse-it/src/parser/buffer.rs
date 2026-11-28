@@ -21,6 +21,7 @@ pub(super) struct TokenBuffer<'src, L: LexIt> {
     end_pending: bool,
     max_virtual: usize,
     next_repair: usize,
+    inspections: Vec<usize>,
 }
 
 impl<'src, L: LexIt> TokenBuffer<'src, L> {
@@ -33,6 +34,7 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
             end_pending: false,
             max_virtual,
             next_repair: 0,
+            inspections: Vec::new(),
         }
     }
 
@@ -44,12 +46,33 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
         self.entries.len()
     }
 
+    pub(super) fn start_inspection(&mut self, index: usize) {
+        self.inspections.push(index);
+    }
+
+    pub(super) fn current_inspection(&self) -> Option<usize> {
+        self.inspections.last().copied()
+    }
+
+    pub(super) fn finish_inspection(&mut self) -> usize {
+        let end = self.inspections.pop().expect("a rule inspection is open");
+        self.extend_inspection(end);
+        end
+    }
+
+    pub(super) fn extend_inspection(&mut self, end: usize) {
+        if let Some(current) = self.inspections.last_mut() {
+            *current = (*current).max(end);
+        }
+    }
+
     pub(super) fn next_repair_id(&mut self) -> usize {
         self.next_repair += 1;
         self.next_repair
     }
 
     pub(super) fn at(&mut self, index: usize) -> &Entry<L::Token<'src>> {
+        self.extend_inspection(index + 1);
         if index == self.entries.len() {
             let next = self.read();
             self.entries.push(next);

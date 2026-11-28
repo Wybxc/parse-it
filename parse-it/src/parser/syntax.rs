@@ -46,12 +46,18 @@ pub enum SyntaxElement {
 pub struct GreenNode {
     kind: &'static str,
     children: Box<[SyntaxElement]>,
+    dependency: DependencyRange,
 }
 
 impl GreenNode {
     /// The originating rule's name, or `<source>` for the root.
     pub fn kind(&self) -> &'static str {
         self.kind
+    }
+
+    /// Events advanced over or inspected while recognizing this node.
+    pub fn dependency(&self) -> &DependencyRange {
+        &self.dependency
     }
 
     /// Children in parse and source order.
@@ -75,7 +81,6 @@ pub struct SyntaxTree<'src> {
     source: &'src str,
     root: Arc<GreenNode>,
     diagnostics: Vec<Diagnostic>,
-    dependency: DependencyRange,
     complete: bool,
 }
 
@@ -102,7 +107,7 @@ impl<'src> SyntaxTree<'src> {
 
     /// The consumed and inspected token ranges.
     pub fn dependency(&self) -> &DependencyRange {
-        &self.dependency
+        self.root.dependency()
     }
 
     pub(super) fn build(
@@ -119,8 +124,12 @@ impl<'src> SyntaxTree<'src> {
         for event in events {
             match event {
                 Event::Start(rule) => builder.stack.push(Frame::new(rule)),
-                Event::Finish => {
-                    let node = builder.stack.pop().expect("a rule node is open").finish();
+                Event::Finish(dependency) => {
+                    let node = builder
+                        .stack
+                        .pop()
+                        .expect("a rule node is open")
+                        .finish(dependency);
                     builder.push(SyntaxElement::Node(node));
                 }
                 Event::Token(token) => {
@@ -148,13 +157,12 @@ impl<'src> SyntaxTree<'src> {
             .stack
             .pop()
             .expect("source node remains open")
-            .finish();
+            .finish(dependency);
         debug_assert!(builder.stack.is_empty());
         Self {
             source,
             root,
             diagnostics,
-            dependency,
             complete,
         }
     }
@@ -163,7 +171,7 @@ impl<'src> SyntaxTree<'src> {
 #[derive(Debug, Clone)]
 pub(super) enum Event {
     Start(&'static str),
-    Finish,
+    Finish(DependencyRange),
     Token(SyntaxToken),
     Error(Box<Diagnostic>),
 }
@@ -181,10 +189,11 @@ impl Frame {
         }
     }
 
-    fn finish(self) -> Arc<GreenNode> {
+    fn finish(self, dependency: DependencyRange) -> Arc<GreenNode> {
         Arc::new(GreenNode {
             kind: self.kind,
             children: self.children.into_boxed_slice(),
+            dependency,
         })
     }
 }

@@ -27,6 +27,12 @@ parse_it! {
             (self) => { "literal" };
         }
 
+        pub Formatting -> String {
+            width:Width text:'a' => format!("{{{text:>width$}}}"),
+        }
+
+        Width -> usize { '2' => 2, }
+
         pub Word -> String {
             @'a' => {
                 struct Local;
@@ -51,4 +57,6 @@ fn capture_self_preserves_rust_paths_receivers_and_opaque_macro_tokens() {
         Some("WORDS".into())
     );
     assert_eq!(grammar::Word::default().parse("a").unwrap(), "A literal");
+    assert_eq!(grammar::Formatting::default().parse("2a").unwrap(), "{ a}");
+    grammar::Formatting::default().check("2a").unwrap();
 }

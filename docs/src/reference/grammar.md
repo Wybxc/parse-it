@@ -81,8 +81,9 @@ only its final entry result is memoized. Cycles through lookahead are rejected.
 Seed-growing actions and external parsers can run multiple times. Use
 side-effect-free code and cloneable output for these rules. The compiler
 rejects seed-growing rules with mutable parser environments. For grammars
-combining left and right recursion, test the intended associativity or
-separate the precedence levels into rules. The bounded growth approach draws
+combining left and right recursion, the first maximal derivation determines
+the output. For example, `Expr '^' Expr | 'a'` groups `a^a^a` as `a^(a^a)`.
+Separate precedence levels to specify different grouping. The bounded growth approach draws
 on [Warth et al.](https://tinlizzie.org/~awarth/papers/pepm08.pdf),
 [Medeiros et al.](https://arxiv.org/abs/1207.0443), and
 [Tratt's analysis](https://tratt.net/laurie/research/pubs/html/tratt__direct_left_recursive_parsing_expression_grammars/).
@@ -140,6 +141,18 @@ branch. Attach `#[consumes_input]` to assert that a successful call
 consumes an input event. A rule without a visibility modifier lives in the
 grammar namespace and can use the same name as its Rust output type.
 
+A fragment's grammar diagnostics can identify its file and enclosing rule
+declaration. Rust type errors still use the expansion site. Include paths
+are relative to the consuming crate.
+
+For compiled rules shared across crates, pass a function path to
+`extern parser`. The function takes the same lexer-specific session as the
+caller. It can delegate to a compatible `ParseIt::parse_stream` entry and
+convert the error to a `Failure`. For source-level sharing, a library can
+export a `macro_rules!` wrapper that accepts additional DSL tokens and invokes
+`parse_it!` on the combined grammar. Both sets of rules then participate in
+the same static analysis.
+
 ### Value parameters
 
 Declare `Elements(n: usize) -> Vec<Value>` to receive a read-only value
@@ -194,18 +207,6 @@ recognition state order. Successful complete parses commit the selected
 effects. Failed complete parses roll them back. Checking preserves changes
 needed during recognition and rolls back its session when it finishes.
 
-A fragment's grammar diagnostics can identify its file and enclosing rule
-declaration. Rust type errors still use the expansion site. Include paths
-are relative to the consuming crate.
-
-For compiled rules shared across crates, pass a function path to
-`extern parser`. The function takes the same lexer-specific session as the
-caller. It can delegate to a compatible `ParseIt::parse_stream` entry and
-convert the error to a `Failure`. For source-level sharing, a library can
-export a `macro_rules!` wrapper that accepts additional DSL tokens and invokes
-`parse_it!` on the combined grammar. Both sets of rules then participate in
-the same static analysis.
-
 ## Static analysis and automatic optimization
 
 The compiler computes rule facts for productivity, zero-width matches and
@@ -245,7 +246,8 @@ semantic actions. Managed syntax methods roll back their state changes when
 the tree is returned. Entries with by-value rule parameters use a single
 strict pass, since arguments may be move-only.
 
-The tree reports consumed and inspected event ranges. Lookahead, unsuccessful
-alternatives, and EOF checks can extend the inspected range. These ranges
-support editor integrations and future incremental invalidation. Each call
+The tree and its rule nodes report consumed and inspected event ranges.
+Lookahead, unsuccessful alternatives, and EOF checks can extend the inspected
+range. These ranges support editor integrations and future incremental
+invalidation. Each call
 currently parses the source in a new session.

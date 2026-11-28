@@ -1,6 +1,6 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::{spanned::Spanned, visit::Visit};
+use syn::{parse::Parser, punctuated::Punctuated, spanned::Spanned, visit::Visit};
 
 use crate::{hash::HashSet, utils::capture_ident};
 
@@ -176,7 +176,73 @@ impl References {
     }
 
     pub(super) fn contains_name(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.names.contains(name.strip_prefix("r#").unwrap_or(name))
+    }
+
+    fn remember(&mut self, name: &str) {
+        self.names
+            .insert(name.strip_prefix("r#").unwrap_or(name).into());
+    }
+
+    fn visit_format(&mut self, item: &syn::Macro) -> Option<()> {
+        let name = item.path.segments.last()?.ident.to_string();
+        let format_argument = match name.as_str() {
+            "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
+            | "unreachable" | "todo" | "unimplemented" => 0,
+            "write" | "writeln" | "assert" | "debug_assert" => 1,
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
+            _ => return None,
+        };
+        let args = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(item.tokens.clone())
+            .ok()?;
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) = args.iter().nth(format_argument)?
+        else {
+            return None;
+        };
+        let mut explicit = HashSet::default();
+        for (index, expression) in args.iter().enumerate() {
+            if index > format_argument {
+                if let syn::Expr::Assign(assignment) = expression {
+                    if let syn::Expr::Path(path) = &*assignment.left {
+                        if let Some(name) = path.path.get_ident() {
+                            explicit.insert(name.to_string());
+                            self.visit_expr(&assignment.right);
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.visit_expr(expression);
+        }
+        let format = literal.value();
+        let mut tail = format.as_str();
+        while let Some((_, next)) = tail.split_once('{') {
+            if let Some(escaped) = next.strip_prefix('{') {
+                tail = escaped;
+                continue;
+            }
+            let Some((field, next_field)) = next.split_once('}') else {
+                break;
+            };
+            tail = next_field;
+            let (argument, spec) = field.split_once(':').unwrap_or((field, ""));
+            let width_and_precision = spec.split_inclusive('$').filter_map(|spec| {
+                let prefix = spec.strip_suffix('$')?;
+                prefix
+                    .rsplit(|ch: char| ch != '_' && !ch.is_alphanumeric())
+                    .next()
+            });
+            for capture in std::iter::once(argument.trim()).chain(width_and_precision) {
+                if syn::parse_str::<syn::Ident>(capture).is_ok() && !explicit.contains(capture) {
+                    self.remember(capture);
+                }
+            }
+        }
+        Some(())
     }
 
     fn visit_tokens(&mut self, input: TokenStream) {
@@ -184,7 +250,7 @@ impl References {
             match token {
                 proc_macro2::TokenTree::Group(group) => self.visit_tokens(group.stream()),
                 proc_macro2::TokenTree::Ident(ident) => {
-                    self.names.insert(ident.to_string());
+                    self.remember(&ident.to_string());
                 }
                 _ => {}
             }
@@ -195,12 +261,14 @@ impl References {
 impl<'ast> Visit<'ast> for References {
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         if let Some(name) = path.path.get_ident() {
-            self.names.insert(name.to_string());
+            self.remember(&name.to_string());
         }
     }
 
     fn visit_macro(&mut self, item: &'ast syn::Macro) {
-        self.visit_tokens(item.tokens.clone());
+        if self.visit_format(item).is_none() {
+            self.visit_tokens(item.tokens.clone());
+        }
     }
 
     fn visit_item(&mut self, _: &'ast syn::Item) {}

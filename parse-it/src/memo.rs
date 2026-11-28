@@ -87,7 +87,7 @@ impl FailureMemo {
         state: &mut ParserState<'src, L, E>,
         parse: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        if E::TRANSACTIONAL || state.is_recovering() {
+        if E::TRANSACTIONAL || state.is_recovering() || state.is_tracing() {
             return parse(state);
         }
         let key = state.memo_position();
@@ -124,7 +124,7 @@ impl CheckMemo {
         state: &mut ParserState<'src, L, E>,
         check: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        if E::TRANSACTIONAL || state.is_recovering() {
+        if E::TRANSACTIONAL || state.is_recovering() || state.is_tracing() {
             return check(state);
         }
         let key = state.memo_position();
@@ -276,7 +276,7 @@ impl<T: Clone> ParserMemo<T> {
             let value = match recovered {
                 Ok(value) => value,
                 Err(failure) => {
-                    if failure.error().kind() == ErrorKind::ResourceLimit {
+                    if state.is_tracing() || failure.error().kind() == ErrorKind::ResourceLimit {
                         self.entries.borrow_mut().remove(&key);
                     } else {
                         self.entries
@@ -293,9 +293,13 @@ impl<T: Clone> ParserMemo<T> {
             }
         };
 
-        self.entries
-            .borrow_mut()
-            .insert(key, MemoEntry::Success(parsed.clone()));
+        if state.is_tracing() {
+            self.entries.borrow_mut().remove(&key);
+        } else {
+            self.entries
+                .borrow_mut()
+                .insert(key, MemoEntry::Success(parsed.clone()));
+        }
         state.apply(parsed.end, parsed.effects);
         Ok(parsed.value)
     }

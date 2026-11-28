@@ -11,6 +11,16 @@ parse_it! {
     }
 
     #[parser]
+    mod seeded {
+        type Lexer = parse_it::CharLexer;
+
+        pub Chain -> usize {
+            empty lhs:Chain 'a' => lhs + 1,
+            empty => 0,
+        }
+    }
+
+    #[parser]
     mod grammar {
         type Lexer = super::lexer::Tokens;
 
@@ -98,6 +108,12 @@ fn speculative_nodes_rollback_but_inspected_event_dependencies_remain() {
     assert!(!tree.is_complete());
     assert_eq!(tree.dependency().consumed.end.get(), 1);
     assert_eq!(tree.dependency().inspected.end.get(), 3);
+    let SyntaxElement::Node(probe) = &tree.root().children()[0] else {
+        panic!("expected the recognized prefix rule");
+    };
+    assert_eq!(probe.kind(), "Probe");
+    assert_eq!(probe.dependency().consumed.end.get(), 1);
+    assert_eq!(probe.dependency().inspected.end.get(), 3);
     tokens.clear();
     rules.clear();
     leaves(tree.root(), &mut tokens, &mut rules, &mut errors);
@@ -110,4 +126,21 @@ fn speculative_nodes_rollback_but_inspected_event_dependencies_remain() {
         source
     );
     assert_eq!(tokens.last().unwrap().kind, SyntaxTokenKind::Unparsed);
+}
+
+#[test]
+fn seed_replay_preserves_rule_events_and_inspection_ranges() {
+    let tree = seeded::Chain::default().parse_syntax("aaa");
+    assert!(tree.is_complete());
+    let mut tokens = Vec::new();
+    let mut rules = Vec::new();
+    let mut errors = 0;
+    leaves(tree.root(), &mut tokens, &mut rules, &mut errors);
+    assert_eq!(rules, ["<source>", "Chain", "Chain", "Chain", "Chain"]);
+    assert_eq!(tokens.len(), 3);
+    let SyntaxElement::Node(chain) = &tree.root().children()[0] else {
+        panic!("expected a chain");
+    };
+    assert_eq!(chain.dependency().consumed.end.get(), 3);
+    assert_eq!(chain.dependency().inspected.end.get(), 4);
 }
