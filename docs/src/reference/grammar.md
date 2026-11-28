@@ -105,3 +105,30 @@ An external failure rolls back the token position with the rest of the
 branch. Attach `#[consumes_input]` to assert that a successful call
 consumes an input event. A rule without a visibility modifier lives in the
 grammar namespace and can use the same name as its Rust output type.
+
+### Value parameters
+
+Declare `Elements(n: usize) -> Vec<Value>` to receive a read-only value
+during a rule invocation. An invocation such as `Elements(length)` can
+read a named capture matched earlier in the sequence. For example,
+`length:Length ':' items:Elements(length)` passes a prefix to a rule whose
+body can repeat `Value{n}`. Earlier captures used in arguments are
+copied from their output slots. Use a scalar or a source reference for
+these values.
+
+A public parameterized rule has inherent `parse(source, args...)` and
+`check(source, args...)` methods. Ordinary rules use the `ParseIt` trait.
+The check specialization keeps values used in bounds and arguments.
+
+### Compile-time templates
+
+A declaration such as `List<T; Item: T, Sep: _> -> Vec<T>` has a Rust
+type parameter and two grammar parameters. `List<Word, ','>` infers
+`T` from the type declared by `Word`. You can also write
+`List<MyWord; Word, ','>` to pass the type explicitly. `_` permits a
+grammar parameter with any capture shape.
+
+Template calls instantiate ordinary grammar rules before analysis. Instances
+with the same type and grammar arguments are reused, including recursive
+calls to the same instance. An expanding recursive template is diagnosed
+when it reaches the instantiation limit.

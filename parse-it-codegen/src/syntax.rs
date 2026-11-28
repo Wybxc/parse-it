@@ -2,6 +2,8 @@ mod fragments;
 
 use std::rc::Rc;
 
+use crate::hash::HashMap;
+
 use syn::{
     parse::{discouraged::Speculative, Parser as _},
     punctuated::Punctuated,
@@ -186,7 +188,7 @@ impl ParserMod {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
         let fragments = fragments::Fragments::load(content.parse()?)?;
-        let (mut items, parsers, externals) = (|content: syn::parse::ParseStream| {
+        let (mut items, raw_parsers, externals) = (|content: syn::parse::ParseStream| {
             let mut parsers = Vec::new();
             let mut items = Vec::new();
             let mut externals = Vec::new();
@@ -197,9 +199,11 @@ impl ParserMod {
                     externals.push(External::parse(content, attrs)?);
                 } else if fork.parse::<syn::Visibility>().is_ok()
                     && fork.parse::<syn::Ident>().is_ok()
-                    && fork.peek(Token![->])
+                    && (fork.peek(Token![->])
+                        || fork.peek(syn::token::Paren)
+                        || fork.peek(Token![<]))
                 {
-                    parsers.push(content.parse::<Parser>()?);
+                    parsers.push(RawParser::parse(content)?);
                 } else {
                     items.push(content.parse::<syn::Item>()?);
                 }
@@ -207,6 +211,29 @@ impl ParserMod {
             Ok((items, parsers, externals))
         })
         .parse2(fragments.tokens)?;
+        let signatures = raw_parsers
+            .iter()
+            .filter_map(|raw| {
+                let parser = &raw.parser;
+                if let Some(template) = &parser.template {
+                    Some((
+                        parser.name.clone(),
+                        CallSyntax::Template(template.arguments.len()),
+                    ))
+                } else if !parser.parameters.is_empty() {
+                    Some((
+                        parser.name.clone(),
+                        CallSyntax::Value(parser.parameters.len()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect::<Signatures>();
+        let parsers = raw_parsers
+            .into_iter()
+            .map(|raw| raw.finish(&signatures))
+            .collect::<syn::Result<_>>()?;
         items.extend(fragments.dependencies);
         Ok(Self {
             attrs: common_attrs,
@@ -270,16 +297,84 @@ impl External {
 /// ```text
 /// Parser ::= Recovery? Vis Name '->' Type '{' Rule* '}'
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Parser {
     pub vis: syn::Visibility,
     pub name: syn::Ident,
+    pub parameters: Vec<Parameter>,
+    pub template: Option<Template>,
     pub ty: syn::Type,
     pub rules: Vec<Rule>,
     pub recovery: Option<Recovery>,
 }
 
-impl syn::parse::Parse for Parser {
+type Signatures = HashMap<syn::Ident, CallSyntax>;
+
+#[derive(Clone, Copy)]
+enum CallSyntax {
+    Value(usize),
+    Template(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct Template {
+    pub types: Vec<syn::Ident>,
+    pub arguments: Vec<Parameter>,
+}
+
+impl Template {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        input.parse::<Token![<]>()?;
+        let mut types = Vec::new();
+        if !input.peek2(Token![:]) {
+            types.push(input.parse()?);
+            while input.parse::<Option<Token![,]>>()?.is_some() {
+                types.push(input.parse()?);
+            }
+            input.parse::<Token![;]>()?;
+        }
+        let mut arguments = Vec::new();
+        while !input.peek(Token![>]) {
+            arguments.push(input.parse::<Parameter>()?);
+            if !input.peek(Token![>]) {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        input.parse::<Token![>]>()?;
+        if arguments.is_empty() {
+            return Err(input.error("a grammar template needs at least one grammar parameter"));
+        }
+        let mut names = crate::hash::HashSet::default();
+        for name in types.iter().chain(arguments.iter().map(|arg| &arg.name)) {
+            if !names.insert(name) {
+                return Err(syn::Error::new(name.span(), "duplicate template parameter"));
+            }
+        }
+        Ok(Self { types, arguments })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    pub name: syn::Ident,
+    pub ty: syn::Type,
+}
+
+impl syn::parse::Parse for Parameter {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let name = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let ty = input.parse()?;
+        Ok(Self { name, ty })
+    }
+}
+
+struct RawParser {
+    parser: Parser,
+    body: proc_macro2::TokenStream,
+}
+
+impl RawParser {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut recovery = None;
         for attr in input.call(Attribute::parse_outer)? {
@@ -296,29 +391,62 @@ impl syn::parse::Parse for Parser {
         }
         let vis = input.parse::<syn::Visibility>()?;
         let name = input.parse::<syn::Ident>()?;
+        let template = input
+            .peek(Token![<])
+            .then(|| Template::parse(input))
+            .transpose()?;
+        let parameters = if input.peek(syn::token::Paren) {
+            let parameters;
+            syn::parenthesized!(parameters in input);
+            let params =
+                parameters.parse_terminated(|input| input.parse::<Parameter>(), Token![,])?;
+            if params.is_empty() {
+                return Err(parameters.error("expected at least one value parameter"));
+            }
+            params.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if template.is_some() && !parameters.is_empty() {
+            return Err(syn::Error::new(
+                name.span(),
+                "a grammar template cannot declare value parameters",
+            ));
+        }
         input.parse::<Token![->]>()?;
         let ty = input.parse::<syn::Type>()?;
 
         let content;
         syn::braced!(content in input);
 
-        let mut rules = vec![];
-        while !content.is_empty() {
-            let rule = content.parse::<Rule>()?;
-            rules.push(rule);
-        }
-
-        Ok(Parser {
-            vis,
-            name,
-            ty,
-            rules,
-            recovery,
+        Ok(Self {
+            parser: Parser {
+                vis,
+                name,
+                parameters,
+                template,
+                ty,
+                rules: Vec::new(),
+                recovery,
+            },
+            body: content.parse()?,
         })
+    }
+
+    fn finish(mut self, signatures: &Signatures) -> syn::Result<Parser> {
+        self.parser.rules = (|input: syn::parse::ParseStream| {
+            let mut rules = Vec::new();
+            while !input.is_empty() {
+                rules.push(Rule::parse_in(input, signatures)?);
+            }
+            Ok(rules)
+        })
+        .parse2(self.body)?;
+        Ok(self.parser)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Recovery {
     pub until: Vec<syn::LitStr>,
     pub before: Vec<syn::LitStr>,
@@ -414,7 +542,7 @@ fn synchronization_literal(literal: syn::Lit) -> syn::Result<syn::LitStr> {
 /// ```text
 /// Rule ::= Production '=>' Expr
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Rule {
     pub production: Production,
     pub predicate: Option<syn::Expr>,
@@ -422,9 +550,9 @@ pub struct Rule {
     pub fallible: bool,
 }
 
-impl syn::parse::Parse for Rule {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let production = input.parse::<Production>()?;
+impl Rule {
+    fn parse_in(input: syn::parse::ParseStream, signatures: &Signatures) -> syn::Result<Self> {
+        let production = Production::parse_in(input, signatures)?;
         let predicate = if input.peek(Token![if]) {
             input.parse::<Token![if]>()?;
             Some(input.parse::<syn::Expr>()?)
@@ -449,7 +577,7 @@ impl syn::parse::Parse for Rule {
 /// ```text
 /// Production ::= Part+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Production {
     /// non-empty: (first, rest)
     pub parts: (Part, Vec<Part>),
@@ -461,9 +589,9 @@ impl Production {
     }
 }
 
-impl syn::parse::Parse for Production {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let first_part = input.parse::<Part>()?;
+impl Production {
+    fn parse_in(input: syn::parse::ParseStream, signatures: &Signatures) -> syn::Result<Self> {
+        let first_part = Part::parse_in(input, signatures)?;
         let mut rest_parts = Vec::new();
         while !input.is_empty()
             && !input.peek(Token![=>])
@@ -473,7 +601,7 @@ impl syn::parse::Parse for Production {
             && !input.peek(Token![,])
         {
             // Production ::= Part+
-            rest_parts.push(input.parse::<Part>()?);
+            rest_parts.push(Part::parse_in(input, signatures)?);
         }
 
         let parts = (first_part, rest_parts);
@@ -481,7 +609,7 @@ impl syn::parse::Parse for Production {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Capture {
     Named(Box<syn::Pat>, bool),
     Loud,
@@ -492,14 +620,14 @@ pub enum Capture {
 /// ```text
 /// Part ::= (Pat ':')? '@'? ('&' | '!')? Atom ('*' | '+' | '?')?
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Part {
     pub capture: Capture,
     pub part: Atom,
 }
 
-impl syn::parse::Parse for Part {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+impl Part {
+    fn parse_in(input: syn::parse::ParseStream, signatures: &Signatures) -> syn::Result<Self> {
         let fork = input.fork();
         let capture = if let Ok(pat) = fork
             .call(syn::Pat::parse_single)
@@ -530,7 +658,7 @@ impl syn::parse::Parse for Part {
             None
         };
 
-        let atom = input.parse::<Atom>()?;
+        let atom = Atom::parse_in(input, signatures)?;
         let part = if input.peek(Token![*]) {
             // Choice ::= ... Atom '*'
             input.parse::<Token![*]>()?;
@@ -630,7 +758,7 @@ impl Library {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Atom {
     Empty(proc_macro2::Span),
     End(proc_macro2::Span),
@@ -643,6 +771,8 @@ pub enum Atom {
     PatTerminal(syn::Pat),
     TypePterminal(syn::Type),
     NonTerminal(syn::Ident),
+    ValueCall(syn::Ident, Vec<syn::Expr>),
+    TemplateCall(syn::Ident, Vec<syn::Type>, Vec<Production>),
     Sub(Box<Production>),
     Choice(Box<Production>, Vec<Production>),
     Repeat(Box<Atom>),
@@ -652,8 +782,8 @@ pub enum Atom {
     LookAheadNot(Box<Atom>),
 }
 
-impl syn::parse::Parse for Atom {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+impl Atom {
+    fn parse_in(input: syn::parse::ParseStream, signatures: &Signatures) -> syn::Result<Self> {
         let lookahead = input.lookahead1();
         let atom = if lookahead.peek(Token![^]) {
             Atom::Cut(input.parse::<Token![^]>()?.span)
@@ -661,18 +791,20 @@ impl syn::parse::Parse for Atom {
             // Atom ::= '(' Production ')'
             let content;
             syn::parenthesized!(content in input);
-            Atom::Sub(Box::new(content.parse()?))
+            Atom::Sub(Box::new(Production::parse_in(&content, signatures)?))
         } else if lookahead.peek(syn::token::Bracket) {
             // Atom ::= '[' Production ('|' Production)* ']'
             let content;
             syn::bracketed!(content in input);
-            let mut choices = content
-                .parse_terminated(Production::parse, Token![|])?
-                .into_iter();
-            let first_choice = choices
-                .next()
-                .ok_or_else(|| content.error("expected at least one choice"))?;
-            Atom::Choice(Box::new(first_choice), choices.collect())
+            let first = Box::new(Production::parse_in(&content, signatures)?);
+            let mut rest = Vec::new();
+            while !content.is_empty() {
+                content.parse::<Token![|]>()?;
+                if !content.is_empty() {
+                    rest.push(Production::parse_in(&content, signatures)?);
+                }
+            }
+            Atom::Choice(first, rest)
         } else if lookahead.peek(syn::Lit) {
             // Atom ::= Terminal
             Atom::Terminal(input.parse()?)
@@ -685,12 +817,32 @@ impl syn::parse::Parse for Atom {
         } else if lookahead.peek(syn::Ident) {
             let peek = input.fork();
             let ident = peek.parse::<syn::Ident>()?;
+            if let Some(CallSyntax::Template(count)) = signatures.get(&ident) {
+                input.advance_to(&peek);
+                input.parse::<Token![<]>()?;
+                let types = parse_explicit_types(input);
+                let mut args = Vec::new();
+                while !input.peek(Token![>]) {
+                    args.push(Production::parse_in(input, signatures)?);
+                    if !input.peek(Token![>]) {
+                        input.parse::<Token![,]>()?;
+                    }
+                }
+                input.parse::<Token![>]>()?;
+                if args.len() != *count {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!("{ident} expects {count} grammar arguments"),
+                    ));
+                }
+                return Ok(Atom::TemplateCall(ident, types, args));
+            }
             if let Some(library) = Library::from_name(&ident).filter(|_| peek.peek(Token![<])) {
                 input.advance_to(&peek);
                 input.parse::<Token![<]>()?;
                 let mut args = Vec::new();
                 while !input.peek(Token![>]) {
-                    args.push(input.parse::<Production>()?);
+                    args.push(Production::parse_in(input, signatures)?);
                     if !input.peek(Token![>]) {
                         input.parse::<Token![,]>()?;
                     }
@@ -714,7 +866,7 @@ impl syn::parse::Parse for Atom {
             if (ident == "Spanned" || ident == "Lexeme") && peek.peek(Token![<]) {
                 input.advance_to(&peek);
                 input.parse::<Token![<]>()?;
-                let body = input.parse::<Production>()?;
+                let body = Production::parse_in(input, signatures)?;
                 input.parse::<Token![>]>()?;
                 return Ok(Atom::SpanCapture(
                     Box::new(body),
@@ -732,6 +884,21 @@ impl syn::parse::Parse for Atom {
             }
             if peek.peek(Token![::]) {
                 Atom::PatTerminal(input.call(syn::Pat::parse_single)?)
+            } else if let Some(CallSyntax::Value(count)) = signatures.get(&ident) {
+                input.advance_to(&peek);
+                let arguments;
+                syn::parenthesized!(arguments in input);
+                let arguments: Vec<_> = arguments
+                    .parse_terminated(|input| input.parse::<syn::Expr>(), Token![,])?
+                    .into_iter()
+                    .collect();
+                if arguments.len() != *count {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!("{ident} expects {count} value arguments"),
+                    ));
+                }
+                Atom::ValueCall(ident, arguments)
             } else {
                 Atom::NonTerminal(input.parse()?)
             }
@@ -740,6 +907,24 @@ impl syn::parse::Parse for Atom {
         };
 
         Ok(atom)
+    }
+}
+
+fn parse_explicit_types(input: syn::parse::ParseStream) -> Vec<syn::Type> {
+    let trial = input.fork();
+    let mut types = Vec::new();
+    loop {
+        let Ok(ty) = trial.parse::<syn::Type>() else {
+            return Vec::new();
+        };
+        types.push(ty);
+        if trial.parse::<Option<Token![;]>>().ok().flatten().is_some() {
+            input.advance_to(&trial);
+            return types;
+        }
+        if trial.parse::<Token![,]>().is_err() {
+            return Vec::new();
+        }
     }
 }
 

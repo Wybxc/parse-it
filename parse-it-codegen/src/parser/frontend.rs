@@ -40,7 +40,8 @@ impl Demand {
 }
 
 impl ParserMod {
-    pub fn compile(self) -> Result<Grammar, TokenStream> {
+    pub fn compile(mut self) -> Result<Grammar, TokenStream> {
+        super::templates::instantiate(&mut self).map_err(syn::Error::into_compile_error)?;
         self.elaborate()
     }
 
@@ -130,6 +131,15 @@ impl ParserMod {
         // These diagnostics retain the source-level ordering of the authored grammar.
         let lint_warnings = self.lint_alternatives()?;
         let left_recursive = self.left_recursive_rules()?;
+        if let Some(rule) = self
+            .parsers
+            .iter()
+            .find(|rule| !rule.parameters.is_empty() && left_recursive.contains(&rule.name))
+        {
+            return Err(syn::Error::new(rule.name.span(),
+                "left recursion in a rule with value parameters requires a parameter-aware memo policy",
+            ).into_compile_error());
+        }
 
         let rules = self
             .parsers
@@ -152,6 +162,7 @@ impl ParserMod {
                     recovery: rule.recovery,
                     vis: rule.vis,
                     output: rule.ty,
+                    parameters: rule.parameters,
                 }
             })
             .collect();
@@ -287,7 +298,7 @@ impl Builder {
             ),
             Atom::NonTerminal(name) => {
                 let call = if let Some(id) = self.names.get(name) {
-                    Kind::Call(*id)
+                    Kind::Call(*id, Vec::new())
                 } else if let Some(id) = self.externals.get(name) {
                     Kind::External(*id)
                 } else {
@@ -297,6 +308,16 @@ impl Builder {
                     ));
                 };
                 (call, demand.shape(true))
+            }
+            Atom::TemplateCall(name, ..) => {
+                return Err(syn::Error::new(name.span(), "unresolved grammar template"))
+            }
+            Atom::ValueCall(name, arguments) => {
+                let id = self
+                    .names
+                    .get(name)
+                    .ok_or_else(|| syn::Error::new(name.span(), "undefined value rule"))?;
+                (Kind::Call(*id, arguments.clone()), demand.shape(true))
             }
             Atom::Sub(body) => return self.production(body, demand),
             Atom::Choice(first, others) => {
@@ -514,7 +535,9 @@ impl Atom {
             Self::Library(_, _, span) => *span,
             Self::PatTerminal(pattern) => pattern.span(),
             Self::TypePterminal(ty) => ty.span(),
-            Self::NonTerminal(name) => name.span(),
+            Self::NonTerminal(name) | Self::ValueCall(name, _) | Self::TemplateCall(name, ..) => {
+                name.span()
+            }
             Self::Sub(body) | Self::Choice(body, _) => body.parts.0.part.first_token_span(),
             Self::Repeat(body)
             | Self::Repeat1(body)

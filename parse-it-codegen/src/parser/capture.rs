@@ -47,6 +47,35 @@ impl CaptureShape {
         }
     }
 
+    pub(super) fn needed_by(&self, references: &References) -> bool {
+        self.slots.iter().flatten().any(|pattern| {
+            bindings_of(pattern)
+                .iter()
+                .any(|name| references.contains(name))
+        })
+    }
+
+    pub(super) fn bind_early(
+        &self,
+        values: &[TokenStream],
+        references: &References,
+        checking: bool,
+        runtime: &TokenStream,
+    ) -> TokenStream {
+        let declarations = self.slots.iter().zip(values).filter_map(|(slot, value)| {
+            let pattern = slot.as_ref()?;
+            if !bindings_of(pattern).iter().any(|name| references.contains(name)) {
+                return None;
+            }
+            Some(if checking {
+                quote_spanned! {pattern.span()=> let #pattern = #value; }
+            } else {
+                quote_spanned! {pattern.span()=> let #pattern = #runtime::parser::copy_named_capture(&#value); }
+            })
+        });
+        quote!(#(#declarations)*)
+    }
+
     pub(super) fn bind_action(
         &self,
         parsed: &syn::Ident,
@@ -59,8 +88,14 @@ impl CaptureShape {
                 .slots
                 .iter()
                 .map(|slot| match slot {
-                    Some(pattern) => quote!(#pattern),
-                    None => quote!(_),
+                    Some(pattern)
+                        if bindings_of(pattern)
+                            .iter()
+                            .any(|name| references.contains(name)) =>
+                    {
+                        quote!(#pattern)
+                    }
+                    _ => quote!(_),
                 })
                 .collect();
             let pattern = materialize(patterns);
@@ -119,12 +154,16 @@ pub(super) fn bindings_of(pattern: &syn::Pat) -> Vec<syn::Ident> {
     bindings.0
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct References {
     names: HashSet<String>,
 }
 
 impl References {
+    pub(super) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     pub(super) fn contains(&self, name: &syn::Ident) -> bool {
         self.names.contains(&name.to_string())
     }

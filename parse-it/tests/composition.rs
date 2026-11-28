@@ -25,6 +25,52 @@ parse_it! {
     }
 
     #[parser]
+    mod counted {
+        type Lexer = parse_it::CharLexer;
+
+        pub Array -> Vec<char> {
+            n:Length ':' items:Elements(n) => items,
+        }
+
+        pub Elements(size: usize) -> Vec<char> {
+            @'a'{size} => self,
+        }
+
+        Length -> usize {
+            @<char> if self.is_ascii_digit() => self.to_digit(10).unwrap() as usize,
+        }
+    }
+
+    #[parser]
+    mod templates {
+        type Lexer = parse_it::CharLexer;
+
+        pub Letters -> Vec<char> { SeparatedCustom<Letter, ','> => self, }
+        pub Explicit -> Vec<char> { SeparatedCustom<char; 'x', ';'> => self, }
+        pub Nested -> Vec<Vec<char>> { SeparatedCustom<Letters, ';'> => self, }
+        pub RightRecursive -> Vec<char> { Tail<Letter> => self, }
+
+        SeparatedCustom<T; Item: T, Sep: _> -> Vec<T> {
+            head:Item tail:(~Sep Item)* => {
+                let mut result: Vec<T> = vec![head];
+                result.extend(tail);
+                result
+            },
+        }
+
+        Tail<T; Item: T> -> Vec<T> {
+            head:Item tail:Tail<Item> => {
+                let mut result = vec![head];
+                result.extend(tail);
+                result
+            },
+            empty => Vec::new(),
+        }
+
+        Letter -> char { @['a' | 'b'] => self, }
+    }
+
+    #[parser]
     mod external {
         type Lexer = parse_it::CharLexer;
 
@@ -71,4 +117,40 @@ fn handwritten_rules_use_the_same_checkpoint_and_failure_semantics() {
         .unwrap_err()
         .to_string()
         .contains("consumes_input"));
+}
+
+#[test]
+fn value_parameters_can_read_earlier_named_captures_in_emit_and_check_modes() {
+    let parser = counted::Array::default();
+    assert_eq!(parser.parse("3:aaa").unwrap(), vec!['a'; 3]);
+    assert!(parser.parse("0:").unwrap().is_empty());
+    assert!(parser.parse("3:aa").is_err());
+    assert!(parser.check("3:aaa").is_ok());
+    assert!(parser.check("3:aa").is_err());
+    assert_eq!(
+        counted::Elements::default().parse("aa", 2).unwrap(),
+        vec!['a'; 2]
+    );
+    assert!(counted::Elements::default().check("aaa", 2).is_err());
+}
+
+#[test]
+fn templates_are_instantiated_with_inferred_or_explicit_types() {
+    assert_eq!(
+        templates::Letters::default().parse("a,b").unwrap(),
+        vec!['a', 'b']
+    );
+    assert_eq!(
+        templates::Explicit::default().parse("x;x").unwrap(),
+        vec!['x', 'x']
+    );
+    assert_eq!(
+        templates::Nested::default().parse("a,b;b").unwrap(),
+        vec![vec!['a', 'b'], vec!['b']]
+    );
+    assert_eq!(
+        templates::RightRecursive::default().parse("abb").unwrap(),
+        vec!['a', 'b', 'b']
+    );
+    assert!(templates::RightRecursive::default().check("abb").is_ok());
 }

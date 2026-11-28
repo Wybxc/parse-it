@@ -2,7 +2,7 @@
 
 use proc_macro2::{Span, TokenStream};
 
-use crate::syntax::{External, Recovery};
+use crate::syntax::{External, Parameter, Recovery};
 
 use super::capture::{CaptureShape, References};
 
@@ -32,6 +32,7 @@ pub(super) struct Rule {
     pub(super) recovery: Option<Recovery>,
     pub(super) vis: syn::Visibility,
     pub(super) output: syn::Type,
+    pub(super) parameters: Vec<Parameter>,
 }
 
 pub(super) struct Node {
@@ -88,7 +89,7 @@ impl Node {
             Kind::Bind(body) => &body.kind,
             kind => kind,
         };
-        if !matches!(head_call, Kind::Call(id) if *id == rule)
+        if !matches!(head_call, Kind::Call(id, args) if *id == rule && args.is_empty())
             || head.captures.len() != 1
             || construction.predicate.is_some()
             || construction.fallible
@@ -96,15 +97,62 @@ impl Node {
                 .first()
                 .is_some_and(|part| matches!(part.kind, Kind::Terminal(_)))
             || suffix.iter().any(|part| part.calls(rule))
+            || suffix.iter().any(Node::uses_runtime_values)
         {
             return None;
         }
         Some((construction, suffix))
     }
 
+    fn uses_runtime_values(&self) -> bool {
+        let mut references = References::default();
+        self.runtime_references(&mut references);
+        !references.is_empty()
+    }
+
+    pub(super) fn runtime_references(&self, references: &mut References) {
+        use syn::visit::Visit;
+
+        match &self.kind {
+            Kind::Call(_, arguments) => {
+                for argument in arguments {
+                    references.visit_expr(argument);
+                }
+            }
+            Kind::Repeat { body, bounds } => {
+                if let Bounds::Bounded { min, max } = bounds {
+                    references.visit_expr(min);
+                    if let Some(max) = max {
+                        references.visit_expr(max);
+                    }
+                }
+                body.runtime_references(references);
+            }
+            Kind::Sequence(parts)
+            | Kind::Choice {
+                branches: parts, ..
+            } => {
+                for part in parts {
+                    part.runtime_references(references);
+                }
+            }
+            Kind::Lookahead { body, .. } | Kind::WithSpan { body, .. } | Kind::Bind(body) => {
+                body.runtime_references(references);
+            }
+            Kind::List {
+                item, separator, ..
+            } => {
+                item.runtime_references(references);
+                separator.runtime_references(references);
+            }
+            Kind::Construct(action) => action.body.runtime_references(references),
+            _ => {}
+        }
+    }
+
     fn calls(&self, searched: RuleId) -> bool {
         match &self.kind {
-            Kind::Call(rule) => *rule == searched,
+            Kind::Call(rule, _) => *rule == searched,
             Kind::Sequence(parts)
             | Kind::Choice {
                 branches: parts, ..
@@ -123,7 +171,7 @@ impl Node {
 
     fn may_call_at_start(&self, searched: RuleId) -> bool {
         match &self.kind {
-            Kind::Call(rule) => *rule == searched,
+            Kind::Call(rule, _) => *rule == searched,
             Kind::Sequence(parts) => {
                 for part in parts {
                     if part.may_call_at_start(searched) {
@@ -187,7 +235,7 @@ pub(super) enum Kind {
         terminal: Terminal,
     },
     Terminal(Terminal),
-    Call(RuleId),
+    Call(RuleId, Vec<syn::Expr>),
     External(ExternalId),
     Sequence(Vec<Node>),
     Choice {

@@ -257,7 +257,7 @@ impl Atom {
                 Library::ManyUntil => args[1].can_match(productive),
                 _ => args.iter().all(|body| body.can_match(productive)),
             },
-            Self::NonTerminal(name) => productive.contains(name),
+            Self::NonTerminal(name) | Self::ValueCall(name, _) => productive.contains(name),
             Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 production.can_match(productive)
             }
@@ -281,7 +281,7 @@ impl Atom {
                 Library::ManyUntil => args[1].can_match_empty(nullable),
                 _ => args.iter().all(|body| body.can_match_empty(nullable)),
             },
-            Self::NonTerminal(name) => nullable.contains(name),
+            Self::NonTerminal(name) | Self::ValueCall(name, _) => nullable.contains(name),
             Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 production.can_match_empty(nullable)
             }
@@ -335,7 +335,7 @@ impl Atom {
                     }
                 }
             },
-            Self::NonTerminal(name) => calls.push(LeftCall {
+            Self::NonTerminal(name) | Self::ValueCall(name, _) => calls.push(LeftCall {
                 name: name.clone(),
                 in_lookahead,
             }),
@@ -414,6 +414,7 @@ impl Atom {
                 a == b && args_a.iter().zip(args_b).all(|(a, b)| a.same_as(b))
             }
             (Self::NonTerminal(a), Self::NonTerminal(b)) => a == b,
+            (Self::ValueCall(a, args_a), Self::ValueCall(b, args_b)) => a == b && args_a == args_b,
             (Self::Expect(a), Self::Expect(b)) => a == b,
             (Self::PatTerminal(a), Self::PatTerminal(b)) => a == b,
             (Self::TypePterminal(a), Self::TypePterminal(b)) => a == b,

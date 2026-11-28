@@ -3,7 +3,7 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::{visit_mut::VisitMut, Ident};
 
 use super::{
-    capture::{generated, materialize},
+    capture::{generated, materialize, References},
     core::{Bounds, Construction, Grammar, Kind, Node, Rule, RuleId, Terminal},
 };
 
@@ -84,6 +84,44 @@ impl Rule {
         }
         let parse_rule = rule_function(self.id, false);
         let check_rule = rule_function(self.id, true);
+        if !self.parameters.is_empty() {
+            let parameters = self.parameter_declarations();
+            let names = self
+                .parameters
+                .iter()
+                .map(|parameter| &parameter.name)
+                .collect::<Vec<_>>();
+            return quote! {
+                #emit
+                #check
+
+                #[derive(Debug, Default, Clone, Copy)]
+                #vis struct #name { _entry: () }
+
+                impl #name {
+                    #vis fn parse<'src>(&self, source: &'src str, #(#parameters),*)
+                        -> Result<#output, #runtime::Error>
+                    {
+                        let mut input = #runtime::ParserState::new(source);
+                        let memos = #memo_type::default();
+                        let output = #parse_rule(&mut input, &memos #(, #names)*)
+                            .map_err(#runtime::Failure::into_error)?;
+                        input.require_end()?;
+                        Ok(output)
+                    }
+
+                    #vis fn check<'src>(&self, source: &'src str, #(#parameters),*)
+                        -> Result<(), #runtime::Error>
+                    {
+                        let mut input = #runtime::ParserState::new(source);
+                        let memos = #memo_type::default();
+                        #check_rule(&mut input, &memos #(, #names)*)
+                            .map_err(#runtime::Failure::into_error)?;
+                        input.require_end()
+                    }
+                }
+            };
+        }
         quote! {
             #emit
             #check
@@ -113,6 +151,17 @@ impl Rule {
         }
     }
 
+    fn parameter_declarations(&self) -> Vec<TokenStream> {
+        self.parameters
+            .iter()
+            .map(|parameter| {
+                let name = &parameter.name;
+                let ty = &parameter.ty;
+                quote!(#name: #ty)
+            })
+            .collect()
+    }
+
     fn method(&self, context: &Context, checking: bool) -> TokenStream {
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
@@ -120,6 +169,7 @@ impl Rule {
         let name = &self.name;
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
+        let parameters = self.parameter_declarations();
         let output = if checking {
             quote!(())
         } else {
@@ -177,6 +227,7 @@ impl Rule {
             fn #method<'src>(
                 #state: &mut #runtime::ParserState<'src, Lexer>,
                 #memos: &#memo_type<'src>,
+                #(#parameters,)*
             ) -> ::std::result::Result<#output, #runtime::Failure> {
                 let result = #parse;
                 #trace
@@ -219,10 +270,10 @@ impl Emitter<'_> {
                 };
                 quote_spanned! {span=> #state.expect(#site, || #expected, |#fork| #body) }
             }
-            Kind::Call(rule) => {
+            Kind::Call(rule, arguments) => {
                 let function = rule_function(*rule, self.checking);
                 let memos = &self.context.memos;
-                let call = quote_spanned! {span=> #function(#state, #memos) };
+                let call = quote_spanned! {span=> #function(#state, #memos #(, #arguments)*) };
                 discard(call, silent && !self.checking)
             }
             Kind::External(id) => {
@@ -337,9 +388,20 @@ impl Emitter<'_> {
         let runtime = &self.context.crate_name;
         let mut bindings = Vec::with_capacity(parts.len());
         let mut slots = Vec::new();
-        for part in parts {
+        let mut later = References::default();
+        let mut live_after = Vec::with_capacity(parts.len());
+        for part in parts.iter().rev() {
+            live_after.push(later.clone());
+            part.runtime_references(&mut later);
+        }
+
+        let checking = self.checking;
+        for (part, references) in parts.iter().zip(live_after.iter().rev()) {
+            let need_binding = part.captures.needed_by(references);
+            self.checking = checking && !need_binding;
             let child = self.node(part, state, true);
-            let width = if self.checking {
+            self.checking = checking;
+            let width = if checking && !need_binding {
                 0
             } else {
                 part.captures.len()
@@ -354,8 +416,16 @@ impl Emitter<'_> {
                     })
                     .collect::<Vec<_>>();
                 let pattern = materialize(names.clone());
-                bindings.push(quote!(let #pattern = #child?;));
-                slots.extend(names);
+                let early = part
+                    .captures
+                    .bind_early(&names, references, checking, runtime);
+                bindings.push(quote! {
+                    let #pattern = #child?;
+                    #early
+                });
+                if !checking {
+                    slots.extend(names);
+                }
             }
         }
         let output = materialize(slots);
