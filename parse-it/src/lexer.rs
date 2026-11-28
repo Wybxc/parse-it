@@ -1,5 +1,7 @@
 //! Lexing and source positions.
 
+mod matcher;
+
 use std::{
     fmt,
     sync::atomic::{AtomicUsize, Ordering},
@@ -7,6 +9,7 @@ use std::{
 
 use regex_automata::{Anchored, Input, PatternID};
 
+pub use matcher::RuleMatcher;
 pub use regex_automata::meta::Regex;
 
 use crate::LexIt;
@@ -46,6 +49,8 @@ pub enum LexErrorKind {
     NoProgress,
     /// A user-defined lexical error.
     Custom,
+    /// The nested lexer depth limit was exhausted.
+    ResourceLimit,
 }
 
 /// An error encountered while scanning one token.
@@ -67,7 +72,7 @@ impl LexError {
             kind,
             span,
             message: None,
-            recoverable: kind != LexErrorKind::NoProgress,
+            recoverable: !matches!(kind, LexErrorKind::NoProgress | LexErrorKind::ResourceLimit),
         }
     }
 
@@ -141,6 +146,7 @@ pub struct LexerState<'src> {
     cursor: usize,
     input: &'src str,
     id: usize,
+    sublexer_depth: usize,
 }
 
 /// The source input passed to a lexer.
@@ -158,6 +164,7 @@ impl<'src> LexerState<'src> {
             cursor: 0,
             input,
             id,
+            sublexer_depth: 0,
         }
     }
 
@@ -179,6 +186,31 @@ impl<'src> LexerState<'src> {
         self.start = self.cursor;
         self.cursor = end.offset();
         Some(end.pattern())
+    }
+
+    #[doc(hidden)]
+    pub fn sublexer<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, LexError>,
+    ) -> Result<T, LexError> {
+        if self.sublexer_depth >= 128 {
+            return Err(
+                LexError::new(LexErrorKind::ResourceLimit, Span::empty(self.cursor))
+                    .with_message("nested lexer depth limit exceeded"),
+            );
+        }
+        self.sublexer_depth += 1;
+        let result = call(self);
+        self.sublexer_depth -= 1;
+        result
+    }
+
+    #[doc(hidden)]
+    pub fn run_rules(&mut self, matcher: &RuleMatcher) -> Option<PatternID> {
+        let (pattern, end) = matcher.search(self.input, self.cursor)?;
+        self.start = self.cursor;
+        self.cursor = end;
+        Some(pattern)
     }
 
     /// The raw source text covered by the current token.
@@ -259,6 +291,38 @@ impl<'src> LexerState<'src> {
         );
         self.start = cursor.start;
         self.cursor = cursor.cursor;
+    }
+}
+
+/// A stack of typed lexer modes. The initial mode is always available.
+#[derive(Debug, Clone)]
+pub struct ModeStack<M> {
+    initial: M,
+    nested: Vec<M>,
+}
+
+impl<M> ModeStack<M> {
+    /// Create a stack in the initial mode.
+    pub fn new(initial: M) -> Self {
+        Self {
+            initial,
+            nested: Vec::new(),
+        }
+    }
+
+    /// The currently active mode.
+    pub fn current(&self) -> &M {
+        self.nested.last().unwrap_or(&self.initial)
+    }
+
+    /// Enter a nested mode.
+    pub fn push(&mut self, mode: M) {
+        self.nested.push(mode);
+    }
+
+    /// Leave a nested mode and return it, when one is active.
+    pub fn pop(&mut self) -> Option<M> {
+        self.nested.pop()
     }
 }
 

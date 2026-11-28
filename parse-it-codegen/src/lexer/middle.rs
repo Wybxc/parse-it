@@ -30,4 +30,5 @@ pub struct Middle {
     pub items: Vec<syn::Item>,
     pub lexers: Vec<LexerImpl>,
     pub debug: bool,
+    pub longest_match: bool,
 }

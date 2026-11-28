@@ -11,6 +11,7 @@ pub struct Context {
     crate_name: TokenStream,
     lexbuf: syn::Ident,
     debug: bool,
+    longest_match: bool,
 }
 
 impl Middle {
@@ -20,6 +21,7 @@ impl Middle {
             crate_name: self.crate_name,
             lexbuf: format_ident!("__lexbuf", span = Span::mixed_site()),
             debug: self.debug,
+            longest_match: self.longest_match,
         };
 
         for lexer in self.lexers {
@@ -42,6 +44,7 @@ impl Middle {
 
 impl LexerImpl {
     pub fn expand(self, ctx: &Context) -> Result<TokenStream, TokenStream> {
+        let longest = ctx.longest_match;
         let name = self.name;
         let vis = self.vis;
         let inputs = self.inputs;
@@ -136,9 +139,9 @@ impl LexerImpl {
 
             impl #name {
                 thread_local! {
-                    static REGEX: #crate_name::lexer::Regex = #crate_name::lexer::Regex::new_many(
-                        &[#(#regexes),*]
-                    ).unwrap();
+                    static MATCHER: #crate_name::lexer::RuleMatcher = #crate_name::lexer::RuleMatcher::new(
+                        &[#(#regexes),*], #longest
+                    ).expect("valid lexer rules");
                 }
 
                 #[allow(
@@ -151,7 +154,7 @@ impl LexerImpl {
                     clippy::diverging_sub_expression
                 )]
                 #run_signature -> Result<Option<#ret_ty>, #crate_name::LexError> {
-                    Self::REGEX.with(|regex| {
+                    Self::MATCHER.with(|matcher| {
                         let mut #previous_offset = None;
                         'lex: loop {
                             let #offset = #lexbuf.cursor().offset();
@@ -161,7 +164,7 @@ impl LexerImpl {
                                 ));
                             }
                             #previous_offset = Some(#offset);
-                            if let Some(pat) = #lexbuf.run(regex) {
+                            if let Some(pat) = #lexbuf.run_rules(matcher) {
                                 let #token_start = #lexbuf.span().start;
                                 let #capture = #lexbuf.lexeme();
                                 let value = match pat.as_u32() as usize {
@@ -211,7 +214,8 @@ impl ExpandLexMacroVisitor {
 
 impl VisitMut for ExpandLexMacroVisitor {
     fn visit_macro_mut(&mut self, i: &mut syn::Macro) {
-        if i.path.is_ident("lex") {
+        let required = i.path.is_ident("lex_one");
+        if required || i.path.is_ident("lex") {
             struct LexMacro {
                 pub lexer: syn::Ident,
                 pub args: Vec<syn::Expr>,
@@ -239,7 +243,13 @@ impl VisitMut for ExpandLexMacroVisitor {
                 Ok(lex_macro) => {
                     let LexMacro { lexer, args } = lex_macro;
                     i.path = syn::parse_quote!(#crate_name::identity);
-                    i.tokens = quote! { #lexer::run(#lexbuf, #(#args),*)? };
+                    let input = format_ident!("__sublexer_input", span = Span::mixed_site());
+                    let call = quote!(#lexbuf.sublexer(|#input| #lexer::run(#input, #(#args),*))?);
+                    i.tokens = if required {
+                        quote! { (#call).ok_or_else(|| #lexbuf.error())? }
+                    } else {
+                        call
+                    };
                 }
                 Err(e) => self.failure.push(e.to_compile_error()),
             }

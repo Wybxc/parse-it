@@ -46,6 +46,7 @@ impl LexerMod {
             items: self.items,
             lexers,
             debug: self.config.debug,
+            longest_match: self.config.longest_match,
         };
         Ok(middle)
     }

@@ -91,6 +91,7 @@ pub struct ModuleConfig {
     pub parse_macros: Rc<Vec<syn::Path>>,
     pub debug: bool,
     pub lints: LintLevel,
+    pub longest_match: bool,
 }
 
 impl Default for ModuleConfig {
@@ -107,6 +108,7 @@ impl Default for ModuleConfig {
             ]),
             debug: false,
             lints: LintLevel::default(),
+            longest_match: true,
         }
     }
 }
@@ -143,6 +145,18 @@ impl ModuleConfig {
                         let value = meta.value()?;
                         let value = value.parse::<syn::LitBool>()?;
                         config.debug = value.value;
+                    } else if meta.path.is_ident("lexer_match") {
+                        let value = meta.value()?.parse::<syn::LitStr>()?;
+                        config.longest_match = match value.value().as_str() {
+                            "longest" => true,
+                            "ordered" => false,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "expected longest or ordered",
+                                ))
+                            }
+                        };
                     } else if meta.path.is_ident("lints") {
                         let value = meta.value()?.parse::<syn::LitStr>()?;
                         config.lints = match value.value().as_str() {

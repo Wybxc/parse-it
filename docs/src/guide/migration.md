@@ -83,3 +83,15 @@ one slot when it returns a tuple. Typed terminals such as `<T>` capture
 their values by default. Use `@` to keep literal terminals and `~` to
 discard a value. See the [grammar semantics](../reference/grammar.md) for
 the rules for grouping and repetition.
+
+## Longest lexer match
+
+Generated lexers choose the rule matching the most bytes at the current
+position. If multiple rules match that length, the first declared rule
+wins. Place a keyword before the identifier rule to recognize the keyword
+and still accept longer identifiers with the same prefix.
+
+Use `#[parse_it(lexer_match = "ordered")]` on a lexer module while migrating
+from ordered regex matching. `lex!(Rule)` reads an optional token from a
+sublexer and `lex_one!(Rule)` requires one. Stateful handwritten lexers can
+use `parse_it::lexer::ModeStack` for nested modes.
