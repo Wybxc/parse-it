@@ -78,6 +78,10 @@ fn main() -> Result<(), parse_it::Error> {
     let recovered = program.parse_recovering(source);
     assert_eq!(recovered.errors.len(), 1);
     assert_eq!(recovered.output.unwrap().len(), 2);
+    let tree = program.parse_syntax(source);
+    assert!(tree.is_complete());
+    assert_eq!(tree.diagnostics().len(), 1);
+    assert_eq!(tree.source(), source);
 
     println!("{ast:#?}");
     Ok(())

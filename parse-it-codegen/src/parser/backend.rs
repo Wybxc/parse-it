@@ -225,6 +225,14 @@ impl Rule {
                         Ok(output)
                     }
 
+                    #vis fn parse_syntax<'src>(&self, source: &'src str, #(#parameters),*)
+                        -> #runtime::SyntaxTree<'src>
+                    {
+                        let input = #runtime::ParserState::new(source);
+                        let memos = #memo_type::default();
+                        input.syntax_to_end_once(|input| #parse_rule(input, &memos #(, #names)*))
+                    }
+
                     #vis fn check<'src>(&self, source: &'src str, #(#parameters),*)
                         -> Result<(), #runtime::Error>
                     {
@@ -287,6 +295,7 @@ impl Rule {
         let parse = format_ident!("parse_with{}", suffix);
         let check = format_ident!("check_with{}", suffix);
         let recover = format_ident!("parse_recovering_with{}", suffix);
+        let syntax = format_ident!("parse_syntax_with{}", suffix);
         let mut bindings = Vec::new();
         let mut parameters = Vec::new();
         let mut arguments = Vec::new();
@@ -323,6 +332,11 @@ impl Rule {
             .iter()
             .map(|parameter| &parameter.name)
             .collect::<Vec<_>>();
+        let syntax_driver = if args.is_empty() {
+            quote!(syntax_to_end)
+        } else {
+            quote!(syntax_to_end_once)
+        };
         let recovery_method = args.is_empty().then(|| {
             quote! {
                 #vis fn #recover<'src>(&self, source: &'src str #(, #parameters)*)
@@ -346,6 +360,13 @@ impl Rule {
             {
                 #setup
                 input.check_to_end(|input| #check_rule(input, &memos #(, #names)*))
+            }
+
+            #vis fn #syntax<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+                -> #runtime::SyntaxTree<'src>
+            {
+                #setup
+                input.#syntax_driver(|input| #parse_rule(input, &memos #(, #names)*))
             }
 
             #recovery_method
@@ -520,7 +541,7 @@ impl Rule {
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*
             ) -> ::std::result::Result<#output, #runtime::Failure> {
-                let result = #parse;
+                let result = #state.syntax_rule(::std::stringify!(#name), |#state| #parse);
                 #trace
                 result
             }

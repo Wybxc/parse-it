@@ -66,9 +66,10 @@ pub use crate::{
     lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
     parser::{
-        Checkpoint, Diagnostic, Error, ErrorKind, Expected, Failure, IntoDiagnostic, Label,
-        ParseReport, ParserState, Prefix, Repair, ResourceLimits, Severity, SourceLocation,
-        Spanned, TokenIndex,
+        Checkpoint, DependencyRange, Diagnostic, Error, ErrorKind, Expected, Failure, GreenNode,
+        IntoDiagnostic, Label, ParseReport, ParserState, Prefix, Repair, ResourceLimits, Severity,
+        SourceLocation, Spanned, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree,
+        TokenIndex,
     },
 };
 
@@ -162,6 +163,15 @@ pub trait ParseIt {
                 end: state.offset(),
             },
         })
+    }
+
+    /// Build a lossless concrete syntax tree, using recovery when available.
+    ///
+    /// The first pass uses the strict grammar. The result retains the source
+    /// text and any diagnostics even if neither pass reached the end.
+    fn parse_syntax<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
+        let input = ParserState::new(source);
+        input.syntax_to_end(|state| self.parse_stream(state).map_err(Failure::from))
     }
 
     /// Parse the complete input, enabling grammar recovery points after a strict failure.

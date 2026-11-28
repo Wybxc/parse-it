@@ -40,6 +40,10 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
         self.input.source()
     }
 
+    pub(super) fn inspected(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(super) fn next_repair_id(&mut self) -> usize {
         self.next_repair += 1;
         self.next_repair
@@ -104,7 +108,19 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
                 Entry::Token { value, span }
             }
             Ok(None) => Entry::End(self.input.offset()),
-            Err(error) => {
+            Err(mut error) => {
+                if error.span.start < before
+                    || self
+                        .input
+                        .source()
+                        .get(error.span.start..error.span.end)
+                        .is_none()
+                {
+                    error.span = Span {
+                        start: before,
+                        end: self.input.offset().max(before),
+                    };
+                }
                 let resume = if error.is_recoverable() {
                     // A lexer may already be positioned after its invalid token.
                     if self.input.offset() <= error.span.start || self.input.offset() <= before {

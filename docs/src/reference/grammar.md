@@ -212,3 +212,22 @@ The grammar lints `shadowed_alternative`, `unused_rule`, and `unused_capture`
 can be configured with `#[allow(...)]`, `#[warn(...)]`, or `#[deny(...)]` on
 the module or rule. An unused private rule is diagnosed when the module
 defines public entries and none can reach that rule.
+
+## Lossless syntax trees
+
+Call `ParseIt::parse_syntax(source)` to build an immutable tree of successful
+rule invocations. The tree preserves matched and virtual lexer tokens,
+trivia, discarded text, and tokens synthesized by recovery. If parsing
+cannot finish, it retains the unparsed tail and its terminal diagnostic.
+Original text can be reconstructed by concatenating the leaves' source
+slices. Inserted leaves have empty spans.
+
+Tree construction uses the grammar's normal recognition and may evaluate
+semantic actions. Managed syntax methods roll back their state changes when
+the tree is returned. Entries with by-value rule parameters use a single
+strict pass, since arguments may be move-only.
+
+The tree reports consumed and inspected event ranges. Lookahead, unsuccessful
+alternatives, and EOF checks can extend the inspected range. These ranges
+support editor integrations and future incremental invalidation. Each call
+currently parses the source in a new session.

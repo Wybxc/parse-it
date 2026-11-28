@@ -135,6 +135,10 @@ fn recognition_mutations_affect_later_rules_and_stay_speculative_in_check() {
     let source = "typedef int T; T x;";
     parser.check_with_recognition(source, &mut types).unwrap();
     assert!(types.is_empty());
+    let syntax = parser.parse_syntax_with_recognition(source, &mut types);
+    assert!(syntax.is_complete());
+    assert!(syntax.diagnostics().is_empty());
+    assert!(types.is_empty());
     assert!(parser.check_with_recognition("T x;", &mut types).is_err());
 
     assert_eq!(

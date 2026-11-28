@@ -2,6 +2,7 @@
 
 mod buffer;
 mod error;
+mod syntax;
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -9,6 +10,11 @@ use self::buffer::{Entry, TokenBuffer};
 pub use self::error::{
     Diagnostic, Error, ErrorKind, Expected, Failure, IntoDiagnostic, Label, Repair, Severity,
     SourceLocation,
+};
+
+use self::syntax::Event;
+pub use self::syntax::{
+    DependencyRange, GreenNode, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree,
 };
 
 use crate::{
@@ -131,6 +137,7 @@ pub(crate) struct ParseEffects {
     pub(crate) recovered: Vec<Error>,
     retry_repetition: bool,
     insertion: Option<Rc<Insertion>>,
+    events: Vec<Event>,
 }
 
 impl ParseEffects {
@@ -172,6 +179,7 @@ pub struct ParserState<'src, L: LexIt, E: Environment = ()> {
     position: Checkpoint,
     effects: ParseEffects,
     recovering: bool,
+    tracing: bool,
     depth: usize,
     limits: ResourceLimits,
     choice: Option<u32>,
@@ -210,6 +218,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             position,
             effects: ParseEffects::default(),
             recovering: false,
+            tracing: false,
             depth: 0,
             limits,
             choice: None,
@@ -315,22 +324,27 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         expected: impl FnOnce() -> Option<Expected>,
         matches: impl FnOnce(&L::Token<'src>, &'src str) -> Option<T>,
     ) -> Result<T, Error> {
-        let mut input = self.input.borrow_mut();
-        let source = input.source();
-        match input.at(self.position.index.0) {
-            Entry::Token { value, span } => {
-                let matched = matches(value, &source[span.start..span.end]).ok_or_else(|| {
-                    Error::unexpected(*span, expected()).at_token(self.position.index)
-                })?;
-                self.position.index.0 += 1;
-                self.position.offset = span.end;
-                Ok(matched)
+        let (matched, span) = {
+            let mut input = self.input.borrow_mut();
+            let source = input.source();
+            match input.at(self.position.index.0) {
+                Entry::Token { value, span } => {
+                    let matched =
+                        matches(value, &source[span.start..span.end]).ok_or_else(|| {
+                            Error::unexpected(*span, expected()).at_token(self.position.index)
+                        })?;
+                    (matched, *span)
+                }
+                Entry::End(offset) => {
+                    return Err(Error::eof(*offset, expected()).at_token(self.position.index))
+                }
+                Entry::Error { error, .. } => return Err(error.clone().into()),
             }
-            Entry::End(offset) => {
-                Err(Error::eof(*offset, expected()).at_token(self.position.index))
-            }
-            Entry::Error { error, .. } => Err(error.clone().into()),
-        }
+        };
+        self.record_token(SyntaxTokenKind::Matched, span, Some(self.position.index));
+        self.position.index.0 += 1;
+        self.position.offset = span.end;
+        Ok(matched)
     }
 
     /// Report a custom error at the current byte offset.
@@ -369,6 +383,12 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     /// # Panics
     /// Panics if the fork belongs to another session or is behind this position.
     pub fn advance_to(&mut self, other: &Self) {
+        if self.tracing
+            && (self.position.index < other.position.index
+                || self.repair_snapshot() != other.repair_snapshot())
+        {
+            self.effects.events.extend_from_slice(&other.effects.events);
+        }
         self.advance_to_cursor(other.cursor());
         other.commit_transaction();
         if self.choice == other.choice {
@@ -409,6 +429,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             position: self.position,
             effects: ParseEffects::default(),
             recovering: self.recovering,
+            tracing: self.tracing,
             depth: self.depth,
             limits: self.limits,
             choice: self.choice,
@@ -453,6 +474,94 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     }
 
     #[doc(hidden)]
+    pub fn syntax_to_end<T>(
+        &self,
+        parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+    ) -> SyntaxTree<'src> {
+        let mut trace = self.fork();
+        trace.tracing = true;
+        let report = trace.recover_to_end(parser);
+        trace.syntax_tree(report.errors, report.output.is_some())
+    }
+
+    #[doc(hidden)]
+    pub fn syntax_to_end_once<T>(
+        &self,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> SyntaxTree<'src> {
+        let mut trace = self.fork();
+        trace.tracing = true;
+        match trace.parse_to_end(parser) {
+            Ok(_) => trace.syntax_tree(Vec::new(), true),
+            Err(error) => trace.syntax_tree(vec![error], false),
+        }
+    }
+
+    fn syntax_tree(&mut self, errors: Vec<Error>, complete: bool) -> SyntaxTree<'src> {
+        let dependency = DependencyRange {
+            consumed: TokenIndex(0)..self.position.index,
+            inspected: TokenIndex(0)..TokenIndex(self.input.borrow().inspected()),
+        };
+        SyntaxTree::build(
+            self.source(),
+            std::mem::take(&mut self.effects.events),
+            errors.iter().map(Error::diagnostic).collect(),
+            dependency,
+            complete,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn syntax_rule<T>(
+        &mut self,
+        name: &'static str,
+        parse: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if !self.tracing {
+            return parse(self);
+        }
+        let start = self.effects.events.len();
+        self.effects.events.push(Event::Start(name));
+        let result = parse(self);
+        if result.is_ok() {
+            self.effects.events.push(Event::Finish);
+        } else {
+            self.effects.events.truncate(start);
+        }
+        result
+    }
+
+    fn record_token(&mut self, kind: SyntaxTokenKind, span: Span, index: Option<TokenIndex>) {
+        if self.tracing {
+            self.effects
+                .events
+                .push(Event::Token(SyntaxToken { kind, span, index }));
+        }
+    }
+
+    fn record_repair(&mut self, error: Error) {
+        if self.tracing {
+            match error.repair() {
+                Some(Repair::Insert { at, expected }) => {
+                    self.record_token(SyntaxTokenKind::Inserted(expected.clone()), *at, None);
+                }
+                Some(Repair::Replace { span, expected }) => {
+                    self.record_token(
+                        SyntaxTokenKind::Inserted(expected.clone()),
+                        Span::empty(span.end),
+                        None,
+                    );
+                }
+                _ => {}
+            }
+            self.effects
+                .events
+                .push(Event::Error(Box::new(error.diagnostic())));
+        }
+        self.effects.recovered.push(error);
+    }
+
+    #[doc(hidden)]
     pub fn recover_to_end<T>(
         &mut self,
         mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
@@ -484,6 +593,10 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 Some(value)
             }
             Err(error) => {
+                if self.tracing {
+                    self.position = fork.position;
+                    self.effects.events = std::mem::take(&mut fork.effects.events);
+                }
                 errors.push(error);
                 None
             }
@@ -530,6 +643,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             self.effects.note(error);
         }
         self.effects.recovered.extend(effects.recovered);
+        self.effects.events.extend(effects.events);
         self.effects.retry_repetition |= effects.retry_repetition;
         if let Some(insertion) = effects.insertion {
             self.insertions = Some(insertion.clone());
@@ -1070,9 +1184,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 },
                 RepairStrategy::Insert => unreachable!(),
             };
-            fork.effects
-                .recovered
-                .push(failure.into_error().with_repair(repair));
+            fork.record_repair(failure.into_error().with_repair(repair));
             self.commit_from(fork);
             return Ok(());
         }
@@ -1107,34 +1219,39 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         self.effects.insertion = Some(insertion.clone());
         self.insertions = Some(insertion);
         let at = Span::empty(error.span.start);
-        self.effects
-            .recovered
-            .push(error.with_repair(Repair::Insert {
-                at,
-                expected: expected(),
-            }));
+        self.record_repair(error.with_repair(Repair::Insert {
+            at,
+            expected: expected(),
+        }));
         Ok(())
     }
 
     /// Discard one token or one recoverable lexer error at the current position.
     pub fn discard_current(&mut self) -> Result<Span, Failure> {
-        let mut input = self.input.borrow_mut();
-        let (span, end) = match input.at(self.position.index.0) {
-            Entry::Token { span, .. } => (*span, span.end),
-            Entry::Error {
-                error,
-                resume: Some(end),
-            } => (error.span, *end),
-            Entry::Error {
-                error,
-                resume: None,
-            } => return Err(error.clone().into()),
-            Entry::End(offset) => {
-                return Err(Error::eof(*offset, None)
-                    .at_token(self.position.index)
-                    .into())
+        let (span, end) = {
+            let mut input = self.input.borrow_mut();
+            match input.at(self.position.index.0) {
+                Entry::Token { span, .. } => (*span, span.end),
+                Entry::Error {
+                    error,
+                    resume: Some(end),
+                } => (error.span, *end),
+                Entry::Error {
+                    error,
+                    resume: None,
+                } => return Err(error.clone().into()),
+                Entry::End(offset) => {
+                    return Err(Error::eof(*offset, None)
+                        .at_token(self.position.index)
+                        .into())
+                }
             }
         };
+        let skipped = Span {
+            start: span.start.clamp(self.offset(), end),
+            end,
+        };
+        self.record_token(SyntaxTokenKind::Skipped, skipped, Some(self.position.index));
         self.position.index.0 += 1;
         self.position.offset = end;
         Ok(span)
@@ -1158,9 +1275,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             start: start.offset(),
             end: self.offset(),
         };
-        self.effects
-            .recovered
-            .push(error.with_repair(Repair::Custom { consumed }));
+        self.record_repair(error.with_repair(Repair::Custom { consumed }));
         Ok(value)
     }
 
@@ -1221,8 +1336,10 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             start: self.offset(),
             end: end.offset,
         };
+        drop(input);
+        self.record_token(SyntaxTokenKind::Skipped, skipped, None);
         self.position = end;
-        self.effects.recovered.push(
+        self.record_repair(
             failure
                 .into_error()
                 .with_repair(Repair::Synchronize { skipped }),
