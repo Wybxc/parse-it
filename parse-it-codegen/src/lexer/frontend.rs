@@ -63,9 +63,16 @@ impl Lexer {
         for rule in &self.rules {
             match &rule.pattern {
                 LexerPattern::Regex(lit_str) => {
-                    if let Err(e) = regex_syntax::parse(&lit_str.value()) {
-                        let e = format!("Invalid regex pattern: {e}");
-                        return Err(quote_spanned! { lit_str.span() => compile_error!(#e); });
+                    let regex = regex_syntax::parse(&lit_str.value()).map_err(|error| {
+                        syn::Error::new(lit_str.span(), format!("invalid lexer regex: {error}"))
+                            .to_compile_error()
+                    })?;
+                    if regex.properties().minimum_len() == Some(0) {
+                        return Err(syn::Error::new(
+                            lit_str.span(),
+                            "lexer regex can match zero bytes; use the parser end operator for EOF",
+                        )
+                        .to_compile_error());
                     }
                     rules.push(Rule {
                         pattern: lit_str.clone(),

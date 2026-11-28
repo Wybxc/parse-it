@@ -238,7 +238,7 @@ impl Atom {
     // Predicates are treated as potentially successful empty matches.
     fn can_match_empty(&self, nullable: &HashSet<syn::Ident>) -> bool {
         match self {
-            Self::Terminal(syn::Lit::Str(literal)) => literal.value().is_empty(),
+            Self::Empty(_) | Self::End(_) | Self::Cut(_) => true,
             Self::NonTerminal(name) => nullable.contains(name),
             Self::Sub(production) => production.can_match_empty(nullable),
             Self::Choice(first, rest) => {
@@ -305,6 +305,9 @@ impl Atom {
 
     fn same_as(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Empty(_), Self::Empty(_))
+            | (Self::End(_), Self::End(_))
+            | (Self::Cut(_), Self::Cut(_)) => true,
             (Self::Terminal(syn::Lit::Char(a)), Self::Terminal(syn::Lit::Char(b))) => {
                 a.value() == b.value()
             }

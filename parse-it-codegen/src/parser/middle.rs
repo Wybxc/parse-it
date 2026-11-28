@@ -1,6 +1,6 @@
 use hashlink::{LinkedHashMap, LinkedHashSet};
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote, quote_spanned};
+use quote::{quote, quote_spanned};
 use syn::{spanned::Spanned, visit::Visit};
 
 use crate::{hash::OrderedMap, syntax::Recovery};
@@ -138,6 +138,10 @@ impl Parsing {
         self
     }
 
+    pub fn control(op: Control, span: Span) -> Self {
+        Self::from_op(ParseOp::Control(op), Capture::Slient, span)
+    }
+
     pub fn just(c: syn::Lit, span: Span) -> Self {
         Self::from_op(ParseOp::Just(c), Capture::Slient, span)
     }
@@ -156,15 +160,8 @@ impl Parsing {
         Self::from_op(ParseOp::JustType(ty), Capture::Slient, span)
     }
 
-    pub fn call(name: syn::Ident, depends: Vec<ParserRef>, span: Span) -> Self {
-        Self::from_op(
-            ParseOp::Call {
-                parser: ParserRef::new(&name),
-                depends,
-            },
-            Capture::Loud,
-            span,
-        )
+    pub fn call(name: syn::Ident, span: Span) -> Self {
+        Self::from_op(ParseOp::Call(name), Capture::Loud, span)
     }
 
     pub fn map(self, f: syn::Expr) -> Self {
@@ -258,7 +255,14 @@ impl Parsing {
     }
 }
 
+pub enum Control {
+    Empty,
+    End,
+    Cut,
+}
+
 pub enum ParseOp {
+    Control(Control),
     /// ```ignore
     /// {state}.parse({lit})
     /// ```
@@ -274,13 +278,8 @@ pub enum ParseOp {
     /// })
     /// ```
     Pat(syn::Pat, Vec<syn::Ident>),
-    /// ```ignore
-    /// {parser}.parse_memo({state}, {..depends})
-    /// ```
-    Call {
-        parser: ParserRef,
-        depends: Vec<ParserRef>,
-    },
+    /// Call a rule in the same session.
+    Call(syn::Ident),
     /// ```ignore
     /// {parser}.map(|{cap}| {f})
     /// ```
@@ -295,66 +294,60 @@ pub enum ParseOp {
     ///     Err(e) => Err(e),
     /// }
     /// ```
-    Then { prev: Value, next: Box<Parsing> },
+    Then {
+        prev: Value,
+        next: Box<Parsing>,
+    },
     /// ```ignore
     /// match {prev} {
     ///     Ok(v1) => {next}.map(|_| v1),
     ///     Err(e) => Err(e),
     /// }
     /// ```
-    ThenIgnore { prev: Value, next: Box<Parsing> },
+    ThenIgnore {
+        prev: Value,
+        next: Box<Parsing>,
+    },
     /// ```ignore
     /// match {prev} {
     ///     Ok(_) => {next},
     ///     Err(e) => Err(e),
     /// }
     /// ```
-    IgnoreThen { prev: Value, next: Box<Parsing> },
+    IgnoreThen {
+        prev: Value,
+        next: Box<Parsing>,
+    },
     /// Repeat while matches consume input.
     Repeat {
         parser: Box<Parsing>,
         at_least: usize,
     },
     /// Match an expression if present.
-    Optional { parser: Box<Parsing> },
+    Optional {
+        parser: Box<Parsing>,
+    },
     /// Require an expression to match without consuming input.
-    LookAhead { parser: Box<Parsing> },
+    LookAhead {
+        parser: Box<Parsing>,
+    },
     /// Require an expression to fail without consuming input.
-    LookAheadNot { parser: Box<Parsing> },
+    LookAheadNot {
+        parser: Box<Parsing>,
+    },
     /// Use the first successful alternative.
-    Choice { parsers: Vec<Parsing> },
+    Choice {
+        parsers: Vec<Parsing>,
+    },
 }
 
 pub struct ParserImpl {
     pub name: syn::Ident,
-    pub curr: ParserRef,
     pub parser: Parsing,
     pub left_recursive: bool,
     pub recovery: Option<Recovery>,
     pub vis: syn::Visibility,
     pub ret_ty: syn::Type,
-    pub depends: Vec<(ParserRef, syn::Ident)>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct ParserRef(syn::Ident);
-
-impl ParserRef {
-    pub fn new(name: &syn::Ident) -> Self {
-        Self(format_ident!(
-            "__parser_{}",
-            name,
-            span = Span::mixed_site()
-        ))
-    }
-
-    pub fn curr() -> Self {
-        Self(format_ident!("self"))
-    }
-
-    pub fn as_ident(&self) -> &syn::Ident {
-        &self.0
-    }
 }
 
 pub struct Middle {

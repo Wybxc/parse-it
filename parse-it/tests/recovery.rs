@@ -21,6 +21,21 @@ parse_it! {
 
         pub Single -> Option<char> { Statement => self, }
 
+        pub LocallyStrict -> &'static str { value:Alternative Terminator => value, }
+
+        #[recover(until(';'), with = ())]
+        Terminator -> () { '!' ';' => (), }
+
+        pub Cut -> () {
+            'l' ^ ['a' | 'b'] end => (),
+            'l' 'c' end => (),
+        }
+
+        pub SpeculativeCut -> () {
+            &('l' ^ 'a') 'l' 'a' => (),
+            'l' 'c' => (),
+        }
+
         #[recover(until(';'), before('}'), with = None)]
         Statement -> Option<char> {
             c:@['a' | 'b'] ';' => Some(c),
@@ -43,7 +58,6 @@ parse_it! {
             "a" => (),
             ";" => (),
             "end" => (),
-            r"$" => (),
         }
     }
 
@@ -138,4 +152,27 @@ fn recovery_skips_unrecognized_characters_and_ignores_trailing_trivia() {
     let report = tokens::Records::default().parse_recovering(" \n ");
     assert_eq!(report.output, Some(Vec::new()));
     assert!(report.errors.is_empty());
+}
+
+#[test]
+fn a_later_error_does_not_let_recovery_replace_a_valid_alternative() {
+    let input = "x;?;";
+    let report = grammar::LocallyStrict::default().parse_recovering(input);
+    assert_eq!(report.output, Some("another alternative"));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].found(input), Some("?"));
+}
+
+#[test]
+fn cut_preserves_nested_choice_and_is_scoped_to_lookahead() {
+    use parse_it::Expected;
+
+    let parser = grammar::Cut::default();
+    assert!(parser.parse("lb").is_ok());
+    let error = parser.parse("lc").unwrap_err();
+    assert_eq!(
+        error.expected(),
+        &[Expected::Char('a'), Expected::Char('b')]
+    );
+    assert!(grammar::SpeculativeCut::default().parse("lc").is_ok());
 }

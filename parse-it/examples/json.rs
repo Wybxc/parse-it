@@ -23,6 +23,15 @@ parse_it::parse_it! {
             Punct,
         }
 
+        impl parse_it::lexer::TryConvert<String> for Token {
+            fn try_convert(&self) -> Option<String> {
+                match self {
+                    Self::String(value) => Some(value.clone()),
+                    _ => None,
+                }
+            }
+        }
+
         pub Initial -> Token {
             r"\s+" => continue, // Skip whitespace
             Number => Token::Number(self),
@@ -85,12 +94,12 @@ parse_it::parse_it! {
         }
 
         Key -> String {
-            Token::String(buf) => buf
+            <String> => self
         }
 
         pub Value -> JsonValue {
             Token::Number(i) => JsonValue::Number(i),
-            Token::String(buf) => JsonValue::String(buf),
+            <String> => JsonValue::String(self),
             &Token::Keyword "true" => JsonValue::Boolean(true),
             &Token::Keyword "false" => JsonValue::Boolean(false),
             &Token::Keyword "null" => JsonValue::Null,

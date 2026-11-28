@@ -469,6 +469,9 @@ impl syn::parse::Parse for Part {
 /// ```
 #[derive(Debug)]
 pub enum Atom {
+    Empty(proc_macro2::Span),
+    End(proc_macro2::Span),
+    Cut(proc_macro2::Span),
     Terminal(syn::Lit),
     PatTerminal(syn::Pat),
     TypePterminal(syn::Type),
@@ -485,7 +488,9 @@ pub enum Atom {
 impl syn::parse::Parse for Atom {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let lookahead = input.lookahead1();
-        let atom = if lookahead.peek(syn::token::Paren) {
+        let atom = if lookahead.peek(Token![^]) {
+            Atom::Cut(input.parse::<Token![^]>()?.span)
+        } else if lookahead.peek(syn::token::Paren) {
             // Atom ::= '(' Production ')'
             let content;
             syn::parenthesized!(content in input);
@@ -511,6 +516,15 @@ impl syn::parse::Parse for Atom {
             input.parse::<Token![>]>()?;
             Atom::TypePterminal(ty)
         } else if lookahead.peek(syn::Ident) {
+            let ident = input.fork().parse::<syn::Ident>()?;
+            if ident == "empty" || ident == "end" {
+                input.parse::<syn::Ident>()?;
+                return Ok(if ident == "empty" {
+                    Atom::Empty(ident.span())
+                } else {
+                    Atom::End(ident.span())
+                });
+            }
             let fork = input.fork();
             if let Ok(pat) = fork.call(syn::Pat::parse_single) {
                 if matches!(&pat, syn::Pat::Ident(_)) {

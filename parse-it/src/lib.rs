@@ -58,77 +58,89 @@ pub mod parser;
 pub use parse_it_macros::parse_it;
 
 pub use crate::{
-    lexer::{CharLexer, Cursor, LexError, LexerState},
+    lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
-    parser::{Error, ErrorKind, Expected, ParseReport, ParserState, Prefix},
+    parser::{
+        Checkpoint, Error, ErrorKind, Expected, Failure, ParseReport, ParserState, Prefix,
+        ResourceLimits, TokenIndex,
+    },
 };
 
-/// A lexer.
+/// A lexer that reads forward through one source session.
 pub trait LexIt {
-    /// The token type.
-    type Token<'a>;
+    /// The token type, which may borrow from the source.
+    type Token<'src>;
 
-    /// Create a new lexer instance.
+    /// Create a fresh lexer instance.
     fn new() -> Self;
 
-    /// Get the next token from the lexer.
-    fn next<'a>(&self, lexbuf: &mut LexerState<'a>) -> Option<Self::Token<'a>>;
-
-    /// Get the next token, distinguishing a lexing error from the end of the stream.
+    /// Produce the next token or report a lexical failure.
     ///
-    /// The default adapter treats `None` as an error if source bytes remain
-    /// after calling [`Self::next`]. Lexers can override this method to report
-    /// errors at EOF or to end a token stream deliberately before EOF.
-    fn try_next<'a>(
-        &self,
-        lexbuf: &mut LexerState<'a>,
-    ) -> Result<Option<Self::Token<'a>>, LexError> {
-        let token = self.next(lexbuf);
-        if token.is_none() && !lexbuf.is_empty() {
-            Err(lexbuf.error())
-        } else {
-            Ok(token)
-        }
+    /// A recoverable error may leave the input at the first invalid character
+    /// or advance it over the invalid token. An unrecoverable error ends lexing.
+    fn try_next<'src>(
+        &mut self,
+        input: &mut LexerInput<'src>,
+    ) -> Result<Option<Self::Token<'src>>, LexError>;
+
+    /// Read a token and discard any lexical error.
+    fn next<'src>(&mut self, input: &mut LexerInput<'src>) -> Option<Self::Token<'src>> {
+        self.try_next(input).ok().flatten()
     }
 }
 
 /// A parser.
 pub trait ParseIt {
     /// The lexer type.
-    type Lexer: LexIt + Clone;
-    /// The parser output type.
-    type Output;
+    type Lexer: LexIt;
+    /// The parser output, which can borrow from the source.
+    ///
+    /// The output lifetime is tied to the source.
+    ///
+    /// ```compile_fail,E0597
+    /// use parse_it::{parse_it, ParseIt};
+    /// parse_it! {
+    ///     #[parser]
+    ///     mod grammar {
+    ///         type Lexer = parse_it::CharLexer;
+    ///         pub Word -> &'src str { @"a" => self, }
+    ///     }
+    /// }
+    /// let value;
+    /// {
+    ///     let source = String::from("a");
+    ///     value = grammar::Word::default().parse(&source).unwrap();
+    /// }
+    /// println!("{value}");
+    /// ```
+    type Output<'src>;
 
-    /// Parse from a [`ParserState`].
-    fn parse_stream<'a>(
+    /// Parse from an existing input session.
+    fn parse_stream<'src>(
         &self,
-        state: &mut ParserState<'a, Self::Lexer>,
-    ) -> Result<Self::Output, Error>;
+        state: &mut ParserState<'src, Self::Lexer>,
+    ) -> Result<Self::Output<'src>, Error>;
 
     /// Parse a complete token stream, accepting trailing trivia skipped by the lexer.
-    fn parse(&self, input: &str) -> Result<Self::Output, Error> {
+    fn parse<'src>(&self, input: &'src str) -> Result<Self::Output<'src>, Error> {
         let mut state = ParserState::new(input);
-        let output = self
-            .parse_stream(&mut state)
-            .map_err(|error| state.take_error(error))?;
+        let output = self.parse_stream(&mut state)?;
         state.require_end()?;
         Ok(output)
     }
 
     /// An alias for [`Self::parse`].
-    fn parse_complete(&self, input: &str) -> Result<Self::Output, Error> {
+    fn parse_complete<'src>(&self, input: &'src str) -> Result<Self::Output<'src>, Error> {
         self.parse(input)
     }
 
     /// Parse a prefix and return its output and consumed UTF-8 byte range.
-    fn parse_prefix(&self, input: &str) -> Result<Prefix<Self::Output>, Error> {
+    fn parse_prefix<'src>(&self, input: &'src str) -> Result<Prefix<Self::Output<'src>>, Error> {
         let mut state = ParserState::new(input);
-        let output = self
-            .parse_stream(&mut state)
-            .map_err(|error| state.take_error(error))?;
+        let output = self.parse_stream(&mut state)?;
         Ok(Prefix {
             output,
-            consumed: lexer::Span {
+            consumed: Span {
                 start: 0,
                 end: state.offset(),
             },
@@ -137,21 +149,32 @@ pub trait ParseIt {
 
     /// Parse the complete input, enabling grammar recovery points after a strict failure.
     ///
-    /// A successful repair contributes a diagnostic and a grammar-defined placeholder.
     /// Semantic actions can run speculatively and may run again during recovery.
-    fn parse_recovering(&self, input: &str) -> ParseReport<Self::Output> {
-        if let Ok(output) = self.parse(input) {
-            return ParseReport {
-                output: Some(output),
-                errors: Vec::new(),
-            };
+    fn parse_recovering<'src>(&self, input: &'src str) -> ParseReport<Self::Output<'src>> {
+        let mut state = ParserState::new(input);
+        let mut strict = state.fork();
+        let result = self
+            .parse_stream(&mut strict)
+            .and_then(|output| strict.require_end().map(|()| output));
+        match result {
+            Ok(output) => {
+                return ParseReport {
+                    output: Some(output),
+                    errors: Vec::new(),
+                }
+            }
+            Err(error) if !error.can_synchronize() => {
+                return ParseReport {
+                    output: None,
+                    errors: vec![error],
+                };
+            }
+            Err(_) => {}
         }
 
-        let mut state = ParserState::new(input);
         state.enable_recovery();
         let result = self
             .parse_stream(&mut state)
-            .map_err(|error| state.take_error(error))
             .and_then(|output| state.require_end().map(|()| output));
         let mut errors = state.take_effects().recovered;
         let output = match result {

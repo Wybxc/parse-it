@@ -19,7 +19,6 @@ parse_it! {
 
         Item -> () {
             'é' => (),
-            &'b' => (),
         }
     }
 
@@ -27,7 +26,6 @@ parse_it! {
     mod lex {
         pub Tokens -> u8 {
             "é" => 1,
-            r"$" => 0,
         }
     }
 
@@ -36,7 +34,7 @@ parse_it! {
         type Lexer = super::lex::Tokens;
 
         pub Values -> Vec<u8> {
-            @<u8>* => self,
+            @<u8>* end => self,
         }
     }
 }
@@ -65,7 +63,7 @@ fn repetition_counts_only_consuming_matches() {
 }
 
 #[test]
-fn a_zero_width_token_can_end_repetition_after_a_consuming_token() {
+fn explicit_eof_ends_the_token_stream_after_a_consuming_token() {
     let parser = token_grammar::Values::default();
 
     assert_eq!(parser.parse("é").unwrap(), vec![1]);

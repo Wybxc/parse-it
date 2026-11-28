@@ -11,7 +11,7 @@ parse_it::parse_it! {
             Ident(&'a str)
         }
 
-        pub Initial -> Token<'lex> {
+        pub Initial -> Token<'src> {
             r"\s" => continue,
             "\"" => {
                 let mut buf = String::new();
@@ -42,7 +42,7 @@ fn main() {
         42
         identifier
     "#;
-    let lexer = lex::Initial::new();
+    let mut lexer = lex::Initial::new();
     let mut lexbuf = LexerState::new(src);
     while let Some(token) = lexer.next(&mut lexbuf) {
         println!("{token:?}");

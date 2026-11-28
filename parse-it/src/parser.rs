@@ -1,23 +1,16 @@
-//! Basic definitions for working with the parser.
-//!
-//! If you're looking for a convenient way to parse data, you don't need to dive into
-//! the details of the parser. The [`ParseIt::parse`] method abstracts away all the
-//! complexity, making it easy to use.
-//!
-//! However, if you're interested in learning more about how the parser works under the
-//! hood, you can refer to the [`ParserState`] documentation.
-//!
-//! [`ParseIt::parse`]: crate::ParseIt::parse
+//! Parser checkpoints, diagnostics and transactional input.
 
+mod buffer;
 mod error;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
-pub use self::error::{Error, ErrorKind, Expected};
+use self::buffer::{Entry, TokenBuffer};
+pub use self::error::{Error, ErrorKind, Expected, Failure};
 
 use crate::{
-    lexer::{Cursor, LexerState, Span, TryConvert},
-    LexIt,
+    lexer::{Span, TryConvert},
+    LexIt, LexerState,
 };
 
 /// A successful prefix parse and the source bytes it consumed.
@@ -32,16 +25,66 @@ pub struct Prefix<T> {
 /// The result of parsing with recovery enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseReport<T> {
-    /// The parsed value, including any placeholders, if the parser reached the end of input.
+    /// The parsed value, including placeholders, if parsing reached the end.
     pub output: Option<T>,
-    /// Errors from committed repairs, followed by a fatal error if parsing could not finish.
+    /// Committed repairs and any error that prevented a complete parse.
     pub errors: Vec<Error>,
+}
+
+/// An event index in the token stream, independent of source byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokenIndex(usize);
+
+impl TokenIndex {
+    /// The number of input events preceding this position.
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// A parser position tied to a single input session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Checkpoint {
+    session: usize,
+    index: TokenIndex,
+    offset: usize,
+}
+
+impl Checkpoint {
+    /// The index of the next input event.
+    pub fn token_index(self) -> TokenIndex {
+        self.index
+    }
+
+    /// The byte offset after the previously consumed input.
+    pub fn offset(self) -> usize {
+        self.offset
+    }
+}
+
+/// Bounds on recursive parser calls and consecutive zero-width lexer tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceLimits {
+    /// Maximum number of active rule invocations.
+    pub max_rule_depth: usize,
+    /// Maximum number of consecutive virtual tokens at one source offset.
+    pub max_virtual_tokens: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_rule_depth: 128,
+            max_virtual_tokens: 1024,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParseEffects {
     pub(crate) farthest: Option<Error>,
     pub(crate) recovered: Vec<Error>,
+    retry_repetition: bool,
 }
 
 impl ParseEffects {
@@ -53,98 +96,105 @@ impl ParseEffects {
     }
 }
 
-/// The inner state of a parser.
+/// A parser position and its speculative effects over a shared input session.
 ///
-/// `ParserState` is a cursor over the lexer and keeps track of the current position
-/// in the source code. It is used to drive the parsing process.
-///
-/// # Writing a Parser
-///
-/// A parser takes a mutable reference to the state and returns the parsed result or an error.
-///
-/// Use [`ParserState::parse_with`] to read a token from the lexer and advance
-/// the state by one token.
+/// A fork reads the same buffered tokens. Its position and diagnostic effects
+/// are committed only when the caller explicitly accepts the fork.
 ///
 /// ```
-/// # use parse_it::*;
-/// fn parse_abc(state: &mut ParserState<CharLexer>) -> Result<char, Error> {
-///     state.parse_char('a')?;
-///     state.parse_char('b')?;
-///     state.parse_char('c')?;
-///     Ok('c')
-/// }
+/// use parse_it::{CharLexer, ParserState};
 ///
-/// let mut state = ParserState::new("abc");
-/// parse_abc(&mut state).unwrap();
+/// let mut state = ParserState::<CharLexer>::new("aé");
+/// let mut fork = state.fork();
+/// assert_eq!(fork.parse_char('a').unwrap(), 'a');
+/// assert!(fork.parse_char('b').is_err());
+/// assert_eq!(fork.offset(), 1);
+/// state.advance_to(&fork);
+/// assert_eq!(state.parse_char('é').unwrap(), 'é');
 /// assert!(state.is_empty());
 /// ```
-///
-/// # Speculative Parsing
-///
-/// `ParserState` allows you to create a fork of the current state via the
-/// [`fork`](ParserState::fork) method, and join it back to the original state
-/// later via the [`advance_to`](ParserState::advance_to) method. This is useful
-/// for speculative parsing.
-///
-/// It's important to note that `ParserState` can only move forward and not
-/// backward. When joining a fork back to the original state, it must be
-/// ensured that the fork is at a position beyond or equal to the original
-/// state.
-///
-/// ```
-/// # use parse_it::*;
-/// fn parse_option(
-///     state: &mut ParserState<CharLexer>,
-///     parser: impl Fn(&mut ParserState<CharLexer>) -> Result<char, Error>
-/// ) -> Result<Option<char>, Error> {
-///     let fork = &mut state.fork();
-///     match parser(fork) {
-///         Ok(c) => {
-///             state.advance_to(fork);
-///             Ok(Some(c))
-///         }
-///         Err(_) => Ok(None),
-///     }
-/// }
-///
-/// let mut state = ParserState::new("aaa");
-/// assert_eq!(parse_option(&mut state, |state| state.parse_char('a')).unwrap(), Some('a'));
-/// assert_eq!(parse_option(&mut state, |state| state.parse_char('b')).unwrap(), None);
-/// ```
-pub struct ParserState<'a, L> {
-    lexer: L,
-    lexbuf: LexerState<'a>,
-    stack: Rc<RefCell<Vec<(&'static str, usize)>>>,
+pub struct ParserState<'src, L: LexIt> {
+    input: Rc<RefCell<TokenBuffer<'src, L>>>,
+    position: Checkpoint,
     effects: ParseEffects,
     recovering: bool,
+    depth: usize,
+    limits: ResourceLimits,
+    choice: Option<u32>,
+    cut: bool,
 }
 
-impl<'a, L: LexIt + Clone> ParserState<'a, L> {
-    /// Create a new parser state from the given lexer.
-    pub fn new(input: &'a str) -> Self {
+impl<'src, L: LexIt> ParserState<'src, L> {
+    /// Create a new parser session for this source.
+    pub fn new(input: &'src str) -> Self {
+        Self::with_limits(input, ResourceLimits::default())
+    }
+
+    /// Create a session with custom resource limits.
+    pub fn with_limits(input: &'src str, limits: ResourceLimits) -> Self {
+        let input = LexerState::new(input);
+        let position = Checkpoint {
+            session: input.id(),
+            index: TokenIndex(0),
+            offset: 0,
+        };
         Self {
-            lexer: L::new(),
-            lexbuf: LexerState::new(input),
-            stack: Rc::new(RefCell::new(Vec::new())),
+            input: Rc::new(RefCell::new(TokenBuffer::new(
+                input,
+                limits.max_virtual_tokens,
+            ))),
+            position,
             effects: ParseEffects::default(),
             recovering: false,
+            depth: 0,
+            limits,
+            choice: None,
+            cut: false,
         }
     }
 
-    /// Get the current parsing position.
-    pub fn cursor(&self) -> Cursor {
-        self.lexbuf.cursor()
+    /// Get the current parsing checkpoint.
+    pub fn cursor(&self) -> Checkpoint {
+        self.position
     }
 
-    /// The byte offset at which the next token can be read.
+    /// The byte offset after the previously consumed input.
     pub fn offset(&self) -> usize {
-        self.cursor().offset()
+        self.position.offset
     }
 
-    /// Read the next token and try to convert it to a value.
+    /// The original source text.
+    pub fn source(&self) -> &'src str {
+        self.input.borrow().source()
+    }
+
+    /// The source range between a previous checkpoint and this position.
+    ///
+    /// For a recognized token range, leading and trailing trivia are excluded.
+    ///
+    /// # Panics
+    /// Panics if the checkpoint comes from another session or is ahead of this position.
+    pub fn span_since(&self, start: Checkpoint) -> Span {
+        assert_eq!(
+            self.position.session, start.session,
+            "checkpoint belongs to another input"
+        );
+        assert!(
+            start.index <= self.position.index,
+            "checkpoint is ahead of the parser"
+        );
+        self.input
+            .borrow()
+            .span(start.index.0, self.position.index.0)
+            .unwrap_or_else(|| Span::empty(start.offset))
+    }
+
+    /// Match a borrowed token, committing only when the conversion succeeds.
+    ///
+    /// The closure may return owned values or references into the source.
     pub fn parse_with<T>(
         &mut self,
-        matches: impl FnOnce(L::Token<'a>) -> Option<T>,
+        matches: impl FnOnce(&L::Token<'src>) -> Option<T>,
     ) -> Result<T, Error> {
         self.parse_token(|| None, |token, _| matches(token))
     }
@@ -153,7 +203,7 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     pub fn parse_pattern<T>(
         &mut self,
         pattern: &'static str,
-        matches: impl FnOnce(L::Token<'a>) -> Option<T>,
+        matches: impl FnOnce(&L::Token<'src>) -> Option<T>,
     ) -> Result<T, Error> {
         self.parse_token(
             || Some(Expected::Pattern(pattern)),
@@ -161,13 +211,10 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
         )
     }
 
-    /// Parse a token that can be converted to the given type.
-    ///
-    /// The `<T>` grammar terminal uses this method and converts the token
-    /// with [`TryConvert<T>`].
+    /// Parse a token convertible to the target type.
     pub fn parse_type<T>(&mut self) -> Result<T, Error>
     where
-        L::Token<'a>: TryConvert<T>,
+        L::Token<'src>: TryConvert<T>,
     {
         self.parse_token(
             || Some(Expected::Type(std::any::type_name::<T>())),
@@ -184,7 +231,7 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     }
 
     /// Parse a token that exactly matches the given string.
-    pub fn parse_str(&mut self, literal: &str) -> Result<&'a str, Error> {
+    pub fn parse_str(&mut self, literal: &str) -> Result<&'src str, Error> {
         self.parse_token(
             || Some(Expected::Literal(literal.to_owned())),
             |_, lexeme| (lexeme == literal).then_some(lexeme),
@@ -194,38 +241,49 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     fn parse_token<T>(
         &mut self,
         expected: impl FnOnce() -> Option<Expected>,
-        matches: impl FnOnce(L::Token<'a>, &'a str) -> Option<T>,
+        matches: impl FnOnce(&L::Token<'src>, &'src str) -> Option<T>,
     ) -> Result<T, Error> {
-        match self.lexer.try_next(&mut self.lexbuf)? {
-            Some(token) => matches(token, self.lexbuf.lexeme())
-                .ok_or_else(|| Error::unexpected(self.lexbuf.span(), expected())),
-            None => Err(Error::eof(self.offset(), expected())),
+        let mut input = self.input.borrow_mut();
+        let source = input.source();
+        match input.at(self.position.index.0) {
+            Entry::Token { value, span } => {
+                let matched = matches(value, &source[span.start..span.end])
+                    .ok_or_else(|| Error::unexpected(*span, expected()))?;
+                self.position.index.0 += 1;
+                self.position.offset = span.end;
+                Ok(matched)
+            }
+            Entry::End(offset) => Err(Error::eof(*offset, expected())),
+            Entry::Error { error, .. } => Err(error.clone().into()),
         }
     }
 
     /// Report a custom error at the current byte offset.
     pub fn error(&self) -> Error {
-        let offset = self.offset();
-        Error::new(Span {
-            start: offset,
-            end: offset,
-        })
+        Error::new(Span::empty(self.offset()))
     }
 
-    /// Whether the parser is at the end of the input.
+    /// Whether the lexer reached the end of the token stream.
     pub fn is_empty(&self) -> bool {
-        self.lexbuf.is_empty()
+        matches!(
+            self.input.borrow_mut().at(self.position.index.0),
+            Entry::End(_)
+        )
     }
 
-    /// Advance the state to the given state.
+    /// Advance to an accepted fork and commit its diagnostic effects.
     ///
     /// # Panics
-    /// Panics if the given state is before the current state.
+    /// Panics if the fork belongs to another session or is behind this position.
     pub fn advance_to(&mut self, other: &Self) {
         let start = self.offset();
         self.advance_to_cursor(other.cursor());
+        if self.choice == other.choice {
+            self.cut |= other.cut;
+        }
+        self.effects.retry_repetition |= other.effects.retry_repetition;
         if let Some(error) = &other.effects.farthest {
-            self.note(error.clone());
+            self.effects.note(error.clone());
         }
         self.effects.recovered.extend(
             other
@@ -237,23 +295,30 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
         );
     }
 
-    /// Advance the state to the given position.
+    /// Advance to a checkpoint from this session.
     ///
     /// # Panics
-    /// Panics if the given position is before the current position.
-    pub fn advance_to_cursor(&mut self, cursor: Cursor) {
-        assert!(cursor >= self.lexbuf.cursor(), "you cannot rewind");
-        self.lexbuf.advance_to_cursor(cursor);
+    /// Panics if the checkpoint belongs to another session or is behind this position.
+    pub fn advance_to_cursor(&mut self, cursor: Checkpoint) {
+        assert_eq!(
+            cursor.session, self.position.session,
+            "checkpoint belongs to another input"
+        );
+        assert!(cursor.index >= self.position.index, "you cannot rewind");
+        self.position = cursor;
     }
 
-    /// Create a fork of the current state for speculative parsing.
+    /// Create a speculative parser position.
     pub fn fork(&self) -> Self {
         Self {
-            lexer: self.lexer.clone(),
-            lexbuf: self.lexbuf.clone(),
-            stack: self.stack.clone(),
+            input: self.input.clone(),
+            position: self.position,
             effects: ParseEffects::default(),
             recovering: self.recovering,
+            depth: self.depth,
+            limits: self.limits,
+            choice: self.choice,
+            cut: false,
         }
     }
 
@@ -265,71 +330,194 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
         self.recovering
     }
 
+    pub(crate) fn rule_fork(&self) -> Result<Self, Failure> {
+        if self.depth >= self.limits.max_rule_depth {
+            return Err(Failure::Fatal(Error::resource(
+                Span::empty(self.offset()),
+                "rule depth limit exceeded",
+            )));
+        }
+        let mut fork = self.fork();
+        fork.depth += 1;
+        fork.choice = None;
+        Ok(fork)
+    }
+
     pub(crate) fn take_effects(&mut self) -> ParseEffects {
         std::mem::take(&mut self.effects)
     }
 
-    pub(crate) fn apply(&mut self, end: Cursor, effects: ParseEffects) {
+    pub(crate) fn apply(&mut self, end: Checkpoint, effects: ParseEffects) {
         self.advance_to_cursor(end);
         if let Some(error) = effects.farthest {
-            self.note(error);
+            self.effects.note(error);
         }
         self.effects.recovered.extend(effects.recovered);
+        self.effects.retry_repetition |= effects.retry_repetition;
     }
 
     pub(crate) fn require_end(&mut self) -> Result<(), Error> {
-        let mut fork = self.fork();
-        let result = match fork.lexer.try_next(&mut fork.lexbuf) {
-            Ok(None) => Ok(()),
-            // EOF markers can be zero-width and remain available after matching one.
-            Ok(Some(_)) if fork.is_empty() && fork.lexbuf.lexeme().is_empty() => Ok(()),
-            Ok(Some(_)) => Err(Error::unexpected(
-                fork.lexbuf.span(),
-                Some(Expected::EndOfInput),
-            )),
-            Err(error) => Err(error.into()),
-        };
-        result.map_err(|error| self.take_error(error))
+        self.end()
+            .map_err(|failure| self.take_error(failure.into_error()))
     }
 
     pub(crate) fn take_error(&mut self, error: Error) -> Error {
+        if error.is_hard() {
+            return error;
+        }
         match self.effects.farthest.take() {
             Some(farthest) => farthest.merge(error),
             None => error,
         }
     }
 
-    #[doc(hidden)]
-    pub fn note(&mut self, error: Error) {
-        self.effects.note(error);
+    pub(crate) fn resolve(&mut self, failure: Failure) -> Failure {
+        match failure {
+            Failure::Mismatch(error) => {
+                let error = self.take_error(error);
+                match self.choice {
+                    Some(boundary) if self.cut => Failure::Committed { boundary, error },
+                    _ => Failure::Mismatch(error),
+                }
+            }
+            other => other,
+        }
     }
 
     #[doc(hidden)]
-    pub fn attempt<T>(
-        &mut self,
-        parser: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut fork = self.fork();
-        match parser(&mut fork) {
-            Ok(value) => {
-                self.apply(fork.cursor(), fork.effects);
-                Ok(value)
+    pub fn cut(&mut self) {
+        self.cut = true;
+    }
+
+    #[doc(hidden)]
+    pub fn end(&self) -> Result<(), Failure> {
+        match self.input.borrow_mut().at(self.position.index.0) {
+            Entry::End(_) => Ok(()),
+            Entry::Token { span, .. } => {
+                Err(Error::unexpected(*span, Some(Expected::EndOfInput)).into())
             }
-            Err(error) => Err(fork.take_error(error)),
+            Entry::Error { error, .. } => Err(error.clone().into()),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn rule<T>(
+        &mut self,
+        recovery_point: bool,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+        recover: impl FnOnce(&mut Self, Failure) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut fork = self.rule_fork()?;
+        let value = match parser(&mut fork) {
+            Ok(value) => value,
+            Err(failure) => {
+                let failure = fork.resolve(failure);
+                if !self.recovering || !failure.can_synchronize() {
+                    return Err(if recovery_point && failure.can_synchronize() {
+                        failure.with_recovery_point()
+                    } else {
+                        failure
+                    });
+                }
+                fork = self.rule_fork()?;
+                recover(&mut fork, failure)?
+            }
+        };
+        self.apply(fork.cursor(), fork.effects);
+        Ok(value)
+    }
+
+    #[doc(hidden)]
+    pub fn choose<T>(
+        &mut self,
+        boundary: u32,
+        alternatives: usize,
+        strict_first: bool,
+        mut branch: impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut indices = 0..alternatives;
+        if self.recovering && alternatives > 1 && strict_first {
+            let mut strict = self.fork();
+            match strict.choose_in(boundary, indices.clone(), false, &mut branch) {
+                Ok((value, index)) => {
+                    // An explicitly recoverable item may extend a greedy
+                    // repetition that otherwise ended a successful branch.
+                    // Retry only the branch already selected in strict mode.
+                    if strict.effects.retry_repetition {
+                        let mut repaired = self.fork();
+                        match repaired.choose_in(boundary, index..index + 1, true, &mut branch) {
+                            Ok((value, _)) if repaired.position.index > strict.position.index => {
+                                self.apply(repaired.cursor(), repaired.effects);
+                                return Ok(value);
+                            }
+                            Err((failure, _)) if !failure.can_synchronize() => return Err(failure),
+                            _ => {}
+                        }
+                    }
+                    self.apply(strict.cursor(), strict.effects);
+                    return Ok(value);
+                }
+                Err((Failure::Mismatch(_), _)) => {}
+                Err((failure, _)) if !failure.can_synchronize() => return Err(failure),
+                Err((_, Some(index))) => indices = index..index + 1,
+                Err((failure, None)) => return Err(failure),
+            }
+        }
+        self.choose_in(boundary, indices, self.recovering, &mut branch)
+            .map(|(value, _)| value)
+            .map_err(|(failure, _)| failure)
+    }
+
+    fn choose_in<T>(
+        &mut self,
+        boundary: u32,
+        indices: Range<usize>,
+        recovering: bool,
+        branch: &mut impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+    ) -> Result<(T, usize), (Failure, Option<usize>)> {
+        let mut failed = ParseEffects::default();
+        for index in indices {
+            let mut fork = self.fork();
+            fork.choice = Some(boundary);
+            fork.recovering = recovering;
+            match branch(&mut fork, index) {
+                Ok(value) => {
+                    if let Some(error) = failed.farthest {
+                        self.effects.note(error);
+                    }
+                    self.apply(fork.cursor(), fork.effects);
+                    return Ok((value, index));
+                }
+                Err(failure) => match fork.resolve(failure) {
+                    Failure::Mismatch(error) => failed.note(error),
+                    failure => return Err((failure, Some(index))),
+                },
+            }
+        }
+        Err((
+            Failure::Mismatch(failed.farthest.unwrap_or_else(|| self.error())),
+            None,
+        ))
     }
 
     #[doc(hidden)]
     pub fn optional<T>(
         &mut self,
-        parser: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<Option<T>, Error> {
-        match self.attempt(parser) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => {
-                self.note(error);
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<Option<T>, Failure> {
+        let mut fork = self.fork();
+        fork.recovering = false;
+        match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
+            Ok(value) => {
+                self.cut |= fork.cut;
+                self.apply(fork.cursor(), fork.effects);
+                Ok(Some(value))
+            }
+            Err(Failure::Mismatch(error)) => {
+                self.effects.note(error);
                 Ok(None)
             }
+            Err(failure) => Err(failure),
         }
     }
 
@@ -337,75 +525,59 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     pub fn repeat<T>(
         &mut self,
         minimum: usize,
-        mut parser: impl FnMut(&mut Self) -> Result<T, Error>,
-    ) -> Result<Vec<T>, Error> {
+        mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+    ) -> Result<Vec<T>, Failure> {
         let mut values = Vec::new();
         loop {
             let mut fork = self.fork();
-            match parser(&mut fork) {
-                Ok(value) if fork.offset() > self.offset() => {
+            match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
+                Ok(value) if fork.position.index > self.position.index => {
+                    self.cut |= fork.cut;
                     self.apply(fork.cursor(), fork.effects);
                     values.push(value);
                 }
                 Ok(_) => {
-                    if let Some(error) = fork.effects.farthest {
-                        self.note(error);
-                    }
-                    break;
+                    return Err(Failure::Fatal(Error::no_progress(Span::empty(
+                        self.offset(),
+                    ))))
                 }
-                Err(error) => {
-                    let error = fork.take_error(error);
-                    if values.len() < minimum {
-                        return Err(error);
-                    }
-                    self.note(error);
-                    break;
+                Err(Failure::Mismatch(error)) if values.len() >= minimum => {
+                    self.effects.retry_repetition |= error.has_recovery_point();
+                    self.effects.note(error);
+                    return Ok(values);
                 }
+                Err(failure) => return Err(failure),
             }
-        }
-        if values.len() < minimum {
-            Err(self.error())
-        } else {
-            Ok(values)
         }
     }
 
     #[doc(hidden)]
     pub fn look_ahead<T>(
         &self,
-        parser: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<(), Error> {
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<(), Failure> {
         let mut fork = self.fork();
         fork.recovering = false;
         parser(&mut fork)
             .map(|_| ())
-            .map_err(|error| fork.take_error(error))
+            .map_err(|failure| fork.resolve(failure).without_commit())
     }
 
     #[doc(hidden)]
     pub fn look_ahead_not<T>(
         &self,
-        parser: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<(), Error> {
-        let mut fork = self.fork();
-        fork.recovering = false;
-        match parser(&mut fork) {
-            Ok(_) => {
-                let mut at_start = self.fork();
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<(), Failure> {
+        match self.look_ahead(parser) {
+            Err(Failure::Mismatch(_)) => Ok(()),
+            Err(failure) => Err(failure),
+            Ok(()) => {
                 let expected = Some(Expected::NegativeLookahead);
-                let error = match at_start.lexer.try_next(&mut at_start.lexbuf) {
-                    Ok(Some(_)) => Error::unexpected(at_start.lexbuf.span(), expected),
-                    Ok(None) => Error::eof(at_start.offset(), expected),
-                    Err(error) => error.into(),
-                };
-                Err(error)
-            }
-            Err(error) => {
-                let error = fork.take_error(error);
-                if error.kind() == ErrorKind::Lexical {
-                    Err(error)
-                } else {
-                    Ok(())
+                let mut input = self.input.borrow_mut();
+                match input.at(self.position.index.0) {
+                    Entry::Token { span, .. } => Err(Error::unexpected(*span, expected).into()),
+                    Entry::End(offset) => Err(Error::eof(*offset, expected).into()),
+                    Entry::Error { error, .. } => Err(error.clone().into()),
                 }
             }
         }
@@ -414,71 +586,52 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     #[doc(hidden)]
     pub fn recover_until(
         &mut self,
-        error: Error,
+        failure: Failure,
         until: &[&str],
         before: &[&str],
-    ) -> Result<(), Error> {
-        let mut fork = self.fork();
-        let mut skipped_input = false;
-        let end = loop {
-            let start = fork.cursor();
-            match fork.lexer.try_next(&mut fork.lexbuf) {
-                Ok(Some(_)) if before.contains(&fork.lexbuf.lexeme()) => break start,
-                Ok(Some(_))
-                    if !fork.lexbuf.lexeme().is_empty() && fork.offset() > start.offset() =>
-                {
-                    skipped_input = true;
-                    if fork.lexbuf.span().start >= error.span.start
-                        && until.contains(&fork.lexbuf.lexeme())
-                    {
-                        break fork.cursor();
+    ) -> Result<(), Failure> {
+        let mut end = self.position;
+        let mut input = self.input.borrow_mut();
+        let source = input.source();
+        let error_offset = failure.error().span.start;
+        loop {
+            match input.at(end.index.0) {
+                Entry::Token { span, .. } => {
+                    let lexeme = &source[span.start..span.end];
+                    if before.contains(&lexeme) {
+                        break;
+                    }
+                    end.index.0 += 1;
+                    end.offset = span.end;
+                    if span.start >= error_offset && until.contains(&lexeme) {
+                        break;
                     }
                 }
-                Ok(None) => break fork.cursor(),
-                Ok(Some(_)) => {
-                    if fork.lexbuf.bump().is_none() {
-                        break fork.cursor();
-                    }
-                    skipped_input = true;
+                Entry::Error {
+                    resume: Some(resume),
+                    ..
+                } => {
+                    end.index.0 += 1;
+                    end.offset = *resume;
                 }
-                Err(lexical) => {
-                    // Generated lexers leave their cursor at the invalid character.
-                    // A custom lexer may already have consumed it.
-                    if (fork.offset() <= lexical.span.start || fork.offset() == start.offset())
-                        && fork.lexbuf.bump().is_none()
-                    {
-                        skipped_input |= fork.offset() > start.offset();
-                        break fork.cursor();
-                    }
-                    skipped_input = true;
-                }
+                Entry::Error {
+                    error,
+                    resume: None,
+                } => return Err(error.clone().into()),
+                Entry::End(_) => break,
             }
-        };
-        if !skipped_input || end.offset() <= self.offset() {
-            return Err(error);
         }
-
+        if end.index == self.position.index {
+            return Err(failure);
+        }
         let skipped = Span {
             start: self.offset(),
-            end: end.offset(),
+            end: end.offset,
         };
-        self.advance_to_cursor(end);
-        self.effects.recovered.push(error.with_skipped(skipped));
+        self.position = end;
+        self.effects
+            .recovered
+            .push(failure.into_error().with_skipped(skipped));
         Ok(())
-    }
-
-    /// Push the given name onto the stack (for debugging purposes).
-    pub fn push(&self, name: &'static str) {
-        self.stack.borrow_mut().push((name, self.lexbuf.span().end));
-    }
-
-    /// Pop the last name from the stack (for debugging purposes).
-    pub fn pop(&self) {
-        self.stack.borrow_mut().pop();
-    }
-
-    /// Get the current stack (for debugging purposes).
-    pub fn debug(&self) -> String {
-        format!("{:?}", self.stack.borrow())
     }
 }

@@ -43,6 +43,10 @@ pub enum ErrorKind {
     UnexpectedEof,
     /// The lexer could not recognize a token.
     Lexical,
+    /// A grammar repetition succeeded without advancing.
+    NoProgress,
+    /// A configured parser resource limit was exhausted.
+    ResourceLimit,
     /// A custom parser reported a failure without additional details.
     Other,
 }
@@ -55,6 +59,9 @@ pub struct Error {
     kind: ErrorKind,
     expected: Vec<Expected>,
     skipped: Option<Span>,
+    lexical: Option<Box<LexError>>,
+    detail: Option<Box<str>>,
+    recovery_available: bool,
 }
 
 impl Error {
@@ -66,6 +73,32 @@ impl Error {
     /// Get the kind of failure.
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// The underlying lexical failure, if one occurred.
+    pub fn lexical(&self) -> Option<&LexError> {
+        self.lexical.as_deref()
+    }
+
+    pub(crate) fn is_hard(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Lexical | ErrorKind::NoProgress | ErrorKind::ResourceLimit
+        )
+    }
+
+    pub(crate) fn can_synchronize(&self) -> bool {
+        !self.is_hard() || self.lexical().is_some_and(LexError::is_recoverable)
+    }
+
+    pub(super) fn no_progress(span: Span) -> Self {
+        Self::at(span, ErrorKind::NoProgress, None)
+    }
+
+    pub(super) fn resource(span: Span, detail: &'static str) -> Self {
+        let mut error = Self::at(span, ErrorKind::ResourceLimit, None);
+        error.detail = Some(detail.into());
+        error
     }
 
     /// Get the distinct expectations at the failure position, in the order encountered.
@@ -89,6 +122,10 @@ impl Error {
         self.skipped
     }
 
+    pub(super) fn has_recovery_point(&self) -> bool {
+        self.recovery_available
+    }
+
     pub(super) fn unexpected(span: Span, expected: Option<Expected>) -> Self {
         Self::at(span, ErrorKind::UnexpectedToken, expected)
     }
@@ -110,6 +147,9 @@ impl Error {
             kind,
             expected: expected.into_iter().collect(),
             skipped: None,
+            lexical: None,
+            detail: None,
+            recovery_available: false,
         }
     }
 
@@ -118,13 +158,16 @@ impl Error {
         self
     }
 
-    pub(super) fn merge(mut self, other: Self) -> Self {
+    pub(super) fn merge(mut self, mut other: Self) -> Self {
+        let recovery_available = self.recovery_available || other.recovery_available;
+        self.recovery_available = recovery_available;
+        other.recovery_available = recovery_available;
         let rank = |error: &Self| {
             let kind = match error.kind {
                 ErrorKind::Other => 0,
                 ErrorKind::UnexpectedEof => 1,
                 ErrorKind::UnexpectedToken => 2,
-                ErrorKind::Lexical => 3,
+                ErrorKind::Lexical | ErrorKind::NoProgress | ErrorKind::ResourceLimit => 3,
             };
             (error.span.start, kind, error.span.end)
         };
@@ -144,7 +187,9 @@ impl Error {
 
 impl From<LexError> for Error {
     fn from(error: LexError) -> Self {
-        Self::at(error.span, ErrorKind::Lexical, None)
+        let mut diagnostic = Self::at(error.span, ErrorKind::Lexical, None);
+        diagnostic.lexical = Some(Box::new(error));
+        diagnostic
     }
 }
 
@@ -154,6 +199,8 @@ impl fmt::Display for Error {
             ErrorKind::UnexpectedToken => "unexpected token",
             ErrorKind::UnexpectedEof => "unexpected end of input",
             ErrorKind::Lexical => "lexical error",
+            ErrorKind::NoProgress => "repetition did not consume a token",
+            ErrorKind::ResourceLimit => "parser resource limit",
             ErrorKind::Other => "parse error",
         };
         if self.span.start == self.span.end {
@@ -164,6 +211,13 @@ impl fmt::Display for Error {
                 "{message} at bytes {}..{}",
                 self.span.start, self.span.end
             )?;
+        }
+        if let Some(detail) = self
+            .detail
+            .as_deref()
+            .or_else(|| self.lexical().and_then(|error| error.message.as_deref()))
+        {
+            write!(f, " ({detail})")?;
         }
         if let Some((first, rest)) = self.expected.split_first() {
             write!(f, " (expected {first}")?;
@@ -177,3 +231,71 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Parser control flow, kept separate from the diagnostic shown to a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// A matching attempt can backtrack.
+    Mismatch(Error),
+    /// A cut selected one alternative, which subsequently failed.
+    Committed {
+        /// The generated choice that owns the cut.
+        boundary: u32,
+        /// The failure at this boundary.
+        error: Error,
+    },
+    /// A lexical, semantic, or resource failure that cannot backtrack normally.
+    Fatal(Error),
+}
+
+impl Failure {
+    /// View the diagnostic without consuming the failure.
+    pub fn error(&self) -> &Error {
+        match self {
+            Self::Mismatch(error) | Self::Committed { error, .. } | Self::Fatal(error) => error,
+        }
+    }
+
+    /// Convert a control-flow failure into its user-facing error.
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Mismatch(error) | Self::Committed { error, .. } | Self::Fatal(error) => error,
+        }
+    }
+
+    pub(crate) fn can_synchronize(&self) -> bool {
+        self.error().can_synchronize()
+    }
+
+    pub(crate) fn with_recovery_point(mut self) -> Self {
+        match &mut self {
+            Self::Mismatch(error) | Self::Committed { error, .. } | Self::Fatal(error) => {
+                error.recovery_available = true;
+            }
+        }
+        self
+    }
+
+    pub(super) fn without_commit(self) -> Self {
+        match self {
+            Self::Committed { error, .. } => Self::Mismatch(error),
+            other => other,
+        }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        if error.is_hard() {
+            Self::Fatal(error)
+        } else {
+            Self::Mismatch(error)
+        }
+    }
+}
+
+impl From<LexError> for Failure {
+    fn from(error: LexError) -> Self {
+        Self::Fatal(error.into())
+    }
+}

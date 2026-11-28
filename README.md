@@ -53,14 +53,18 @@ fn main() {
 match a prefix and get both the result and the consumed byte range.
 `parse_stream` starts from an existing `ParserState`.
 
-Repetitions (`*` and `+`) count only matches that consume input. A match that
-leaves the byte offset unchanged ends the repetition. Obvious cases, such as
-repeating a lookahead or an optional expression, are rejected at compile time.
+Unbounded repetition (`*` and `+`) requires token progress on each successful
+iteration. A virtual token advances the token index even when no bytes are
+consumed. Generated lexers reject zero-width regexes. Use `end` to match
+the end of the token stream.
 
-Use `LexIt::try_next` to read tokens with lexical errors. It returns `Ok(None)`
-at the end of the token stream and a `LexError` with a byte range on failure.
-The generated lexer reports an unmatched UTF-8 character at its input offset.
-An unfinished token that reaches EOF has an empty error range at EOF.
+Lexers implement `LexIt::try_next`. It returns `Ok(None)` at end of input
+and a `LexError` with a kind and byte range on failure. The parser buffers
+tokens across alternatives and lookahead, so a stateful lexer scans each
+token once per input session. Token and parser outputs can borrow the
+source with `'src`.
+
+See the [migration guide](docs/src/guide/migration.md) for API changes.
 
 ## Error reporting
 
@@ -78,7 +82,9 @@ and `found(source)` extracts the relevant text when present. Use
 
 Call `parse_recovering` to request a complete parse with grammar-defined
 repairs. It tries a strict parse first. On failure it retries with recovery
-enabled, so semantic actions can run again.
+enabled, so semantic actions can run again. Choices keep a matching strict
+alternative and can extend a repetition in that alternative if an item has
+an explicit recovery point. Use `^` to commit the current alternative.
 
 ```rust
 use parse_it::{parse_it, ParseIt};

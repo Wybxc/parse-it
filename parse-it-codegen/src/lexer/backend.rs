@@ -10,7 +10,7 @@ use crate::{
 pub struct Context {
     crate_name: TokenStream,
     lexbuf: syn::Ident,
-    _debug: bool,
+    debug: bool,
 }
 
 impl Middle {
@@ -19,7 +19,7 @@ impl Middle {
         let ctx = Context {
             crate_name: self.crate_name,
             lexbuf: format_ident!("__lexbuf", span = Span::mixed_site()),
-            _debug: self.debug,
+            debug: self.debug,
         };
 
         for lexer in self.lexers {
@@ -76,7 +76,7 @@ impl LexerImpl {
 
         let crate_name = &ctx.crate_name;
         let lexbuf = &ctx.lexbuf;
-        let state_type = quote! { #crate_name::LexerState<'lex> };
+        let state_type = quote! { #crate_name::LexerState<'src> };
         // A lex! sublexer must still fail if it runs out of input inside a token.
         let allow_eof = format_ident!("__allow_eof", span = Span::mixed_site());
         let token_start = format_ident!("__token_start", span = Span::mixed_site());
@@ -85,7 +85,7 @@ impl LexerImpl {
         let (run_signature, eof_check, wrappers) = if inputs.is_empty() {
             (
                 quote! {
-                    fn __parse_it_run<'lex>(#lexbuf: &mut #state_type, #allow_eof: bool)
+                    fn __parse_it_run<'src>(#lexbuf: &mut #state_type, #allow_eof: bool)
                 },
                 quote! {
                     if #allow_eof && #lexbuf.is_empty() {
@@ -94,27 +94,23 @@ impl LexerImpl {
                 },
                 quote! {
                     impl #name {
-                        pub fn run<'lex>(#lexbuf: &mut #state_type) -> Result<Option<#ret_ty>, ()> {
+                        pub fn run<'src>(#lexbuf: &mut #state_type) -> Result<Option<#ret_ty>, #crate_name::LexError> {
                             Self::__parse_it_run(#lexbuf, false)
                         }
                     }
 
                     impl #crate_name::LexIt for #name {
-                        type Token<'lex> = #ret_ty;
+                        type Token<'src> = #ret_ty;
 
                         fn new() -> Self {
                             Self
                         }
 
-                        fn next<'lex>(&self, #lexbuf: &mut #state_type) -> Option<Self::Token<'lex>> {
-                            Self::run(#lexbuf).ok().flatten()
-                        }
-
-                        fn try_next<'lex>(
-                            &self,
+                        fn try_next<'src>(
+                            &mut self,
                             #lexbuf: &mut #state_type,
-                        ) -> Result<Option<Self::Token<'lex>>, #crate_name::LexError> {
-                            Self::__parse_it_run(#lexbuf, true).map_err(|()| #lexbuf.error())
+                        ) -> Result<Option<Self::Token<'src>>, #crate_name::LexError> {
+                            Self::__parse_it_run(#lexbuf, true)
                         }
                     }
                 },
@@ -122,13 +118,18 @@ impl LexerImpl {
         } else {
             (
                 quote! {
-                    pub fn run<'lex>(#lexbuf: &mut #crate_name::lexer::LexerState<'lex>, #(#inputs),*)
+                    pub fn run<'src>(#lexbuf: &mut #crate_name::lexer::LexerState<'src>, #(#inputs),*)
                 },
                 quote! {},
                 quote! {},
             )
         };
 
+        let debug = if ctx.debug {
+            quote! { ::std::eprintln!("{} lexed {:?} at {:?}", ::std::stringify!(#name), pat, #lexbuf.span()); }
+        } else {
+            quote! {}
+        };
         Ok(quote! {
             #[derive(Clone, Copy, Debug)]
             #vis struct #name;
@@ -149,13 +150,15 @@ impl LexerImpl {
                     clippy::useless_conversion,
                     clippy::diverging_sub_expression
                 )]
-                #run_signature -> Result<Option<#ret_ty>, ()> {
+                #run_signature -> Result<Option<#ret_ty>, #crate_name::LexError> {
                     Self::REGEX.with(|regex| {
                         let mut #previous_offset = None;
                         'lex: loop {
                             let #offset = #lexbuf.cursor().offset();
                             if #previous_offset == Some(#offset) {
-                                return Err(());
+                                return Err(#crate_name::LexError::new(
+                                    #crate_name::LexErrorKind::NoProgress, #crate_name::Span::empty(#offset),
+                                ));
                             }
                             #previous_offset = Some(#offset);
                             if let Some(pat) = #lexbuf.run(regex) {
@@ -166,10 +169,11 @@ impl LexerImpl {
                                     _ => unreachable!(),
                                 };
                                 #lexbuf.finish_token(#token_start);
+                                #debug
                                 return Ok(Some(value));
                             } else {
                                 #eof_check
-                                return Err(());
+                                return Err(#lexbuf.error());
                             }
                         }
                         Ok(None)

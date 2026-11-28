@@ -1,12 +1,12 @@
-use std::{rc::Rc, vec};
+use std::rc::Rc;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{spanned::Spanned, visit_mut::VisitMut};
 
 use crate::{
-    hash::{HashMap, HashSet, OrderedMap},
-    parser::middle::{Capture, Middle, ParserImpl, ParserRef, Parsing},
+    hash::HashSet,
+    parser::middle::{Capture, Control, Middle, ParserImpl, Parsing},
     syntax::{Atom, Parser, ParserMod, Part, Production, Rule},
     utils::RewriteSelfVisitor,
 };
@@ -15,8 +15,6 @@ use crate::{
 struct Context {
     pub parse_macros: Rc<Vec<syn::Path>>,
     pub left_recursion: HashSet<syn::Ident>,
-    pub direct_depends: HashMap<syn::Ident, OrderedMap<syn::Ident, ParserRef>>,
-    pub depends: HashMap<syn::Ident, OrderedMap<syn::Ident, ParserRef>>,
 }
 
 impl ParserMod {
@@ -26,10 +24,9 @@ impl ParserMod {
             ..Default::default()
         };
 
-        self.check_missing_items(&mut ctx)?;
+        self.check_missing_items()?;
         let lint_warnings = self.lint_alternatives()?;
         ctx.left_recursion = self.left_recursive_rules()?;
-        self.analyze_depends(&mut ctx);
 
         let crate_name = match &self.config.crate_name {
             Some(crate_name) => quote! { #crate_name },
@@ -54,7 +51,7 @@ impl ParserMod {
         Ok(middle)
     }
 
-    fn check_missing_items(&self, ctx: &mut Context) -> Result<(), TokenStream> {
+    fn check_missing_items(&self) -> Result<(), TokenStream> {
         let mut parsers = HashSet::default();
         for parser in &self.parsers {
             if !parsers.insert(parser.name.clone()) {
@@ -73,45 +70,23 @@ impl ParserMod {
             }
         }
         for parser in &self.parsers {
-            for depend in parser.analyze_direct_depends(ctx).keys() {
-                if !parsers.contains(depend) {
-                    let e = format!("Parser `{depend}` not found");
-                    return Err(quote_spanned! { depend.span() => compile_error!(#e); });
+            let mut calls = Vec::new();
+            for rule in &parser.rules {
+                rule.production.collect_calls(&mut calls);
+            }
+            for called in calls {
+                if !parsers.contains(called) {
+                    let message = format!("Parser `{called}` not found");
+                    return Err(quote_spanned! { called.span() => compile_error!(#message); });
                 }
             }
         }
         Ok(())
     }
-
-    fn analyze_depends(&self, ctx: &mut Context) {
-        for parser in &self.parsers {
-            parser.analyze_direct_depends(ctx);
-        }
-
-        // full dependencies are transitive closure of direct dependencies
-        for name in ctx.direct_depends.keys() {
-            let mut depends = OrderedMap::default();
-            let mut stack = vec![name];
-            while let Some(name) = stack.pop() {
-                if depends.contains_key(name) {
-                    continue;
-                }
-                depends.insert(name.clone(), ParserRef::new(name));
-                stack.extend(ctx.direct_depends[name].keys());
-            }
-            depends.remove(name);
-            ctx.depends.insert(name.clone(), depends);
-        }
-    }
 }
 
 impl Parser {
     fn compile(self, ctx: &mut Context) -> Result<ParserImpl, TokenStream> {
-        let curr = ParserRef::new(&self.name);
-        let depends = ctx.depends[&self.name]
-            .iter()
-            .map(|(p, i)| (i.clone(), p.clone()))
-            .collect();
         let parser = Parsing::choice_nocap(
             self.rules.into_iter().map(|rule| rule.compile(ctx)),
             self.name.span(),
@@ -120,30 +95,12 @@ impl Parser {
         let left_recursive = ctx.left_recursion.contains(&self.name);
         Ok(ParserImpl {
             name: self.name,
-            curr,
             parser,
             left_recursive,
             recovery: self.recovery,
             vis: self.vis,
             ret_ty: self.ty,
-            depends,
         })
-    }
-
-    fn analyze_direct_depends<'a>(
-        &self,
-        ctx: &'a mut Context,
-    ) -> &'a OrderedMap<syn::Ident, ParserRef> {
-        ctx.direct_depends
-            .entry(self.name.clone())
-            .or_insert_with(move || {
-                let mut depends = OrderedMap::default();
-                for rule in &self.rules {
-                    rule.production
-                        .analyze_direct_depends(&mut depends, &self.name);
-                }
-                depends
-            })
     }
 }
 
@@ -181,13 +138,9 @@ impl Production {
         Ok(result)
     }
 
-    fn analyze_direct_depends(
-        &self,
-        depends: &mut OrderedMap<syn::Ident, ParserRef>,
-        curr: &syn::Ident,
-    ) {
+    fn collect_calls<'a>(&'a self, calls: &mut Vec<&'a syn::Ident>) {
         for part in self.parts() {
-            part.part.analyze_direct_depends(depends, curr);
+            part.part.collect_calls(calls);
         }
     }
 
@@ -221,16 +174,13 @@ impl Part {
 impl Atom {
     fn compile(self, ctx: &mut Context, span: Span) -> Result<Parsing, TokenStream> {
         match self {
+            Atom::Empty(_) => Ok(Parsing::control(Control::Empty, span)),
+            Atom::End(_) => Ok(Parsing::control(Control::End, span)),
+            Atom::Cut(_) => Ok(Parsing::control(Control::Cut, span)),
             Atom::Terminal(lit) => Ok(Parsing::just(lit, span)),
             Atom::PatTerminal(pat) => Ok(Parsing::just_pat(pat, span)),
             Atom::TypePterminal(ty) => Ok(Parsing::just_type(ty, span)),
-            Atom::NonTerminal(name) => {
-                let depends = ctx.depends.get(&name).ok_or_else(|| {
-                    quote_spanned! { name.span() => compile_error!("use of undeclared parser"); }
-                })?;
-                let depends = depends.iter().map(|(_, p)| p.clone()).collect();
-                Ok(Parsing::call(name, depends, span))
-            }
+            Atom::NonTerminal(name) => Ok(Parsing::call(name, span)),
             Atom::Sub(p) => p.compile(ctx, span),
             Atom::Choice(first, rest) => first
                 .compile(ctx, span)?
@@ -264,7 +214,7 @@ impl Atom {
     // at runtime.
     fn is_infallible(&self) -> bool {
         match self {
-            Atom::Repeat(_) | Atom::Optional(_) => true,
+            Atom::Empty(_) | Atom::Cut(_) | Atom::Repeat(_) | Atom::Optional(_) => true,
             Atom::Sub(p) => p.is_infallible(),
             Atom::Choice(first, rest) => {
                 first.is_infallible() || rest.iter().any(Production::is_infallible)
@@ -275,6 +225,7 @@ impl Atom {
 
     pub(super) fn first_token_span(&self) -> Span {
         match self {
+            Atom::Empty(span) | Atom::End(span) | Atom::Cut(span) => *span,
             Atom::Terminal(lit) => lit.span(),
             Atom::PatTerminal(pat) => pat.span(),
             Atom::TypePterminal(ty) => ty.span(),
@@ -288,27 +239,21 @@ impl Atom {
         }
     }
 
-    fn analyze_direct_depends(
-        &self,
-        depends: &mut OrderedMap<syn::Ident, ParserRef>,
-        curr: &syn::Ident,
-    ) {
+    fn collect_calls<'a>(&'a self, calls: &mut Vec<&'a syn::Ident>) {
         match self {
-            Atom::NonTerminal(name) if name != curr => {
-                depends.insert(name.clone(), ParserRef::new(name));
-            }
-            Atom::Sub(p) => p.analyze_direct_depends(depends, curr),
+            Atom::NonTerminal(name) => calls.push(name),
+            Atom::Sub(production) => production.collect_calls(calls),
             Atom::Choice(first, rest) => {
-                first.analyze_direct_depends(depends, curr);
-                for p in rest {
-                    p.analyze_direct_depends(depends, curr);
+                first.collect_calls(calls);
+                for production in rest {
+                    production.collect_calls(calls);
                 }
             }
-            Atom::Repeat(p)
-            | Atom::Repeat1(p)
-            | Atom::Optional(p)
-            | Atom::LookAhead(p)
-            | Atom::LookAheadNot(p) => p.analyze_direct_depends(depends, curr),
+            Atom::Repeat(atom)
+            | Atom::Repeat1(atom)
+            | Atom::Optional(atom)
+            | Atom::LookAhead(atom)
+            | Atom::LookAheadNot(atom) => atom.collect_calls(calls),
             _ => {}
         }
     }
@@ -320,7 +265,11 @@ impl Atom {
             | Atom::PatTerminal(_)
             | Atom::TypePterminal(_)
             | Atom::NonTerminal(_) => true,
-            Atom::LookAhead(_) | Atom::LookAheadNot(_) => false,
+            Atom::Empty(_)
+            | Atom::End(_)
+            | Atom::Cut(_)
+            | Atom::LookAhead(_)
+            | Atom::LookAheadNot(_) => false,
             Atom::Sub(p) => p.may_progress(),
             Atom::Choice(first, rest) => {
                 first.may_progress() || rest.iter().any(|p| p.may_progress())

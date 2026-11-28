@@ -23,7 +23,7 @@ parse_it! {
             }
         }
 
-        pub Words -> Token<'lex> {
+        pub Words -> Token<'src> {
             r"\s+" => continue,
             r"[a-z]+" => Token::Word(self),
             "!" => Token::Punctuation,

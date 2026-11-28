@@ -45,7 +45,7 @@ parse_it! {
 fn capture_self_preserves_rust_paths_receivers_and_opaque_macro_tokens() {
     use parse_it::{LexIt, LexerState};
 
-    let lexer = lex::Word::new();
+    let mut lexer = lex::Word::new();
     assert_eq!(
         lexer.try_next(&mut LexerState::new("words")).unwrap(),
         Some("WORDS".into())

@@ -2,11 +2,13 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 
-use crate::parser::middle::{Capture, Middle, ParseOp, ParserImpl, Parsing, Value};
+use crate::parser::middle::{Capture, Control, Middle, ParseOp, ParserImpl, Parsing, Value};
 
 pub struct Context {
     crate_name: TokenStream,
     debug: bool,
+    memo_type: syn::Ident,
+    memos: syn::Ident,
 }
 
 impl Value {
@@ -48,7 +50,27 @@ impl Middle {
         let ctx = Context {
             crate_name: self.crate_name,
             debug: self.debug,
+            memo_type: format_ident!("__ParseItMemos", span = Span::mixed_site()),
+            memos: format_ident!("__parse_it_memos", span = Span::mixed_site()),
         };
+        let memo_type = &ctx.memo_type;
+        let crate_name = &ctx.crate_name;
+        let fields = self
+            .parsers
+            .iter()
+            .filter(|parser| parser.left_recursive)
+            .map(|parser| {
+                let field = memo_field(&parser.name);
+                let ty = &parser.ret_ty;
+                quote! { #field: #crate_name::memo::ParserMemo<#ty> }
+            });
+        result.extend(quote! {
+            #[derive(Default)]
+            struct #memo_type<'src> {
+                source: ::std::marker::PhantomData<&'src str>,
+                #(#fields,)*
+            }
+        });
 
         for parser in self.parsers {
             result.extend(parser.expand(&ctx)?);
@@ -87,42 +109,22 @@ impl StateToken {
     }
 }
 
+fn memo_field(name: &syn::Ident) -> syn::Ident {
+    format_ident!("__memo_{}", name, span = Span::mixed_site())
+}
+
 impl ParserImpl {
     pub fn expand(self, ctx: &Context) -> Result<TokenStream, TokenStream> {
         let name = self.name;
-        let curr = self.curr.as_ident();
+        let vis = self.vis;
         let ret_ty = self.ret_ty;
-
         let crate_name = &ctx.crate_name;
-
-        let depends_decl = self.depends.iter().map(|(d, ty)| {
-            let name = d.as_ident();
-            quote! { #name: &#ty }
-        });
-        let depends_decl = quote! { #(#depends_decl),* };
-        let depends_use = self.depends.iter().map(|(d, _)| d.as_ident());
-        let depends_use = quote! { #(#depends_use),* };
-        let depends_def = self.depends.iter().map(|(d, ty)| {
-            let d = d.as_ident();
-            quote! { let #d = &#ty::default(); }
-        });
-        let depends_def = quote! { #(#depends_def)* };
-
+        let memo_type = &ctx.memo_type;
+        let memos = &ctx.memos;
         let state_token = StateToken::new();
         let state = state_token.to_ident();
-        let parser = self.parser.expand(state_token)?;
-        let parse_impl = quote! {
-            fn parse_impl(
-                &self,
-                #state: &mut #crate_name::ParserState<Lexer>,
-                #depends_decl
-            ) -> Result<#ret_ty, #crate_name::Error> {
-                let #curr = self;
-                #parser
-            }
-        };
-
-        let left_recursive = self.left_recursive;
+        let parser = self.parser.expand(state_token, ctx, !self.left_recursive)?;
+        let recovery_point = self.recovery.is_some();
         let recover = match self.recovery {
             Some(recovery) => {
                 let until = recovery.until;
@@ -139,68 +141,47 @@ impl ParserImpl {
             }
             None => quote! { |_, error| Err(error) },
         };
-        let debug_push = if ctx.debug {
-            quote! { #state.push(Self::NAME); }
+        let parse = if self.left_recursive {
+            let field = memo_field(&name);
+            quote! { #memos.#field.parse(#state, #recovery_point, |#state| #parser, #recover) }
         } else {
-            quote! {}
+            quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
         };
         let debug_print = if ctx.debug {
-            quote! { eprintln!("{}: {:?}", Self::NAME, result); }
-        } else {
-            quote! {}
-        };
-        let debug_pop = if ctx.debug {
-            quote! { #state.pop(); }
-        } else {
-            quote! {}
-        };
-        let parse_memo = quote! {
-            fn parse_memo(
-                &self,
-                #state: &mut #crate_name::ParserState<Lexer>,
-                #depends_decl
-            ) -> Result<#ret_ty, #crate_name::Error> {
-                #debug_push
-                let result = self.memo.parse(
-                    #state,
-                    #left_recursive,
-                    |state| self.parse_impl(state, #depends_use),
-                    #recover,
-                );
-                #debug_print
-                #debug_pop
-                result
+            let name = name.to_string();
+            quote! {
+                ::std::eprintln!("{} at byte {}: {}", #name, #state.offset(),
+                    if result.is_ok() { "matched" } else { "failed" });
             }
+        } else {
+            quote! {}
         };
-
-        let name_str = name.to_string();
-        let vis = self.vis;
 
         Ok(quote! {
-            #[derive(Debug, Default)]
-            #vis struct #name {
-                memo: #crate_name::memo::ParserMemo<#ret_ty>,
-            }
+            #[derive(Debug, Default, Clone, Copy)]
+            #vis struct #name { _entry: () }
 
             impl #name {
-                const NAME: &'static str = #name_str;
-
-                #parse_impl
-                #parse_memo
+                fn parse_rule<'src>(
+                    #state: &mut #crate_name::ParserState<'src, Lexer>,
+                    #memos: &#memo_type<'src>,
+                ) -> ::std::result::Result<#ret_ty, #crate_name::Failure> {
+                    let result = #parse;
+                    #debug_print
+                    result
+                }
             }
 
             impl #crate_name::ParseIt for #name {
                 type Lexer = Lexer;
-                type Output = #ret_ty;
+                type Output<'src> = #ret_ty;
 
-                fn parse_stream<'a>(
+                fn parse_stream<'src>(
                     &self,
-                    state: &mut #crate_name::ParserState<'a, Lexer>
-                ) -> Result<#ret_ty, #crate_name::Error> {
-                    #depends_def
-                    // The entry rule needs a fresh memo for each parse.
-                    let parser = <Self as ::std::default::Default>::default();
-                    parser.parse_memo(state, #depends_use)
+                    state: &mut #crate_name::ParserState<'src, Lexer>
+                ) -> ::std::result::Result<Self::Output<'src>, #crate_name::Error> {
+                    let memos = #memo_type::default();
+                    Self::parse_rule(state, &memos).map_err(#crate_name::Failure::into_error)
                 }
             }
         })
@@ -208,14 +189,32 @@ impl ParserImpl {
 }
 
 impl Parsing {
-    pub fn expand(self, state_token: StateToken) -> Result<TokenStream, TokenStream> {
+    fn expand(
+        self,
+        state_token: StateToken,
+        ctx: &Context,
+        strict_first: bool,
+    ) -> Result<TokenStream, TokenStream> {
         let mut result = TokenStream::new();
         let span = self.span;
         let state = state_token.to_ident();
+        let crate_name = &ctx.crate_name;
+        let memos = &ctx.memos;
         let value = self.result();
         for (value, op) in self.into_iter() {
+            let boundary = value.id;
             let value = value.to_ident();
             let op = match op {
+                ParseOp::Control(control) => match control {
+                    Control::Empty => quote_spanned! { span =>
+                        let #value = Ok::<(), #crate_name::Failure>(());
+                    },
+                    Control::End => quote_spanned! { span => let #value = #state.end(); },
+                    Control::Cut => quote_spanned! { span =>
+                        #state.cut();
+                        let #value = Ok::<(), #crate_name::Failure>(());
+                    },
+                },
                 ParseOp::Just(c) => {
                     let result = match c {
                         syn::Lit::Str(lit_str) => {
@@ -229,22 +228,20 @@ impl Parsing {
                             return Err(quote_spanned! { c.span() => compile_error!(#e); });
                         }
                     };
-                    quote_spanned! { span => let #value = #result; }
+                    quote_spanned! { span => let #value = #result.map_err(#crate_name::Failure::from); }
                 }
                 ParseOp::JustType(ty) => quote_spanned! { span =>
-                    let #value = #state.parse_type::<#ty>();
+                    let #value = #state.parse_type::<#ty>().map_err(#crate_name::Failure::from);
                 },
                 ParseOp::Pat(p, caps) => quote_spanned! { span =>
-                    let #value = #state.parse_pattern(::std::stringify!(#p), |tt| match tt {
+                    let #value = #state.parse_pattern(::std::stringify!(#p), |tt| match *tt {
                         #p => Some((#(#caps),*)),
                         _ => None,
-                    });
+                    }).map_err(#crate_name::Failure::from);
                 },
-                ParseOp::Call { parser, depends } => {
-                    let parser = parser.as_ident();
-                    let depends = depends.iter().map(|d| d.as_ident());
-                    quote_spanned! { span => let #value = #parser.parse_memo(#state, #(#depends),*); }
-                }
+                ParseOp::Call(parser) => quote_spanned! { span =>
+                    let #value = #parser::parse_rule(#state, #memos);
+                },
                 ParseOp::Map { parser, cap, expr } => {
                     let parser = parser.to_ident();
                     let capture = cap.to_pat()?;
@@ -252,7 +249,7 @@ impl Parsing {
                 }
                 ParseOp::Then { prev, next } => {
                     let prev = prev.to_ident();
-                    let next = next.expand(state_token)?;
+                    let next = next.expand(state_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = match #prev {
                             Ok(v1) => #next.map(|v2| (v1, v2)),
@@ -262,7 +259,7 @@ impl Parsing {
                 }
                 ParseOp::ThenIgnore { prev, next } => {
                     let prev = prev.to_ident();
-                    let next = next.expand(state_token)?;
+                    let next = next.expand(state_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = match #prev {
                             Ok(v) => #next.map(|_| v),
@@ -272,7 +269,7 @@ impl Parsing {
                 }
                 ParseOp::IgnoreThen { prev, next } => {
                     let prev = prev.to_ident();
-                    let next = next.expand(state_token)?;
+                    let next = next.expand(state_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = match #prev {
                             Ok(_) => #next,
@@ -283,7 +280,7 @@ impl Parsing {
                 ParseOp::Repeat { parser, at_least } => {
                     let fork_token = state_token.fork();
                     let fork = fork_token.to_ident();
-                    let parser = parser.expand(fork_token)?;
+                    let parser = parser.expand(fork_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = #state.repeat(#at_least, |#fork| #parser);
                     }
@@ -291,7 +288,7 @@ impl Parsing {
                 ParseOp::Optional { parser } => {
                     let fork_token = state_token.fork();
                     let fork = fork_token.to_ident();
-                    let parser = parser.expand(fork_token)?;
+                    let parser = parser.expand(fork_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = #state.optional(|#fork| #parser);
                     }
@@ -299,7 +296,7 @@ impl Parsing {
                 ParseOp::LookAhead { parser } => {
                     let fork_token = state_token.fork();
                     let fork = fork_token.to_ident();
-                    let parser = parser.expand(fork_token)?;
+                    let parser = parser.expand(fork_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = #state.look_ahead(|#fork| #parser);
                     }
@@ -307,7 +304,7 @@ impl Parsing {
                 ParseOp::LookAheadNot { parser } => {
                     let fork_token = state_token.fork();
                     let fork = fork_token.to_ident();
-                    let parser = parser.expand(fork_token)?;
+                    let parser = parser.expand(fork_token, ctx, true)?;
                     quote_spanned! { span =>
                         let #value = #state.look_ahead_not(|#fork| #parser);
                     }
@@ -317,16 +314,17 @@ impl Parsing {
                     let fork = fork_token.to_ident();
                     let parsers = parsers
                         .into_iter()
-                        .map(|p| p.expand(fork_token))
+                        .map(|p| p.expand(fork_token, ctx, true))
                         .collect::<Result<Vec<_>, _>>()?;
+                    let count = parsers.len();
+                    let indices = 0..count;
                     quote_spanned! { span =>
-                        let #value = (|| {
-                            #(match #state.attempt(|#fork| #parsers) {
-                                Ok(value) => return Ok(value),
-                                Err(error) => #state.note(error),
-                            })*
-                            Err(#state.error())
-                        })();
+                        let #value = #state.choose(#boundary, #count, #strict_first, |#fork, index| {
+                            match index {
+                                #(#indices => #parsers,)*
+                                _ => ::std::unreachable!(),
+                            }
+                        });
                     }
                 }
             };
