@@ -3,6 +3,7 @@ use proc_macro2::TokenStream;
 #[derive(Debug, Clone)]
 pub struct Action {
     pub action: syn::Expr,
+    pub fallible: bool,
     pub ret_ty: Option<syn::Type>,
 }
 

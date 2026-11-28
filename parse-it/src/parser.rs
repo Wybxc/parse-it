@@ -6,7 +6,7 @@ mod error;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use self::buffer::{Entry, TokenBuffer};
-pub use self::error::{Error, ErrorKind, Expected, Failure};
+pub use self::error::{Error, ErrorKind, Expected, Failure, IntoDiagnostic};
 
 use crate::{
     lexer::{Span, TryConvert},
@@ -29,6 +29,20 @@ pub struct ParseReport<T> {
     pub output: Option<T>,
     /// Committed repairs and any error that prevented a complete parse.
     pub errors: Vec<Error>,
+}
+
+/// A parsed value and its byte range in the original source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Spanned<T> {
+    /// The parsed semantic value.
+    pub value: T,
+    /// The range from the first matched token to the last.
+    pub span: Span,
+}
+
+#[doc(hidden)]
+pub fn copy_named_capture<T: Copy>(capture: &T) -> T {
+    *capture
 }
 
 /// An event index in the token stream, independent of source byte offsets.
@@ -525,30 +539,60 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     pub fn repeat<T>(
         &mut self,
         minimum: usize,
-        mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+        maximum: Option<usize>,
+        parser: impl FnMut(&mut Self) -> Result<T, Failure>,
     ) -> Result<Vec<T>, Failure> {
-        let mut values = Vec::new();
-        loop {
+        self.repeat_with(minimum, maximum, parser, Vec::new(), Vec::push)
+    }
+
+    #[doc(hidden)]
+    pub fn repeat_unit(
+        &mut self,
+        minimum: usize,
+        maximum: Option<usize>,
+        parser: impl FnMut(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.repeat_with(minimum, maximum, parser, (), |(), ()| {})
+    }
+
+    fn repeat_with<T, A>(
+        &mut self,
+        minimum: usize,
+        maximum: Option<usize>,
+        mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+        mut output: A,
+        mut push: impl FnMut(&mut A, T),
+    ) -> Result<A, Failure> {
+        if maximum.is_some_and(|max| minimum > max) {
+            return Err(Failure::Fatal(Error::resource(
+                Span::empty(self.offset()),
+                "minimum repetition bound exceeds the maximum",
+            )));
+        }
+        let mut count = 0;
+        while maximum.is_none_or(|max| count < max) {
             let mut fork = self.fork();
             match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
-                Ok(value) if fork.position.index > self.position.index => {
+                Ok(value) if maximum.is_some() || fork.position.index > self.position.index => {
                     self.cut |= fork.cut;
                     self.apply(fork.cursor(), fork.effects);
-                    values.push(value);
+                    push(&mut output, value);
+                    count += 1;
                 }
                 Ok(_) => {
                     return Err(Failure::Fatal(Error::no_progress(Span::empty(
                         self.offset(),
                     ))))
                 }
-                Err(Failure::Mismatch(error)) if values.len() >= minimum => {
+                Err(Failure::Mismatch(error)) if count >= minimum => {
                     self.effects.retry_repetition |= error.has_recovery_point();
                     self.effects.note(error);
-                    return Ok(values);
+                    break;
                 }
                 Err(failure) => return Err(failure),
             }
         }
+        Ok(output)
     }
 
     #[doc(hidden)]

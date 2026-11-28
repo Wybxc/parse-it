@@ -61,8 +61,8 @@ pub use crate::{
     lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
     parser::{
-        Checkpoint, Error, ErrorKind, Expected, Failure, ParseReport, ParserState, Prefix,
-        ResourceLimits, TokenIndex,
+        Checkpoint, Error, ErrorKind, Expected, Failure, IntoDiagnostic, ParseReport, ParserState,
+        Prefix, ResourceLimits, Spanned, TokenIndex,
     },
 };
 

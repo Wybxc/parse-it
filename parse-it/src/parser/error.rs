@@ -47,6 +47,10 @@ pub enum ErrorKind {
     NoProgress,
     /// A configured parser resource limit was exhausted.
     ResourceLimit,
+    /// A matched value failed a fallible semantic action.
+    Semantic,
+    /// An explicit semantic predicate rejected an otherwise matching branch.
+    Predicate,
     /// A custom parser reported a failure without additional details.
     Other,
 }
@@ -70,6 +74,13 @@ impl Error {
         Self::at(span, ErrorKind::Other, None)
     }
 
+    /// Create a semantic diagnostic with an explanatory message.
+    pub fn semantic(span: Span, message: impl Into<Box<str>>) -> Self {
+        let mut error = Self::at(span, ErrorKind::Semantic, None);
+        error.detail = Some(message.into());
+        error
+    }
+
     /// Get the kind of failure.
     pub fn kind(&self) -> ErrorKind {
         self.kind
@@ -83,12 +94,17 @@ impl Error {
     pub(crate) fn is_hard(&self) -> bool {
         matches!(
             self.kind,
-            ErrorKind::Lexical | ErrorKind::NoProgress | ErrorKind::ResourceLimit
+            ErrorKind::Lexical
+                | ErrorKind::NoProgress
+                | ErrorKind::ResourceLimit
+                | ErrorKind::Semantic
         )
     }
 
     pub(crate) fn can_synchronize(&self) -> bool {
-        !self.is_hard() || self.lexical().is_some_and(LexError::is_recoverable)
+        !self.is_hard()
+            || self.kind == ErrorKind::Semantic
+            || self.lexical().is_some_and(LexError::is_recoverable)
     }
 
     pub(super) fn no_progress(span: Span) -> Self {
@@ -165,9 +181,13 @@ impl Error {
         let rank = |error: &Self| {
             let kind = match error.kind {
                 ErrorKind::Other => 0,
+                ErrorKind::Predicate => 2,
                 ErrorKind::UnexpectedEof => 1,
                 ErrorKind::UnexpectedToken => 2,
-                ErrorKind::Lexical | ErrorKind::NoProgress | ErrorKind::ResourceLimit => 3,
+                ErrorKind::Lexical
+                | ErrorKind::NoProgress
+                | ErrorKind::ResourceLimit
+                | ErrorKind::Semantic => 3,
             };
             (error.span.start, kind, error.span.end)
         };
@@ -202,6 +222,8 @@ impl fmt::Display for Error {
             ErrorKind::NoProgress => "repetition did not consume a token",
             ErrorKind::ResourceLimit => "parser resource limit",
             ErrorKind::Other => "parse error",
+            ErrorKind::Semantic => "semantic error",
+            ErrorKind::Predicate => "semantic predicate did not match",
         };
         if self.span.start == self.span.end {
             write!(f, "{message} at byte {}", self.span.start)?;
@@ -249,6 +271,16 @@ pub enum Failure {
 }
 
 impl Failure {
+    #[doc(hidden)]
+    pub fn predicate(span: Span) -> Self {
+        Self::Mismatch(Error::at(span, ErrorKind::Predicate, None))
+    }
+
+    #[doc(hidden)]
+    pub fn semantic(span: Span, error: impl IntoDiagnostic) -> Self {
+        Self::Fatal(error.into_diagnostic(span))
+    }
+
     /// View the diagnostic without consuming the failure.
     pub fn error(&self) -> &Error {
         match self {
@@ -299,3 +331,36 @@ impl From<LexError> for Failure {
         Self::Fatal(error.into())
     }
 }
+
+/// Convert a fallible Rust semantic action error into a parse diagnostic.
+pub trait IntoDiagnostic {
+    /// Report the error over the source matched by the production.
+    fn into_diagnostic(self, span: Span) -> Error;
+}
+
+impl IntoDiagnostic for Error {
+    fn into_diagnostic(self, _: Span) -> Error {
+        self
+    }
+}
+
+macro_rules! semantic_diagnostics {
+    ($($ty:ty),* $(,)?) => {
+        $(impl IntoDiagnostic for $ty {
+            fn into_diagnostic(self, span: Span) -> Error {
+                Error::semantic(span, self.to_string())
+            }
+        })*
+    };
+}
+
+semantic_diagnostics!(
+    &str,
+    String,
+    std::num::ParseIntError,
+    std::num::ParseFloatError,
+    std::num::TryFromIntError,
+    std::str::Utf8Error,
+    std::io::Error,
+    std::fmt::Error,
+);

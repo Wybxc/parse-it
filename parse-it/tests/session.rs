@@ -15,7 +15,7 @@ pub struct Program<'src> {
 }
 
 pub enum Token<'src> {
-    Indent,
+    Indent(usize),
     Word(&'src str),
 }
 
@@ -42,7 +42,7 @@ impl LexIt for Indented {
         if self.pending > 0 {
             self.pending -= 1;
             input.virtual_token();
-            return Ok(Some(Token::Indent));
+            return Ok(Some(Token::Indent(self.pending)));
         }
         Ok(input.bump().map(|_| Token::Word(input.lexeme())))
     }
@@ -71,8 +71,8 @@ parse_it! {
         type Lexer = super::Indented;
 
         pub ParseProgram -> Program<'src> {
-            Token::Indent* WordRule+ '!' end => unreachable!(),
-            indent:Token::Indent* words:WordRule+ end => Program { indent: indent.len(), words },
+            Token::Indent(_)* WordRule+ '!' end => unreachable!(),
+            indent:Token::Indent(level)* words:WordRule+ end => Program { indent: indent.len(), words },
         }
 
         WordRule -> Word<'src> {

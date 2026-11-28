@@ -327,18 +327,32 @@ impl Recovery {
 #[derive(Debug)]
 pub struct Rule {
     pub production: Production,
+    pub predicate: Option<syn::Expr>,
     pub action: syn::Expr,
+    pub fallible: bool,
 }
 
 impl syn::parse::Parse for Rule {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let production = input.parse::<Production>()?;
+        let predicate = if input.peek(Token![if]) {
+            input.parse::<Token![if]>()?;
+            Some(input.parse::<syn::Expr>()?)
+        } else {
+            None
+        };
         input.parse::<Token![=>]>()?;
+        let fallible = input.parse::<Option<Token![?]>>()?.is_some();
         let action = input.parse::<syn::Expr>()?;
         if (requires_comma_to_be_match_arm(&action) && !input.is_empty()) || input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
         }
-        Ok(Rule { production, action })
+        Ok(Rule {
+            production,
+            predicate,
+            action,
+            fallible,
+        })
     }
 }
 
@@ -361,7 +375,13 @@ impl syn::parse::Parse for Production {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let first_part = input.parse::<Part>()?;
         let mut rest_parts = Vec::new();
-        while !input.peek(Token![=>]) && !input.peek(Token![|]) && !input.is_empty() {
+        while !input.is_empty()
+            && !input.peek(Token![=>])
+            && !input.peek(Token![|])
+            && !input.peek(Token![if])
+            && !input.peek(Token![>])
+            && !input.peek(Token![,])
+        {
             // Production ::= Part+
             rest_parts.push(input.parse::<Part>()?);
         }
@@ -373,8 +393,9 @@ impl syn::parse::Parse for Production {
 
 #[derive(Debug)]
 pub enum Capture {
-    Named(Box<syn::Pat>),
+    Named(Box<syn::Pat>, bool),
     Loud,
+    Silent,
     NotSpecified,
 }
 
@@ -401,13 +422,11 @@ impl syn::parse::Parse for Part {
             None
         };
 
-        let non_slient = if input.peek(Token![@]) {
-            // Choice ::= ... '@' ...
-            input.parse::<Token![@]>()?;
-            true
-        } else {
-            false
-        };
+        let loud = input.parse::<Option<Token![@]>>()?.is_some();
+        let silent = input.parse::<Option<Token![~]>>()?.is_some();
+        if silent && (loud || capture.is_some()) {
+            return Err(input.error("discarded grammar values cannot also be captured"));
+        }
 
         let lookahead = if input.peek(Token![&]) {
             // Choice ::= ... '&' Atom ...
@@ -434,6 +453,19 @@ impl syn::parse::Parse for Part {
             // Choice ::= ... Atom '?'
             input.parse::<Token![?]>()?;
             Atom::Optional(Box::new(atom))
+        } else if input.peek(syn::token::Brace) {
+            let bounds;
+            syn::braced!(bounds in input);
+            let min = Box::new(bounds.parse::<syn::Expr>()?);
+            let max = if bounds.parse::<Option<Token![,]>>()?.is_some() {
+                Some(Box::new(bounds.parse::<syn::Expr>()?))
+            } else {
+                None
+            };
+            if !bounds.is_empty() {
+                return Err(bounds.error("expected one or two repetition bounds"));
+            }
+            Atom::Bounded(Box::new(atom), min, max)
         } else {
             atom
         };
@@ -449,9 +481,11 @@ impl syn::parse::Parse for Part {
         };
 
         let capture = if let Some(capture) = capture {
-            Capture::Named(Box::new(capture))
-        } else if non_slient {
+            Capture::Named(Box::new(capture), loud)
+        } else if loud {
             Capture::Loud
+        } else if silent {
+            Capture::Silent
         } else {
             Capture::NotSpecified
         };
@@ -472,6 +506,8 @@ pub enum Atom {
     Empty(proc_macro2::Span),
     End(proc_macro2::Span),
     Cut(proc_macro2::Span),
+    SpanCapture(Box<Production>, bool, proc_macro2::Span),
+    Bounded(Box<Atom>, Box<syn::Expr>, Option<Box<syn::Expr>>),
     Terminal(syn::Lit),
     PatTerminal(syn::Pat),
     TypePterminal(syn::Type),
@@ -516,7 +552,19 @@ impl syn::parse::Parse for Atom {
             input.parse::<Token![>]>()?;
             Atom::TypePterminal(ty)
         } else if lookahead.peek(syn::Ident) {
-            let ident = input.fork().parse::<syn::Ident>()?;
+            let peek = input.fork();
+            let ident = peek.parse::<syn::Ident>()?;
+            if (ident == "Spanned" || ident == "Lexeme") && peek.peek(Token![<]) {
+                input.advance_to(&peek);
+                input.parse::<Token![<]>()?;
+                let body = input.parse::<Production>()?;
+                input.parse::<Token![>]>()?;
+                return Ok(Atom::SpanCapture(
+                    Box::new(body),
+                    ident == "Lexeme",
+                    ident.span(),
+                ));
+            }
             if ident == "empty" || ident == "end" {
                 input.parse::<syn::Ident>()?;
                 return Ok(if ident == "empty" {
@@ -525,18 +573,10 @@ impl syn::parse::Parse for Atom {
                     Atom::End(ident.span())
                 });
             }
-            let fork = input.fork();
-            if let Ok(pat) = fork.call(syn::Pat::parse_single) {
-                if matches!(&pat, syn::Pat::Ident(_)) {
-                    // Atom ::= NonTerminal
-                    Atom::NonTerminal(input.parse()?)
-                } else {
-                    // Atom ::= PatTerminal
-                    input.advance_to(&fork);
-                    Atom::PatTerminal(pat)
-                }
+            if peek.peek(Token![::]) {
+                Atom::PatTerminal(input.call(syn::Pat::parse_single)?)
             } else {
-                Err(lookahead.error())?
+                Atom::NonTerminal(input.parse()?)
             }
         } else {
             Err(lookahead.error())?
@@ -647,17 +687,23 @@ impl syn::parse::Parse for Lexer {
 pub struct LexerRule {
     pub pattern: LexerPattern,
     pub action: syn::Expr,
+    pub fallible: bool,
 }
 
 impl syn::parse::Parse for LexerRule {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let pattern = input.parse::<LexerPattern>()?;
         input.parse::<Token![=>]>()?;
+        let fallible = input.parse::<Option<Token![?]>>()?.is_some();
         let action = input.parse::<syn::Expr>()?;
         if (requires_comma_to_be_match_arm(&action) && !input.is_empty()) || input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
         }
-        Ok(LexerRule { pattern, action })
+        Ok(LexerRule {
+            pattern,
+            action,
+            fallible,
+        })
     }
 }
 

@@ -7,6 +7,10 @@
 - [Getting Started](./getting-started.md)
 - [Migrating from 0.3](./guide/migration.md)
 
+# Reference
+
+- [Grammar semantics](./reference/grammar.md)
+
 # Blog
 
 - [Parser Calculus: Monads, and more](./blog/calculus.md)

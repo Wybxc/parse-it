@@ -75,3 +75,11 @@ A lexical failure propagates through choices, optional expressions and
 repetition. Recovery annotations can synchronize past recoverable lexical
 events. Recovery chooses a strict alternative first. An explicitly
 recoverable item may extend a repetition inside that selected branch.
+
+## Use flat captures
+
+Sequences collect captures in one flat tuple. A called rule still occupies
+one slot when it returns a tuple. Typed terminals such as `<T>` capture
+their values by default. Use `@` to keep literal terminals and `~` to
+discard a value. See the [grammar semantics](../reference/grammar.md) for
+the rules for grouping and repetition.

@@ -6,6 +6,8 @@ use crate::{
     syntax::{Atom, LintLevel, Parser, ParserMod, Production},
 };
 
+use super::frontend::literal_bound;
+
 struct LeftCall {
     name: syn::Ident,
     in_lookahead: bool,
@@ -21,7 +23,10 @@ impl ParserMod {
         for parser in &self.parsers {
             let mut calls = Vec::new();
             collect_left_calls(
-                parser.rules.iter().map(|rule| &rule.production),
+                parser
+                    .rules
+                    .iter()
+                    .map(|rule| (&rule.production, rule.predicate.is_none() && !rule.fallible)),
                 &nullable,
                 false,
                 &mut calls,
@@ -71,7 +76,10 @@ impl ParserMod {
 
         for parser in &self.parsers {
             inspect_alternatives(
-                parser.rules.iter().map(|rule| &rule.production),
+                parser
+                    .rules
+                    .iter()
+                    .map(|rule| (&rule.production, rule.predicate.is_none() && !rule.fallible)),
                 &mut |span| {
                     let diagnostic = match self.config.lints {
                         LintLevel::Allow => unreachable!(),
@@ -155,13 +163,13 @@ fn indirect_cycle<'a>(
 }
 
 fn collect_left_calls<'a>(
-    alternatives: impl Iterator<Item = &'a Production>,
+    alternatives: impl Iterator<Item = (&'a Production, bool)>,
     nullable: &HashSet<syn::Ident>,
     in_lookahead: bool,
     calls: &mut Vec<LeftCall>,
 ) {
     let mut previous: Vec<&Production> = Vec::new();
-    for production in alternatives {
+    for (production, can_preempt) in alternatives {
         if previous.iter().any(|earlier| earlier.shadows(production)) {
             continue;
         }
@@ -171,26 +179,30 @@ fn collect_left_calls<'a>(
                 break;
             }
         }
-        if production.is_infallible() {
-            break;
+        if can_preempt {
+            if production.is_infallible() {
+                break;
+            }
+            previous.push(production);
         }
-        previous.push(production);
     }
 }
 
 fn inspect_alternatives<'a>(
-    alternatives: impl Iterator<Item = &'a Production>,
+    alternatives: impl Iterator<Item = (&'a Production, bool)>,
     on_shadow: &mut impl FnMut(Span),
 ) {
     let mut previous: Vec<&Production> = Vec::new();
-    for production in alternatives {
+    for (production, can_preempt) in alternatives {
         if previous.iter().any(|earlier| earlier.shadows(production)) {
             on_shadow(production.parts.0.part.first_token_span());
         }
         for part in production.parts() {
             part.part.inspect_choices(on_shadow);
         }
-        previous.push(production);
+        if can_preempt {
+            previous.push(production);
+        }
     }
 }
 
@@ -226,11 +238,16 @@ impl Atom {
     fn can_match(&self, productive: &HashSet<syn::Ident>) -> bool {
         match self {
             Self::NonTerminal(name) => productive.contains(name),
-            Self::Sub(production) => production.can_match(productive),
+            Self::Sub(production) | Self::SpanCapture(production, ..) => {
+                production.can_match(productive)
+            }
             Self::Choice(first, rest) => {
                 first.can_match(productive) || rest.iter().any(|p| p.can_match(productive))
             }
             Self::Repeat1(atom) | Self::LookAhead(atom) => atom.can_match(productive),
+            Self::Bounded(atom, min, _) => {
+                literal_bound(min).unwrap_or(0) == 0 || atom.can_match(productive)
+            }
             _ => true,
         }
     }
@@ -240,9 +257,14 @@ impl Atom {
         match self {
             Self::Empty(_) | Self::End(_) | Self::Cut(_) => true,
             Self::NonTerminal(name) => nullable.contains(name),
-            Self::Sub(production) => production.can_match_empty(nullable),
+            Self::Sub(production) | Self::SpanCapture(production, ..) => {
+                production.can_match_empty(nullable)
+            }
             Self::Choice(first, rest) => {
                 first.can_match_empty(nullable) || rest.iter().any(|p| p.can_match_empty(nullable))
+            }
+            Self::Bounded(atom, min, _) => {
+                literal_bound(min).unwrap_or(0) == 0 || atom.can_match_empty(nullable)
             }
             Self::Repeat(_) | Self::Optional(_) | Self::LookAhead(_) | Self::LookAheadNot(_) => {
                 true
@@ -262,20 +284,25 @@ impl Atom {
                 name: name.clone(),
                 in_lookahead,
             }),
-            Self::Sub(production) => {
+            Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 collect_left_calls(
-                    std::iter::once(&**production),
+                    std::iter::once((&**production, true)),
                     nullable,
                     in_lookahead,
                     calls,
                 );
             }
             Self::Choice(first, rest) => collect_left_calls(
-                std::iter::once(&**first).chain(rest),
+                std::iter::once((&**first, true)).chain(rest.iter().map(|p| (p, true))),
                 nullable,
                 in_lookahead,
                 calls,
             ),
+            Self::Bounded(atom, min, max)
+                if literal_bound(max.as_deref().unwrap_or(min)) != Some(0) =>
+            {
+                atom.collect_left_calls(nullable, in_lookahead, calls);
+            }
             Self::Repeat(atom) | Self::Repeat1(atom) | Self::Optional(atom) => {
                 atom.collect_left_calls(nullable, in_lookahead, calls);
             }
@@ -288,15 +315,19 @@ impl Atom {
 
     fn inspect_choices(&self, on_shadow: &mut impl FnMut(Span)) {
         match self {
-            Self::Sub(production) => {
-                inspect_alternatives(std::iter::once(&**production), on_shadow)
+            Self::Sub(production) | Self::SpanCapture(production, ..) => {
+                inspect_alternatives(std::iter::once((&**production, true)), on_shadow)
             }
             Self::Choice(first, rest) => {
-                inspect_alternatives(std::iter::once(&**first).chain(rest), on_shadow);
+                inspect_alternatives(
+                    std::iter::once((&**first, true)).chain(rest.iter().map(|p| (p, true))),
+                    on_shadow,
+                );
             }
             Self::Repeat(atom)
             | Self::Repeat1(atom)
             | Self::Optional(atom)
+            | Self::Bounded(atom, ..)
             | Self::LookAhead(atom)
             | Self::LookAheadNot(atom) => atom.inspect_choices(on_shadow),
             _ => {}
@@ -322,7 +353,12 @@ impl Atom {
             (Self::NonTerminal(a), Self::NonTerminal(b)) => a == b,
             (Self::PatTerminal(a), Self::PatTerminal(b)) => a == b,
             (Self::TypePterminal(a), Self::TypePterminal(b)) => a == b,
-            (Self::Sub(a), Self::Sub(b)) => a.same_as(b),
+            (Self::Sub(a), Self::Sub(b)) | (Self::SpanCapture(a, ..), Self::SpanCapture(b, ..)) => {
+                a.same_as(b)
+            }
+            (Self::Bounded(a, min_a, max_a), Self::Bounded(b, min_b, max_b)) => {
+                min_a == min_b && max_a == max_b && a.same_as(b)
+            }
             (Self::Choice(a, rest_a), Self::Choice(b, rest_b)) => {
                 a.same_as(b)
                     && rest_a.len() == rest_b.len()

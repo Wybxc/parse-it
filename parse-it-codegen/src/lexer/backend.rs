@@ -258,6 +258,19 @@ impl Action {
         }
 
         let ret_ty = self.ret_ty();
+        if self.fallible {
+            let crate_name = &ctx.crate_name;
+            let lexbuf = &ctx.lexbuf;
+            return Ok((
+                quote! {{
+                    (#action).map_err(|error| {
+                        #crate_name::LexError::new(#crate_name::LexErrorKind::InvalidLiteral, #lexbuf.span())
+                            .with_message(::std::string::ToString::to_string(&error))
+                    })?
+                }},
+                ret_ty,
+            ));
+        }
         Ok((
             quote! {
                 #action

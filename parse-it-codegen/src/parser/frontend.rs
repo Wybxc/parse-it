@@ -1,223 +1,376 @@
 use std::rc::Rc;
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, quote_spanned};
-use syn::{spanned::Spanned, visit_mut::VisitMut};
+use quote::quote;
+use syn::{spanned::Spanned, visit::Visit, visit_mut::VisitMut};
 
 use crate::{
-    hash::HashSet,
-    parser::middle::{Capture, Control, Middle, ParserImpl, Parsing},
-    syntax::{Atom, Parser, ParserMod, Part, Production, Rule},
+    hash::HashMap,
+    syntax::{Atom, Capture, ParserMod, Part, Production},
     utils::RewriteSelfVisitor,
 };
 
-#[derive(Default)]
-struct Context {
-    pub parse_macros: Rc<Vec<syn::Path>>,
-    pub left_recursion: HashSet<syn::Ident>,
+use super::{
+    capture::{bindings_of, CaptureShape, References},
+    core::{Bounds, Construction, Grammar, Kind, Node, Rule, RuleId, Terminal},
+};
+
+struct Builder {
+    names: HashMap<syn::Ident, RuleId>,
+    parse_macros: Rc<Vec<syn::Path>>,
+    next_choice: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    Natural,
+    Keep,
+    Discard,
+}
+
+impl Demand {
+    fn shape(self, natural: bool) -> CaptureShape {
+        if self == Self::Keep || (self == Self::Natural && natural) {
+            CaptureShape::value()
+        } else {
+            CaptureShape::default()
+        }
+    }
 }
 
 impl ParserMod {
-    pub fn compile(self) -> Result<Middle, TokenStream> {
-        let mut ctx = Context {
-            parse_macros: self.config.parse_macros.clone(),
-            ..Default::default()
-        };
+    pub fn compile(self) -> Result<Grammar, TokenStream> {
+        self.elaborate()
+    }
 
-        self.check_missing_items()?;
-        let lint_warnings = self.lint_alternatives()?;
-        ctx.left_recursion = self.left_recursive_rules()?;
-
+    fn elaborate(self) -> Result<Grammar, TokenStream> {
+        let mut names = HashMap::default();
+        for (i, rule) in self.parsers.iter().enumerate() {
+            if names.insert(rule.name.clone(), RuleId(i)).is_some() {
+                return Err(syn::Error::new(
+                    rule.name.span(),
+                    format!("duplicate parser `{}`", rule.name),
+                )
+                .into_compile_error());
+            }
+            if rule.rules.is_empty() {
+                return Err(syn::Error::new(
+                    rule.name.span(),
+                    "parser must have at least one rule",
+                )
+                .into_compile_error());
+            }
+        }
         let crate_name = match &self.config.crate_name {
-            Some(crate_name) => quote! { #crate_name },
-            None => quote! { ::parse_it },
+            Some(crate_name) => quote!(#crate_name),
+            None => quote!(::parse_it),
         };
+        let mut builder = Builder {
+            names,
+            parse_macros: self.config.parse_macros.clone(),
+            next_choice: 0,
+        };
+        let mut rules = Vec::with_capacity(self.parsers.len());
+        // Resolve before running the graph analyses so missing rules also get a use-site span.
+        for rule in &self.parsers {
+            let mut branches = Vec::with_capacity(rule.rules.len());
+            for alt in &rule.rules {
+                let body = builder
+                    .production(&alt.production, Demand::Natural)
+                    .map_err(syn::Error::into_compile_error)?;
+                let mut action = alt.action.clone();
+                let mut predicate = alt.predicate.clone();
+                let mut rewrite = RewriteSelfVisitor::new(builder.parse_macros.clone());
+                rewrite.visit_expr_mut(&mut action);
+                if let Some(predicate) = &mut predicate {
+                    rewrite.visit_expr_mut(predicate);
+                }
+                let mut references = References::default();
+                references.visit_expr(&action);
+                if let Some(predicate) = &predicate {
+                    references.visit_expr(predicate);
+                }
 
-        let mut parsers = Vec::with_capacity(self.parsers.len());
-        for parser in self.parsers {
-            let parser = parser.compile(&mut ctx)?;
-            parsers.push(parser);
+                branches.push(Node::new(
+                    Kind::Construct(Construction {
+                        body: Box::new(body),
+                        predicate: predicate.map(Box::new),
+                        action: Box::new(action),
+                        fallible: alt.fallible,
+                        uses_aggregate: rewrite.referred_self,
+                        used_names: references,
+                    }),
+                    CaptureShape::value(),
+                    alt.action.span(),
+                ));
+            }
+            rules.push(
+                builder
+                    .choice(branches, rule.name.span())
+                    .map_err(syn::Error::into_compile_error)?,
+            );
         }
 
-        let middle = Middle {
+        // These diagnostics retain the source-level ordering of the authored grammar.
+        let lint_warnings = self.lint_alternatives()?;
+        let left_recursive = self.left_recursive_rules()?;
+
+        let rules = self
+            .parsers
+            .into_iter()
+            .zip(rules)
+            .map(|(rule, body)| Rule {
+                id: builder.names[&rule.name],
+                left_recursive: left_recursive.contains(&rule.name),
+                name: rule.name,
+                body,
+                recovery: rule.recovery,
+                vis: rule.vis,
+                output: rule.ty,
+            })
+            .collect();
+
+        Ok(Grammar {
             attrs: self.attrs,
             crate_name,
             mod_name: self.mod_name,
             items: self.items,
-            parsers,
+            rules,
             lint_warnings,
             debug: self.config.debug,
-        };
-        Ok(middle)
-    }
-
-    fn check_missing_items(&self) -> Result<(), TokenStream> {
-        let mut parsers = HashSet::default();
-        for parser in &self.parsers {
-            if !parsers.insert(parser.name.clone()) {
-                return Err(syn::Error::new(
-                    parser.name.span(),
-                    format!("duplicate parser `{}`", parser.name),
-                )
-                .to_compile_error());
-            }
-            if parser.rules.is_empty() {
-                return Err(syn::Error::new(
-                    parser.name.span(),
-                    "parser must have at least one rule",
-                )
-                .to_compile_error());
-            }
-        }
-        for parser in &self.parsers {
-            let mut calls = Vec::new();
-            for rule in &parser.rules {
-                rule.production.collect_calls(&mut calls);
-            }
-            for called in calls {
-                if !parsers.contains(called) {
-                    let message = format!("Parser `{called}` not found");
-                    return Err(quote_spanned! { called.span() => compile_error!(#message); });
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Parser {
-    fn compile(self, ctx: &mut Context) -> Result<ParserImpl, TokenStream> {
-        let parser = Parsing::choice_nocap(
-            self.rules.into_iter().map(|rule| rule.compile(ctx)),
-            self.name.span(),
-        )?;
-
-        let left_recursive = ctx.left_recursion.contains(&self.name);
-        Ok(ParserImpl {
-            name: self.name,
-            parser,
-            left_recursive,
-            recovery: self.recovery,
-            vis: self.vis,
-            ret_ty: self.ty,
         })
     }
 }
 
-impl Rule {
-    fn compile(mut self, ctx: &mut Context) -> Result<Parsing, TokenStream> {
-        let span = self.action.span();
-        let mut parser = self.production.compile(ctx, span)?;
-
-        let mut visitor = RewriteSelfVisitor::new(ctx.parse_macros.clone());
-        visitor.visit_expr_mut(&mut self.action);
-        if visitor.referred_self {
-            parser.capture = Capture::Named(
-                Box::new(syn::Pat::Ident(syn::PatIdent {
-                    attrs: Vec::new(),
-                    by_ref: None,
-                    mutability: None,
-                    ident: visitor.self_ident,
-                    subpat: None,
-                })),
-                Box::new(parser.capture),
-            );
+impl Builder {
+    fn choice(&mut self, branches: Vec<Node>, span: Span) -> syn::Result<Node> {
+        let first = &branches[0].captures;
+        if let Some(mismatch) = branches
+            .iter()
+            .find(|branch| branch.captures.len() != first.len())
+        {
+            return Err(syn::Error::new(
+                mismatch.span,
+                format!(
+                    "incompatible capture shape in alternative; expected {} value slots",
+                    first.len()
+                ),
+            ));
         }
+        let captures = first.anonymous();
+        let id = self.next_choice;
+        self.next_choice += 1;
+        Ok(Node::new(Kind::Choice { id, branches }, captures, span))
+    }
 
-        Ok(parser.map(self.action))
+    fn production(&mut self, production: &Production, demand: Demand) -> syn::Result<Node> {
+        let mut parts = Vec::new();
+        for part in production.parts() {
+            let node = self.part(part, demand)?;
+            // Parentheses around an unbound sequence are associative.
+            match node.kind {
+                Kind::Sequence(inner) => parts.extend(inner),
+                _ => parts.push(node),
+            }
+        }
+        Ok(Node::sequence(
+            parts,
+            production.parts.0.part.first_token_span(),
+        ))
+    }
+
+    fn part(&mut self, part: &Part, demand: Demand) -> syn::Result<Node> {
+        match &part.capture {
+            Capture::Silent => self.atom(&part.part, Demand::Discard),
+            _ if demand == Demand::Discard => self.atom(&part.part, demand),
+            Capture::NotSpecified => self.atom(&part.part, demand),
+            Capture::Loud => self.atom(&part.part, Demand::Keep),
+            Capture::Named(pattern, loud) => {
+                let mut node = self.atom(&part.part, if *loud { Demand::Keep } else { demand })?;
+                if node.captures.is_empty() && !*loud && demand != Demand::Keep {
+                    node = self.atom(&part.part, Demand::Keep)?;
+                }
+                if node.captures.is_empty() {
+                    return Err(syn::Error::new(
+                        pattern.span(),
+                        "this expression has no value to bind",
+                    ));
+                }
+                let span = node.span;
+                Ok(Node::new(
+                    Kind::Bind(Box::new(node)),
+                    CaptureShape::bound(pattern.clone()),
+                    span,
+                ))
+            }
+        }
+    }
+
+    fn atom(&mut self, atom: &Atom, demand: Demand) -> syn::Result<Node> {
+        let span = atom.first_token_span();
+        let (kind, captures) = match atom {
+            Atom::Empty(_) => (Kind::Empty, CaptureShape::default()),
+            Atom::End(_) => (Kind::End, CaptureShape::default()),
+            Atom::Cut(_) => (Kind::Cut, CaptureShape::default()),
+            Atom::Terminal(syn::Lit::Char(literal)) => (
+                Kind::Terminal(Terminal::Character(literal.clone())),
+                demand.shape(false),
+            ),
+            Atom::Terminal(syn::Lit::Str(literal)) => (
+                Kind::Terminal(Terminal::Literal(literal.clone())),
+                demand.shape(false),
+            ),
+            Atom::Terminal(literal) => {
+                return Err(syn::Error::new(
+                    literal.span(),
+                    "expected a character or string terminal",
+                ))
+            }
+            Atom::PatTerminal(pattern) => {
+                let names = if demand == Demand::Discard {
+                    Vec::new()
+                } else {
+                    bindings_of(pattern)
+                };
+                let shape = CaptureShape::from_names(&names);
+                (
+                    Kind::Terminal(Terminal::Pattern(Box::new(pattern.clone()), names)),
+                    shape,
+                )
+            }
+            Atom::TypePterminal(ty) => (
+                Kind::Terminal(Terminal::Typed(Box::new(ty.clone()))),
+                demand.shape(true),
+            ),
+            Atom::NonTerminal(name) => {
+                let id = self.names.get(name).ok_or_else(|| {
+                    syn::Error::new(name.span(), format!("Parser `{name}` not found"))
+                })?;
+                (Kind::Call(*id), demand.shape(true))
+            }
+            Atom::Sub(body) => return self.production(body, demand),
+            Atom::Choice(first, others) => {
+                let branches = std::iter::once(&**first)
+                    .chain(others)
+                    .map(|body| self.production(body, demand))
+                    .collect::<syn::Result<_>>()?;
+                return self.choice(branches, span);
+            }
+            Atom::Repeat(body) => return self.unbounded(body, demand, 0),
+            Atom::Repeat1(body) => return self.unbounded(body, demand, 1),
+            Atom::Bounded(body, min, max) => {
+                if let (Some(min), Some(max)) =
+                    (literal_bound(min), max.as_deref().and_then(literal_bound))
+                {
+                    if min > max {
+                        return Err(syn::Error::new(
+                            span,
+                            "minimum repetition bound exceeds the maximum",
+                        ));
+                    }
+                }
+                return self.repeat(
+                    body,
+                    demand,
+                    Bounds::Bounded {
+                        min: min.clone(),
+                        max: max.clone(),
+                    },
+                );
+            }
+            Atom::Optional(body) => return self.repeat(body, demand, Bounds::Optional),
+            Atom::LookAhead(body) | Atom::LookAheadNot(body) => {
+                let body = Box::new(self.atom(body, Demand::Discard)?);
+                (
+                    Kind::Lookahead {
+                        body,
+                        positive: matches!(atom, Atom::LookAhead(_)),
+                    },
+                    CaptureShape::default(),
+                )
+            }
+            Atom::SpanCapture(body, lexeme, _) => {
+                if demand == Demand::Discard {
+                    return self.production(body, demand);
+                }
+                let body = Box::new(self.production(
+                    body,
+                    if *lexeme {
+                        Demand::Discard
+                    } else {
+                        Demand::Natural
+                    },
+                )?);
+                (
+                    Kind::WithSpan {
+                        body,
+                        lexeme: *lexeme,
+                    },
+                    CaptureShape::value(),
+                )
+            }
+        };
+        Ok(Node::new(kind, captures, span))
+    }
+
+    fn unbounded(&mut self, body: &Atom, demand: Demand, minimum: usize) -> syn::Result<Node> {
+        let span = body.first_token_span();
+        if body.is_infallible() {
+            return Err(syn::Error::new(
+                span,
+                "a repeated expression must be able to fail",
+            ));
+        }
+        if !body.may_progress() {
+            return Err(syn::Error::new(
+                span,
+                "a repeated expression must be able to consume input",
+            ));
+        }
+        self.repeat(body, demand, Bounds::Unbounded(minimum))
+    }
+
+    fn repeat(&mut self, body: &Atom, demand: Demand, bounds: Bounds) -> syn::Result<Node> {
+        let body = Box::new(self.atom(body, demand)?);
+        let captures = if body.captures.is_empty() {
+            CaptureShape::default()
+        } else {
+            CaptureShape::value()
+        };
+        let span = body.span;
+        Ok(Node::new(Kind::Repeat { body, bounds }, captures, span))
     }
 }
 
-impl Production {
-    fn compile(self, ctx: &mut Context, span: Span) -> Result<Parsing, TokenStream> {
-        let mut result = self.parts.0.compile(ctx, span)?;
-        for part in self.parts.1 {
-            let part = part.compile(ctx, span)?;
-            result = result.then(Box::new(part));
-        }
-        Ok(result)
-    }
+pub(super) fn literal_bound(expr: &syn::Expr) -> Option<usize> {
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(literal),
+        ..
+    }) = expr
+    else {
+        return None;
+    };
+    literal.base10_parse().ok()
+}
 
-    fn collect_calls<'a>(&'a self, calls: &mut Vec<&'a syn::Ident>) {
-        for part in self.parts() {
-            part.part.collect_calls(calls);
-        }
+impl Production {
+    pub(super) fn is_infallible(&self) -> bool {
+        self.parts().all(|part| part.part.is_infallible())
     }
 
     fn may_progress(&self) -> bool {
         self.parts().any(|part| part.part.may_progress())
     }
-
-    pub(super) fn is_infallible(&self) -> bool {
-        self.parts().all(|part| part.part.is_infallible())
-    }
-}
-
-impl Part {
-    fn compile(self, ctx: &mut Context, span: Span) -> Result<Parsing, TokenStream> {
-        let mut parser = self.part.compile(ctx, span)?;
-        match self.capture {
-            crate::syntax::Capture::Named(name) => {
-                parser.capture = Capture::Named(name, Box::new(parser.capture));
-            }
-            crate::syntax::Capture::Loud => {
-                if !parser.capture.is_loud() {
-                    parser.capture = Capture::Loud;
-                }
-            }
-            crate::syntax::Capture::NotSpecified => {}
-        }
-        Ok(parser)
-    }
 }
 
 impl Atom {
-    fn compile(self, ctx: &mut Context, span: Span) -> Result<Parsing, TokenStream> {
-        match self {
-            Atom::Empty(_) => Ok(Parsing::control(Control::Empty, span)),
-            Atom::End(_) => Ok(Parsing::control(Control::End, span)),
-            Atom::Cut(_) => Ok(Parsing::control(Control::Cut, span)),
-            Atom::Terminal(lit) => Ok(Parsing::just(lit, span)),
-            Atom::PatTerminal(pat) => Ok(Parsing::just_pat(pat, span)),
-            Atom::TypePterminal(ty) => Ok(Parsing::just_type(ty, span)),
-            Atom::NonTerminal(name) => Ok(Parsing::call(name, span)),
-            Atom::Sub(p) => p.compile(ctx, span),
-            Atom::Choice(first, rest) => first
-                .compile(ctx, span)?
-                .choice(rest.into_iter().map(|p| p.compile(ctx, span))),
-            Atom::Repeat(p) => p.compile_repetition(ctx, span, 0),
-            Atom::Repeat1(p) => p.compile_repetition(ctx, span, 1),
-            Atom::Optional(p) => Ok(p.compile(ctx, span)?.optional()),
-            Atom::LookAhead(p) => Ok(p.compile(ctx, span)?.look_ahead()),
-            Atom::LookAheadNot(p) => Ok(p.compile(ctx, span)?.look_ahead_not()),
-        }
-    }
-
-    fn compile_repetition(
-        self,
-        ctx: &mut Context,
-        span: Span,
-        at_least: usize,
-    ) -> Result<Parsing, TokenStream> {
-        let message = if self.is_infallible() {
-            "a repeated expression must be able to fail"
-        } else if !self.may_progress() {
-            "a repeated expression must be able to consume input"
-        } else {
-            return Ok(self.compile(ctx, span)?.repeat(at_least));
-        };
-        Err(syn::Error::new(self.first_token_span(), message).to_compile_error())
-    }
-
-    // Prove only local cases. A called rule or an input-dependent choice may
-    // still succeed at the same byte offset, so repetitions also check progress
-    // at runtime.
     fn is_infallible(&self) -> bool {
         match self {
-            Atom::Empty(_) | Atom::Cut(_) | Atom::Repeat(_) | Atom::Optional(_) => true,
-            Atom::Sub(p) => p.is_infallible(),
-            Atom::Choice(first, rest) => {
-                first.is_infallible() || rest.iter().any(Production::is_infallible)
+            Self::Empty(_) | Self::Cut(_) | Self::Repeat(_) | Self::Optional(_) => true,
+            Self::Bounded(_, min, _) => literal_bound(min) == Some(0),
+            Self::Sub(body) | Self::SpanCapture(body, _, _) => body.is_infallible(),
+            Self::Choice(first, others) => {
+                first.is_infallible() || others.iter().any(Production::is_infallible)
             }
             _ => false,
         }
@@ -225,56 +378,40 @@ impl Atom {
 
     pub(super) fn first_token_span(&self) -> Span {
         match self {
-            Atom::Empty(span) | Atom::End(span) | Atom::Cut(span) => *span,
-            Atom::Terminal(lit) => lit.span(),
-            Atom::PatTerminal(pat) => pat.span(),
-            Atom::TypePterminal(ty) => ty.span(),
-            Atom::NonTerminal(name) => name.span(),
-            Atom::Sub(p) | Atom::Choice(p, _) => p.parts.0.part.first_token_span(),
-            Atom::Repeat(p)
-            | Atom::Repeat1(p)
-            | Atom::Optional(p)
-            | Atom::LookAhead(p)
-            | Atom::LookAheadNot(p) => p.first_token_span(),
+            Self::Empty(span)
+            | Self::End(span)
+            | Self::Cut(span)
+            | Self::SpanCapture(_, _, span) => *span,
+            Self::Terminal(literal) => literal.span(),
+            Self::PatTerminal(pattern) => pattern.span(),
+            Self::TypePterminal(ty) => ty.span(),
+            Self::NonTerminal(name) => name.span(),
+            Self::Sub(body) | Self::Choice(body, _) => body.parts.0.part.first_token_span(),
+            Self::Repeat(body)
+            | Self::Repeat1(body)
+            | Self::Optional(body)
+            | Self::Bounded(body, ..)
+            | Self::LookAhead(body)
+            | Self::LookAheadNot(body) => body.first_token_span(),
         }
     }
 
-    fn collect_calls<'a>(&'a self, calls: &mut Vec<&'a syn::Ident>) {
-        match self {
-            Atom::NonTerminal(name) => calls.push(name),
-            Atom::Sub(production) => production.collect_calls(calls),
-            Atom::Choice(first, rest) => {
-                first.collect_calls(calls);
-                for production in rest {
-                    production.collect_calls(calls);
-                }
-            }
-            Atom::Repeat(atom)
-            | Atom::Repeat1(atom)
-            | Atom::Optional(atom)
-            | Atom::LookAhead(atom)
-            | Atom::LookAheadNot(atom) => atom.collect_calls(calls),
-            _ => {}
-        }
-    }
-
-    /// Whether this atom may make progress when parsing.
     fn may_progress(&self) -> bool {
         match self {
-            Atom::Terminal(_)
-            | Atom::PatTerminal(_)
-            | Atom::TypePterminal(_)
-            | Atom::NonTerminal(_) => true,
-            Atom::Empty(_)
-            | Atom::End(_)
-            | Atom::Cut(_)
-            | Atom::LookAhead(_)
-            | Atom::LookAheadNot(_) => false,
-            Atom::Sub(p) => p.may_progress(),
-            Atom::Choice(first, rest) => {
-                first.may_progress() || rest.iter().any(|p| p.may_progress())
+            Self::Empty(_)
+            | Self::End(_)
+            | Self::Cut(_)
+            | Self::LookAhead(_)
+            | Self::LookAheadNot(_) => false,
+            Self::Choice(first, others) => {
+                first.may_progress() || others.iter().any(Production::may_progress)
             }
-            Atom::Repeat(p) | Atom::Repeat1(p) | Atom::Optional(p) => p.may_progress(),
+            Self::Sub(body) | Self::SpanCapture(body, _, _) => body.may_progress(),
+            Self::Repeat(body)
+            | Self::Repeat1(body)
+            | Self::Optional(body)
+            | Self::Bounded(body, ..) => body.may_progress(),
+            _ => true,
         }
     }
 }

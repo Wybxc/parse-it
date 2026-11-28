@@ -14,7 +14,7 @@ parse_it! {
         }
 
         pub Guarded -> usize {
-            (&'é' 'é')* => self.len(),
+            @(&'é' 'é')* => self.len(),
         }
 
         Item -> () {

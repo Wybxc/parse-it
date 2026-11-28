@@ -64,7 +64,9 @@ tokens across alternatives and lookahead, so a stateful lexer scans each
 token once per input session. Token and parser outputs can borrow the
 source with `'src`.
 
-See the [migration guide](docs/src/guide/migration.md) for API changes.
+The [grammar reference](docs/src/reference/grammar.md) covers captures, spans,
+bounded repetition, semantic predicates, and fallible actions. The
+[migration guide](docs/src/guide/migration.md) describes API changes.
 
 ## Error reporting
 
