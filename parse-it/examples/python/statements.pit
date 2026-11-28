@@ -1,0 +1,21 @@
+pub Module -> Vec<Statement<'src>> {
+    Token::Newline* Item* end => self,
+}
+
+Item -> Statement<'src> {
+    value:Statement Token::Newline* => value,
+}
+
+Statement -> Statement<'src> {
+    "if" ^ condition:Name ':' Token::Newline Token::Newline*
+        Token::Indent suite:Item+ Token::Dedent => Statement::If { condition, suite },
+    "pass" LineEnd => Statement::Pass,
+    name:Name '=' value:Number LineEnd => Statement::Assign { name, value },
+}
+
+LineEnd -> () { Token::Newline => (), &Token::Dedent => (), end => (), }
+
+#[label("identifier")]
+Name -> &'src str { Token::Name(text) => text, }
+
+Number -> i64 { Token::Integer(text) =>? text.parse(), }

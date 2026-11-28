@@ -1,0 +1,54 @@
+# Examples and validation
+
+The examples exercise features that need more than a single grammar rule.
+
+| Example | Features exercised |
+| --- | --- |
+| `brainfuck`, `calc` | Captures, recursion and expression precedence |
+| `json`, `toml` | Structured data, reusable list rules, lexer composition and line recovery |
+| `markdown` | Borrowed fenced blocks, context and a closing width derived from the opening |
+| `python` | Stateful indentation, virtual tokens and a grammar fragment |
+| `c_declarations` | Transactional typedef names and left-recursive declarators |
+| `language` | Borrowed AST, bounded recovery, grammar fragments, syntax checking and lossless trees |
+
+Run an example with `cargo run -p parse-it --example python`. These examples cover
+language subsets. The individual source files describe their scope.
+
+## Correctness checks
+
+```sh
+cargo test --locked --workspace --all-features --all-targets
+cargo test --locked --workspace --all-features --doc
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+```
+
+The codegen test suite interprets character-token Core Grammar and compares
+values and consumed positions with generated Rust. Other differential tests
+compare optimized and unoptimized grammars, including their diagnostics and
+recovery reports. Rust action bodies outside the interpreter's finite model
+are covered by the generated-parser integration tests.
+
+The Rust-like language example has a seeded UTF-8 mutation test. Set
+`PARSE_IT_FUZZ_SEED` to replay a seed and `PARSE_IT_FUZZ_CASES` to change the
+number of cases. It checks strict and recovery agreement, syntax losslessness,
+and diagnostic range validity after Unicode and token edits.
+
+```sh
+PARSE_IT_FUZZ_SEED=1254 PARSE_IT_FUZZ_CASES=20000 \
+  cargo test --locked -p parse-it --example language fuzz_utf8
+```
+
+## Benchmarks
+
+```sh
+PARSE_IT_BENCH_CASES=20 cargo bench --locked -p parse-it --bench parsing
+cargo build --locked --examples --timings
+```
+
+The benchmark measures AST construction and recognition for the same JSON
+input, a 100,000-term chain, repeated failed alternatives, nested grammar
+calls, borrowed values and damaged input. Output shows elapsed time,
+allocation calls and peak simultaneously allocated bytes above the warm
+baseline. The process-wide allocation counter also adds measurement overhead.
+Use Cargo's timings output to examine the host macro compiler and downstream
+example builds separately from parse throughput.

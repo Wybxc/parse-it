@@ -105,10 +105,14 @@ parse_it::parse_it! {
     }
 }
 
+pub fn parser() -> impl for<'src> ParseIt<Output<'src> = JsonValue> {
+    parse::Value::default()
+}
+
 fn main() {
     let input = r#"{"name": "Alice", "age": 30, "is_student": false, "courses": ["Math", "Science"], "address": null}"#;
 
-    let parser = parse::Value::default();
+    let parser = parser();
     let json = parser.parse(input).unwrap();
     println!("{json:#?}");
 }

@@ -86,3 +86,118 @@ fn main() -> Result<(), parse_it::Error> {
     println!("{ast:#?}");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parse_it::{Diagnostic, GreenNode, Repair, Span, SyntaxElement};
+
+    fn next(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed as usize
+    }
+
+    fn valid_span(source: &str, span: Span) {
+        assert!(
+            source.get(span.start..span.end).is_some(),
+            "{source:?} {span:?}"
+        );
+    }
+
+    fn check_diagnostic(source: &str, diagnostic: &Diagnostic) {
+        valid_span(source, diagnostic.primary);
+        for label in &diagnostic.labels {
+            valid_span(source, label.span);
+        }
+        let span = match diagnostic.repair.as_ref() {
+            Some(Repair::Insert { at, .. }) => *at,
+            Some(Repair::Delete { span } | Repair::Replace { span, .. }) => *span,
+            Some(Repair::Synchronize { skipped } | Repair::Custom { consumed: skipped }) => {
+                *skipped
+            }
+            _ => return,
+        };
+        valid_span(source, span);
+    }
+
+    fn rebuild(source: &str, node: &GreenNode, leaves: &mut String) {
+        for child in node.children() {
+            match child {
+                SyntaxElement::Node(node) => rebuild(source, node, leaves),
+                SyntaxElement::Token(token) => {
+                    leaves.push_str(&source[token.span.start..token.span.end])
+                }
+                SyntaxElement::Error(error) => check_diagnostic(source, error),
+            }
+        }
+    }
+
+    #[test]
+    fn excessive_expression_nesting_uses_the_resource_limit() {
+        let source = format!("let a = {}1{};", "(".repeat(300), ")".repeat(300));
+        let parser = grammar::Program::default();
+        let error = parser.check(&source).unwrap_err();
+        assert_eq!(error.kind(), parse_it::ErrorKind::ResourceLimit);
+        assert_eq!(parser.parse(&source).unwrap_err().kind(), error.kind());
+    }
+
+    #[test]
+    fn fuzz_utf8_edits_agree_across_parse_check_recovery_and_syntax() {
+        let parser = grammar::Program::default();
+        let mut seed = std::env::var("PARSE_IT_FUZZ_SEED")
+            .ok()
+            .and_then(|seed| seed.parse().ok())
+            .filter(|seed| *seed != 0)
+            .unwrap_or(0xe41b_234a_18c7_78ef);
+        let iterations = std::env::var("PARSE_IT_FUZZ_CASES")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(2400);
+        let alphabet = [
+            'a', 'b', '(', ')', '+', ';', '=', '0', '9', ' ', '\n', 'é', '日', '🙂', '\0',
+        ];
+        for index in 0..iterations {
+            let mut chars: Vec<_> = match index % 4 {
+                0 => "let a = f(1, 2) + 3; let b = 5;".chars().collect(),
+                1 => "f(1 + 2, 3; let a = (); g(2);".chars().collect(),
+                2 => "let a = 99999999999999999999999999;".chars().collect(),
+                _ => Vec::new(),
+            };
+            for _ in 0..next(&mut seed) % 18 {
+                let i = next(&mut seed) % (chars.len() + 1);
+                if i < chars.len() && next(&mut seed).is_multiple_of(3) {
+                    chars.remove(i);
+                } else {
+                    chars.insert(i, alphabet[next(&mut seed) % alphabet.len()]);
+                }
+            }
+            let source: String = chars.into_iter().collect();
+            let strict = parser.parse(&source);
+            assert_eq!(parser.check(&source).is_ok(), strict.is_ok(), "{source:?}");
+            let report = parser.parse_recovering(&source);
+            if let Ok(ast) = strict {
+                assert_eq!(report.output.as_ref(), Some(&ast), "{source:?}");
+                assert!(report.errors.is_empty(), "{source:?}");
+            }
+            let tree = parser.parse_syntax(&source);
+            assert_eq!(tree.is_complete(), report.output.is_some(), "{source:?}");
+            assert_eq!(
+                tree.diagnostics(),
+                report
+                    .errors
+                    .iter()
+                    .map(parse_it::Error::diagnostic)
+                    .collect::<Vec<_>>(),
+                "{source:?}"
+            );
+            for diagnostic in tree.diagnostics() {
+                check_diagnostic(&source, diagnostic);
+            }
+            let mut leaves = String::new();
+            rebuild(&source, tree.root(), &mut leaves);
+            assert_eq!(leaves, source);
+        }
+    }
+}

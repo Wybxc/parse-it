@@ -9,3 +9,7 @@ license = "Apache-2.0"
 parse-it-macros = { version = "0.1.2", path = "../parse-it-macros" }
 rustc-hash = { workspace = true }
 regex-automata = { workspace = true }
+
+[[bench]]
+name = "parsing"
+harness = false

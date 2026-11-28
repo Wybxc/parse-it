@@ -1,0 +1,152 @@
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    hint::black_box,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Instant,
+};
+
+use parse_it::{parse_it, ParseIt};
+
+#[allow(dead_code)]
+#[path = "../examples/json.rs"]
+mod json;
+
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// The counters observe allocations without changing their layouts or lifetimes.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: The caller supplies a valid layout for the allocator.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            ALLOCATIONS.fetch_add(1, Relaxed);
+            let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
+            PEAK.fetch_max(live, Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        // SAFETY: The pointer and layout come from the system allocator above.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+
+parse_it! {
+    #[parser]
+    mod grammars {
+        type Lexer = parse_it::CharLexer;
+
+        pub Chain -> usize {
+            lhs:Chain '+' 'a' => lhs + 1,
+            'a' => 1,
+        }
+
+        pub Backtrack -> () {
+            Probe 'c' => (),
+            Probe 'd' => (),
+            Probe 'e' => (),
+            Probe 'f' => (),
+            Probe 'g' => (),
+            Probe 'h' => (),
+        }
+
+        Probe -> () { 'a'+ 'b' => (), }
+
+        pub Nested -> () {
+            '(' Nested ')' => (),
+            'a' => (),
+        }
+
+        pub Borrowed -> Vec<&'src str> {
+            Separated<Lexeme<'a'+>, ','> => self,
+        }
+
+        pub Damaged -> Vec<bool> { Statement* => self, }
+
+        #[recover(until(';'), with = false)]
+        Statement -> bool { 'a' '=' 'b' ';' => true, }
+    }
+}
+
+fn measure<T>(name: &str, count: usize, mut parse: impl FnMut() -> T) {
+    for _ in 0..3 {
+        black_box(parse());
+    }
+
+    let before = LIVE.load(Relaxed);
+    let allocations = ALLOCATIONS.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let start = Instant::now();
+    for _ in 0..count {
+        black_box(parse());
+    }
+    let elapsed = start.elapsed();
+    let allocations = ALLOCATIONS.load(Relaxed) - allocations;
+    let peak = PEAK.load(Relaxed).saturating_sub(before);
+    println!(
+        "{name:22} {:>10.3} ms/op  {:>9.0} alloc/op  {:>10} peak bytes",
+        elapsed.as_secs_f64() * 1_000.0 / count as f64,
+        allocations as f64 / count as f64,
+        peak
+    );
+}
+
+fn main() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let count = std::env::var("PARSE_IT_BENCH_CASES")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8);
+    let document = format!(
+        "[{}]",
+        [r#"{"name":"Alice","id":123,"valid":true}"#; 1024].join(",")
+    );
+    let json = json::parser();
+    let chain = "a+".repeat(99_999) + "a";
+    let backtrack = "a".repeat(8_192);
+    let nested = "(".repeat(60) + "a" + &")".repeat(60);
+    let text = ["aaaaaaaaaaaaaaaa"; 4_096].join(",");
+    let damaged = "a=b; a=?;".replace(' ', "").repeat(300);
+
+    measure("json/parse", count, || {
+        json.parse(black_box(&document)).unwrap()
+    });
+    measure("json/check", count, || {
+        json.check(black_box(&document)).unwrap()
+    });
+    measure("operator chain", count, || {
+        grammars::Chain::default().parse(black_box(&chain)).unwrap()
+    });
+    measure("cached mismatch", count, || {
+        grammars::Backtrack::default()
+            .parse(black_box(&backtrack))
+            .unwrap_err()
+    });
+    measure("deep nesting", count, || {
+        grammars::Nested::default()
+            .parse(black_box(&nested))
+            .unwrap()
+    });
+    measure("borrowed output", count, || {
+        grammars::Borrowed::default()
+            .parse(black_box(&text))
+            .unwrap()
+    });
+    measure("damaged input", count, || {
+        let report = grammars::Damaged::default().parse_recovering(black_box(&damaged));
+        assert_eq!(report.errors.len(), 300);
+        report
+    });
+}

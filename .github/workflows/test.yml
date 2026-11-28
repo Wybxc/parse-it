@@ -16,5 +16,13 @@ jobs:
         uses: actions/checkout@v4
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-      - name: Run tests
-        run: cargo test --all-features --verbose
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint the workspace
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Run tests and examples
+        run: cargo test --locked --workspace --all-features --all-targets
+      - name: Run documentation tests
+        run: cargo test --locked --workspace --all-features --doc

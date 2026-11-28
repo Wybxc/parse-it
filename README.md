@@ -2,6 +2,10 @@
 
 *A user-friendly, opinionated parser generator for Rust.*
 
+See the [grammar reference](docs/src/reference/grammar.md) and
+[validation guide](docs/src/guide/validation.md) for the runnable grammar
+examples, syntax trees, and benchmark commands.
+
 ## Example
 
 ```rust
