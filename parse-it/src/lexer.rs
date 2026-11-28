@@ -156,9 +156,21 @@ impl<'src> LexerState<'src> {
     /// Create a lexer input at the start of the source.
     pub fn new(input: &'src str) -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("exhausted source session identities");
+        let mut observed = NEXT_ID.load(Ordering::Relaxed);
+        let id = loop {
+            let next = observed
+                .checked_add(1)
+                .expect("exhausted source session identities");
+            match NEXT_ID.compare_exchange_weak(
+                observed,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(id) => break id,
+                Err(current) => observed = current,
+            }
+        };
         Self {
             start: 0,
             cursor: 0,

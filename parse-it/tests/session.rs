@@ -182,3 +182,23 @@ fn infinite_virtual_tokens_end_with_a_nonrecoverable_error() {
     assert!(!lexical.is_recoverable());
     assert_eq!(lexical.span, Span::empty(0));
 }
+
+#[test]
+fn concurrent_sessions_have_distinct_checkpoint_identities() {
+    let checkpoints = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    (0..128)
+                        .map(|_| ParserState::<CharLexer>::new("").cursor())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(checkpoints.len(), 4 * 128);
+}
