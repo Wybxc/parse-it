@@ -286,6 +286,11 @@ impl Parsing {
                         let #fork = &mut #state.fork();
                         let mut results = vec![];
                         while let Ok(value) = #parser {
+                            // Compare byte offsets: the lexeme start can change
+                            // even when a match does not consume input.
+                            if #fork.error().span.end <= #state.error().span.end {
+                                break;
+                            }
                             #state.advance_to(&#fork);
                             results.push(value);
                         }

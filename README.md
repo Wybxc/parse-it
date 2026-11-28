@@ -53,6 +53,10 @@ fn main() {
 whether any source bytes remain, call `parse_stream` with a `ParserState` and
 check `ParserState::is_empty()` after a successful parse.
 
+Repetitions (`*` and `+`) count only matches that consume input. A match that
+leaves the byte offset unchanged ends the repetition. Obvious cases, such as
+repeating a lookahead or an optional expression, are rejected at compile time.
+
 ## Planned features
 
 - [x] Parser generation

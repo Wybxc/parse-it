@@ -264,6 +264,10 @@ impl Production {
     fn may_progress(&self) -> bool {
         self.first_progress().any(|p| p.part.may_progress())
     }
+
+    fn is_infallible(&self) -> bool {
+        self.parts().all(|part| part.part.is_infallible())
+    }
 }
 
 impl Part {
@@ -301,11 +305,56 @@ impl Atom {
             Atom::Choice(first, rest) => first
                 .compile(ctx, span)?
                 .choice(rest.into_iter().map(|p| p.compile(ctx, span))),
-            Atom::Repeat(p) => Ok(p.compile(ctx, span)?.repeat(0)),
-            Atom::Repeat1(p) => Ok(p.compile(ctx, span)?.repeat(1)),
+            Atom::Repeat(p) => p.compile_repetition(ctx, span, 0),
+            Atom::Repeat1(p) => p.compile_repetition(ctx, span, 1),
             Atom::Optional(p) => Ok(p.compile(ctx, span)?.optional()),
             Atom::LookAhead(p) => Ok(p.compile(ctx, span)?.look_ahead()),
             Atom::LookAheadNot(p) => Ok(p.compile(ctx, span)?.look_ahead_not()),
+        }
+    }
+
+    fn compile_repetition(
+        self,
+        ctx: &mut Context,
+        span: Span,
+        at_least: usize,
+    ) -> Result<Parsing, TokenStream> {
+        let message = if self.is_infallible() {
+            "a repeated expression must be able to fail"
+        } else if !self.may_progress() {
+            "a repeated expression must be able to consume input"
+        } else {
+            return Ok(self.compile(ctx, span)?.repeat(at_least));
+        };
+        Err(syn::Error::new(self.first_token_span(), message).to_compile_error())
+    }
+
+    // Prove only local cases. A called rule or an input-dependent choice may
+    // still succeed at the same byte offset, so repetitions also check progress
+    // at runtime.
+    fn is_infallible(&self) -> bool {
+        match self {
+            Atom::Repeat(_) | Atom::Optional(_) => true,
+            Atom::Sub(p) => p.is_infallible(),
+            Atom::Choice(first, rest) => {
+                first.is_infallible() || rest.iter().any(Production::is_infallible)
+            }
+            _ => false,
+        }
+    }
+
+    fn first_token_span(&self) -> Span {
+        match self {
+            Atom::Terminal(lit) => lit.span(),
+            Atom::PatTerminal(pat) => pat.span(),
+            Atom::TypePterminal(ty) => ty.span(),
+            Atom::NonTerminal(name) => name.span(),
+            Atom::Sub(p) | Atom::Choice(p, _) => p.parts.0.part.first_token_span(),
+            Atom::Repeat(p)
+            | Atom::Repeat1(p)
+            | Atom::Optional(p)
+            | Atom::LookAhead(p)
+            | Atom::LookAheadNot(p) => p.first_token_span(),
         }
     }
 
@@ -365,6 +414,34 @@ impl Atom {
                 first.may_progress() || rest.iter().any(|p| p.may_progress())
             }
             Atom::Repeat(p) | Atom::Repeat1(p) | Atom::Optional(p) => p.may_progress(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{Mod, ParseIt};
+
+    #[test]
+    fn repetition_rejects_lookahead_and_infallible_operands() {
+        for (body, expected) in [
+            (quote! { (&'a')* }, "must be able to consume input"),
+            (quote! { (!'a')+ }, "must be able to consume input"),
+            (quote! { ('a'?)* }, "must be able to fail"),
+            (quote! { ('a'*)+ }, "must be able to fail"),
+        ] {
+            let input: ParseIt = syn::parse_quote! {
+                #[parser]
+                mod grammar {
+                    Items -> () { #body => (), }
+                }
+            };
+            let Some(Mod::Parser(grammar)) = input.mods.into_iter().next() else {
+                panic!("expected a parser module");
+            };
+            let error = grammar.compile().err().expect("invalid repetition");
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 }

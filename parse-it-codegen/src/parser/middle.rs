@@ -311,9 +311,12 @@ pub enum ParseOp {
     /// ```
     IgnoreThen { prev: Value, next: Box<Parsing> },
     /// ```ignore
-    /// let fork = &{state}.fork();
+    /// let fork = &mut {state}.fork();
     /// let mut results = vec![];
     /// while let Ok(value) = {parser/fork} {
+    ///     if fork.error().span.end <= {state}.error().span.end {
+    ///         break;
+    ///     }
     ///     {state}.advance_to(fork);
     ///     results.push(value);
     /// }
