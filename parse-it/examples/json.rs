@@ -71,26 +71,22 @@ parse_it::parse_it! {
 
     #[parser]
     mod parse {
-        use std::collections::HashMap;
         use super::JsonValue;
         use super::lex::Token;
 
         type Lexer = super::lex::Initial;
 
         Object -> JsonValue {
-            '{' '}' => JsonValue::Object(HashMap::new()),
-            '{' ps:( Key ':' Value ',' )* p:( Key ':' Value ) '}' => {
-                let map = ps.into_iter().chain(std::iter::once(p)).collect::<HashMap<_, _>>();
-                JsonValue::Object(map)
-            }
+            Delimited<'{', Separated<Member, ','>, '}'> =>
+                JsonValue::Object(self.into_iter().collect()),
+        }
+
+        Member -> (String, JsonValue) {
+            Key ':' Value => self,
         }
 
         Array -> JsonValue {
-            '[' ']' => JsonValue::Array(Vec::new()),
-            '[' vs:(Value ',')* v:Value ']' => {
-                let vec = vs.into_iter().chain(std::iter::once(v)).collect();
-                JsonValue::Array(vec)
-            }
+            Delimited<'[', Separated<Value, ','>, ']'> => JsonValue::Array(self),
         }
 
         Key -> String {

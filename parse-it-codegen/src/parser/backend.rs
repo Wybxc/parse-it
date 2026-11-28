@@ -12,7 +12,7 @@ struct Context {
     debug: bool,
     memo_type: Ident,
     memos: Ident,
-    names: Vec<Ident>,
+    externals: Vec<crate::syntax::External>,
 }
 
 impl Grammar {
@@ -22,7 +22,7 @@ impl Grammar {
             debug: self.debug,
             memo_type: generated("__ParseItMemos"),
             memos: generated("__parse_it_memos"),
-            names: self.rules.iter().map(|rule| rule.name.clone()).collect(),
+            externals: self.externals,
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
@@ -64,6 +64,12 @@ fn memo_field(id: RuleId, checking: bool) -> Ident {
     format_ident!("__memo_{}_{}", prefix, id, span = Span::mixed_site())
 }
 
+fn rule_function(id: RuleId, checking: bool) -> Ident {
+    let id = id.0;
+    let mode = if checking { "check" } else { "parse" };
+    format_ident!("__parse_it_{}_rule_{}", mode, id, span = Span::mixed_site())
+}
+
 impl Rule {
     fn emit(&self, context: &Context) -> TokenStream {
         let runtime = &context.crate_name;
@@ -73,14 +79,17 @@ impl Rule {
         let output = &self.output;
         let emit = self.method(context, false);
         let check = self.method(context, true);
+        if matches!(vis, syn::Visibility::Inherited) {
+            return quote!(#emit #check);
+        }
+        let parse_rule = rule_function(self.id, false);
+        let check_rule = rule_function(self.id, true);
         quote! {
+            #emit
+            #check
+
             #[derive(Debug, Default, Clone, Copy)]
             #vis struct #name { _entry: () }
-
-            impl #name {
-                #emit
-                #check
-            }
 
             impl #runtime::ParseIt for #name {
                 type Lexer = Lexer;
@@ -91,13 +100,13 @@ impl Rule {
                     state: &mut #runtime::ParserState<'src, Lexer>
                 ) -> ::std::result::Result<Self::Output<'src>, #runtime::Error> {
                     let memos = #memo_type::default();
-                    Self::parse_rule(state, &memos).map_err(#runtime::Failure::into_error)
+                    #parse_rule(state, &memos).map_err(#runtime::Failure::into_error)
                 }
 
                 fn check(&self, input: &str) -> ::std::result::Result<(), #runtime::Error> {
                     let mut state = #runtime::ParserState::new(input);
                     let memos = #memo_type::default();
-                    Self::check_rule(&mut state, &memos).map_err(#runtime::Failure::into_error)?;
+                    #check_rule(&mut state, &memos).map_err(#runtime::Failure::into_error)?;
                     state.require_end()
                 }
             }
@@ -110,11 +119,12 @@ impl Rule {
         let memos = &context.memos;
         let name = &self.name;
         let state = generated("__parse_it_state");
-        let (method, output) = if checking {
-            (generated("check_rule"), quote!(()))
+        let method = rule_function(self.id, checking);
+        let output = if checking {
+            quote!(())
         } else {
             let output = &self.output;
-            (generated("parse_rule"), quote!(#output))
+            quote!(#output)
         };
         let mut emitter = Emitter {
             context,
@@ -210,16 +220,24 @@ impl Emitter<'_> {
                 quote_spanned! {span=> #state.expect(#site, || #expected, |#fork| #body) }
             }
             Kind::Call(rule) => {
-                let name = &self.context.names[rule.0];
+                let function = rule_function(*rule, self.checking);
                 let memos = &self.context.memos;
-                if self.checking {
-                    quote_spanned! {span=> #name::check_rule(#state, #memos) }
+                let call = quote_spanned! {span=> #function(#state, #memos) };
+                discard(call, silent && !self.checking)
+            }
+            Kind::External(id) => {
+                let external = &self.context.externals[id.0];
+                let function = &external.function;
+                let consumes = external.consumes;
+                let callback = if let Some(output) = &external.output {
+                    quote!(|input| -> Result<#output, #runtime::Failure> { #function(input) })
                 } else {
-                    discard(
-                        quote_spanned! {span=> #name::parse_rule(#state, #memos) },
-                        silent,
-                    )
-                }
+                    quote!(|input| #function(input))
+                };
+                discard(
+                    quote_spanned! {span=> #state.external(#consumes, #callback) },
+                    silent,
+                )
             }
             Kind::Sequence(parts) => self.sequence(parts, state, span),
             Kind::Choice { id, branches } => {
@@ -270,6 +288,25 @@ impl Emitter<'_> {
                     generated("look_ahead_not")
                 };
                 quote_spanned! {span=> #state.#method(|#fork| #body) }
+            }
+            Kind::List {
+                item,
+                separator,
+                required,
+                trailing,
+            } => {
+                let item_state = self.local("item");
+                let separator_state = self.local("separator");
+                let item = self.node(item, &item_state, true);
+                let separator = self.node(separator, &separator_state, true);
+                let method = if silent {
+                    generated("separated_unit")
+                } else {
+                    generated("separated")
+                };
+                quote_spanned! {span=>
+                    #state.#method(#required, #trailing, |#item_state| #item, |#separator_state| #separator)
+                }
             }
             Kind::WithSpan { body, lexeme } => {
                 if self.checking {

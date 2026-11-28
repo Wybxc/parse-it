@@ -2,12 +2,15 @@
 
 use proc_macro2::{Span, TokenStream};
 
-use crate::syntax::Recovery;
+use crate::syntax::{External, Recovery};
 
 use super::capture::{CaptureShape, References};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RuleId(pub(super) usize);
+
+#[derive(Clone, Copy)]
+pub(super) struct ExternalId(pub(super) usize);
 
 pub struct Grammar {
     pub(super) attrs: Vec<syn::Attribute>,
@@ -15,6 +18,7 @@ pub struct Grammar {
     pub(super) mod_name: syn::Ident,
     pub(super) items: Vec<syn::Item>,
     pub(super) rules: Vec<Rule>,
+    pub(super) externals: Vec<External>,
     pub(super) lint_warnings: TokenStream,
     pub(super) debug: bool,
 }
@@ -109,6 +113,9 @@ impl Node {
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
             | Kind::Bind(body) => body.calls(searched),
+            Kind::List {
+                item, separator, ..
+            } => item.calls(searched) || separator.calls(searched),
             Kind::Construct(action) => action.body.calls(searched),
             _ => false,
         }
@@ -135,6 +142,7 @@ impl Node {
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
             | Kind::Bind(body) => body.may_call_at_start(searched),
+            Kind::List { item, .. } => item.may_call_at_start(searched),
             Kind::Construct(action) => action.body.may_call_at_start(searched),
             _ => false,
         }
@@ -174,14 +182,36 @@ pub(super) enum Kind {
     Empty,
     End,
     Cut,
-    Expect { site: u32, terminal: Terminal },
+    Expect {
+        site: u32,
+        terminal: Terminal,
+    },
     Terminal(Terminal),
     Call(RuleId),
+    External(ExternalId),
     Sequence(Vec<Node>),
-    Choice { id: u32, branches: Vec<Node> },
-    Repeat { body: Box<Node>, bounds: Bounds },
-    Lookahead { body: Box<Node>, positive: bool },
-    WithSpan { body: Box<Node>, lexeme: bool },
+    Choice {
+        id: u32,
+        branches: Vec<Node>,
+    },
+    Repeat {
+        body: Box<Node>,
+        bounds: Bounds,
+    },
+    Lookahead {
+        body: Box<Node>,
+        positive: bool,
+    },
+    List {
+        item: Box<Node>,
+        separator: Box<Node>,
+        required: bool,
+        trailing: bool,
+    },
+    WithSpan {
+        body: Box<Node>,
+        lexeme: bool,
+    },
     Bind(Box<Node>),
     Construct(Construction),
 }

@@ -3,7 +3,7 @@ use quote::quote_spanned;
 
 use crate::{
     hash::{HashMap, HashSet},
-    syntax::{Atom, LintLevel, Parser, ParserMod, Production},
+    syntax::{Atom, Library, LintLevel, Parser, ParserMod, Production},
 };
 
 use super::frontend::literal_bound;
@@ -15,8 +15,23 @@ struct LeftCall {
 
 impl ParserMod {
     pub(super) fn left_recursive_rules(&self) -> Result<HashSet<syn::Ident>, TokenStream> {
-        let productive = fixed_point(&self.parsers, Production::can_match);
-        let nullable = fixed_point(&self.parsers, Production::can_match_empty);
+        let productive = fixed_point(
+            &self.parsers,
+            self.externals
+                .iter()
+                .map(|rule| rule.name.clone())
+                .collect(),
+            Production::can_match,
+        );
+        let nullable = fixed_point(
+            &self.parsers,
+            self.externals
+                .iter()
+                .filter(|rule| !rule.consumes)
+                .map(|rule| rule.name.clone())
+                .collect(),
+            Production::can_match_empty,
+        );
         let mut direct = HashSet::default();
         let mut graph = HashMap::default();
 
@@ -107,9 +122,9 @@ impl ParserMod {
 
 fn fixed_point(
     parsers: &[Parser],
+    mut known: HashSet<syn::Ident>,
     accepts: impl Fn(&Production, &HashSet<syn::Ident>) -> bool,
 ) -> HashSet<syn::Ident> {
-    let mut known = HashSet::default();
     loop {
         let previous_len = known.len();
         for parser in parsers {
@@ -137,7 +152,7 @@ fn indirect_cycle<'a>(
         return None;
     }
     path.push(name);
-    for call in &graph[name] {
+    for call in graph.get(name).into_iter().flatten() {
         if &call.name == name {
             continue;
         }
@@ -237,6 +252,11 @@ impl Production {
 impl Atom {
     fn can_match(&self, productive: &HashSet<syn::Ident>) -> bool {
         match self {
+            Self::Library(library, args, _) => match library {
+                Library::Separated { required, .. } => !required || args[0].can_match(productive),
+                Library::ManyUntil => args[1].can_match(productive),
+                _ => args.iter().all(|body| body.can_match(productive)),
+            },
             Self::NonTerminal(name) => productive.contains(name),
             Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 production.can_match(productive)
@@ -256,6 +276,11 @@ impl Atom {
     fn can_match_empty(&self, nullable: &HashSet<syn::Ident>) -> bool {
         match self {
             Self::Empty(_) | Self::End(_) | Self::Cut(_) => true,
+            Self::Library(library, args, _) => match library {
+                Library::Separated { required, .. } => !required,
+                Library::ManyUntil => args[1].can_match_empty(nullable),
+                _ => args.iter().all(|body| body.can_match_empty(nullable)),
+            },
             Self::NonTerminal(name) => nullable.contains(name),
             Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 production.can_match_empty(nullable)
@@ -280,6 +305,36 @@ impl Atom {
         calls: &mut Vec<LeftCall>,
     ) {
         match self {
+            Self::Library(library, args, _) => match library {
+                Library::Separated { .. } => collect_left_calls(
+                    std::iter::once((&args[0], true)),
+                    nullable,
+                    in_lookahead,
+                    calls,
+                ),
+                Library::ManyUntil => {
+                    collect_left_calls(std::iter::once((&args[1], true)), nullable, true, calls);
+                    collect_left_calls(
+                        args.iter().map(|body| (body, false)),
+                        nullable,
+                        in_lookahead,
+                        calls,
+                    );
+                }
+                _ => {
+                    for body in args {
+                        collect_left_calls(
+                            std::iter::once((body, true)),
+                            nullable,
+                            in_lookahead,
+                            calls,
+                        );
+                        if !body.can_match_empty(nullable) {
+                            break;
+                        }
+                    }
+                }
+            },
             Self::NonTerminal(name) => calls.push(LeftCall {
                 name: name.clone(),
                 in_lookahead,
@@ -315,6 +370,11 @@ impl Atom {
 
     fn inspect_choices(&self, on_shadow: &mut impl FnMut(Span)) {
         match self {
+            Self::Library(_, args, _) => {
+                for body in args {
+                    inspect_alternatives(std::iter::once((body, true)), on_shadow);
+                }
+            }
             Self::Sub(production) | Self::SpanCapture(production, ..) => {
                 inspect_alternatives(std::iter::once((&**production, true)), on_shadow)
             }
@@ -349,6 +409,9 @@ impl Atom {
             | (Self::Terminal(syn::Lit::Str(text)), Self::Terminal(syn::Lit::Char(ch))) => {
                 let text = text.value();
                 text.len() == ch.value().len_utf8() && text.starts_with(ch.value())
+            }
+            (Self::Library(a, args_a, _), Self::Library(b, args_b, _)) => {
+                a == b && args_a.iter().zip(args_b).all(|(a, b)| a.same_as(b))
             }
             (Self::NonTerminal(a), Self::NonTerminal(b)) => a == b,
             (Self::Expect(a), Self::Expect(b)) => a == b,

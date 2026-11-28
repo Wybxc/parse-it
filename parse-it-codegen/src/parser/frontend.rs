@@ -6,17 +6,18 @@ use syn::{spanned::Spanned, visit::Visit, visit_mut::VisitMut};
 
 use crate::{
     hash::HashMap,
-    syntax::{Atom, Capture, ParserMod, Part, Production},
+    syntax::{Atom, Capture, Library, ParserMod, Part, Production},
     utils::RewriteSelfVisitor,
 };
 
 use super::{
     capture::{bindings_of, CaptureShape, References},
-    core::{Bounds, Construction, Grammar, Kind, Node, Rule, RuleId, Terminal},
+    core::{Bounds, Construction, ExternalId, Grammar, Kind, Node, Rule, RuleId, Terminal},
 };
 
 struct Builder {
     names: HashMap<syn::Ident, RuleId>,
+    externals: HashMap<syn::Ident, ExternalId>,
     parse_macros: Rc<Vec<syn::Path>>,
     next_choice: u32,
 }
@@ -61,12 +62,27 @@ impl ParserMod {
                 .into_compile_error());
             }
         }
+        let mut externals = HashMap::default();
+        for (index, external) in self.externals.iter().enumerate() {
+            if names.contains_key(&external.name)
+                || externals
+                    .insert(external.name.clone(), ExternalId(index))
+                    .is_some()
+            {
+                return Err(syn::Error::new(
+                    external.name.span(),
+                    format!("duplicate parser `{}`", external.name),
+                )
+                .into_compile_error());
+            }
+        }
         let crate_name = match &self.config.crate_name {
             Some(crate_name) => quote!(#crate_name),
             None => quote!(::parse_it),
         };
         let mut builder = Builder {
             names,
+            externals,
             parse_macros: self.config.parse_macros.clone(),
             next_choice: 0,
         };
@@ -146,6 +162,7 @@ impl ParserMod {
             mod_name: self.mod_name,
             items: self.items,
             rules,
+            externals: self.externals,
             lint_warnings,
             debug: self.config.debug,
         })
@@ -237,6 +254,7 @@ impl Builder {
                 self.next_choice += 1;
                 (Kind::Expect { site, terminal }, CaptureShape::default())
             }
+            Atom::Library(library, args, _) => return self.library(*library, args, demand, span),
             Atom::Terminal(syn::Lit::Char(literal)) => (
                 Kind::Terminal(Terminal::Character(literal.clone())),
                 demand.shape(false),
@@ -268,10 +286,17 @@ impl Builder {
                 demand.shape(true),
             ),
             Atom::NonTerminal(name) => {
-                let id = self.names.get(name).ok_or_else(|| {
-                    syn::Error::new(name.span(), format!("Parser `{name}` not found"))
-                })?;
-                (Kind::Call(*id), demand.shape(true))
+                let call = if let Some(id) = self.names.get(name) {
+                    Kind::Call(*id)
+                } else if let Some(id) = self.externals.get(name) {
+                    Kind::External(*id)
+                } else {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        format!("Parser `{name}` not found"),
+                    ));
+                };
+                (call, demand.shape(true))
             }
             Atom::Sub(body) => return self.production(body, demand),
             Atom::Choice(first, others) => {
@@ -336,6 +361,84 @@ impl Builder {
             }
         };
         Ok(Node::new(kind, captures, span))
+    }
+
+    fn library(
+        &mut self,
+        library: Library,
+        args: &[Production],
+        demand: Demand,
+        span: Span,
+    ) -> syn::Result<Node> {
+        match library {
+            Library::Separated { required, trailing } => {
+                let item = Box::new(self.production(&args[0], demand)?);
+                let separator = Box::new(self.production(&args[1], Demand::Discard)?);
+                let captures = if item.captures.is_empty() {
+                    CaptureShape::default()
+                } else {
+                    CaptureShape::value()
+                };
+                Ok(Node::new(
+                    Kind::List {
+                        item,
+                        separator,
+                        required,
+                        trailing,
+                    },
+                    captures,
+                    span,
+                ))
+            }
+            Library::Delimited => Ok(Node::sequence(
+                vec![
+                    self.production(&args[0], Demand::Discard)?,
+                    self.production(&args[1], demand)?,
+                    self.production(&args[2], Demand::Discard)?,
+                ],
+                span,
+            )),
+            Library::Terminated => Ok(Node::sequence(
+                vec![
+                    self.production(&args[0], demand)?,
+                    self.production(&args[1], Demand::Discard)?,
+                ],
+                span,
+            )),
+            Library::ManyUntil => {
+                let item = self.production(&args[0], demand)?;
+                let look = self.production(&args[1], Demand::Discard)?;
+                let end = self.production(&args[1], Demand::Discard)?;
+                let body = Node::sequence(
+                    vec![
+                        Node::new(
+                            Kind::Lookahead {
+                                body: Box::new(look),
+                                positive: false,
+                            },
+                            CaptureShape::default(),
+                            span,
+                        ),
+                        item,
+                    ],
+                    span,
+                );
+                let captures = if body.captures.is_empty() {
+                    CaptureShape::default()
+                } else {
+                    CaptureShape::value()
+                };
+                let repeat = Node::new(
+                    Kind::Repeat {
+                        body: Box::new(body),
+                        bounds: Bounds::Unbounded(0),
+                    },
+                    captures,
+                    span,
+                );
+                Ok(Node::sequence(vec![repeat, end], span))
+            }
+        }
     }
 
     fn unbounded(&mut self, body: &Atom, demand: Demand, minimum: usize) -> syn::Result<Node> {
@@ -408,6 +511,7 @@ impl Atom {
             | Self::Cut(span)
             | Self::SpanCapture(_, _, span) => *span,
             Self::Terminal(literal) | Self::Expect(literal) => literal.span(),
+            Self::Library(_, _, span) => *span,
             Self::PatTerminal(pattern) => pattern.span(),
             Self::TypePterminal(ty) => ty.span(),
             Self::NonTerminal(name) => name.span(),

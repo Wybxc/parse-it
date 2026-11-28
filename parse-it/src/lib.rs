@@ -66,6 +66,9 @@ pub use crate::{
     },
 };
 
+/// The input session passed to a handwritten grammar fragment.
+pub type ParseInput<'src, L = CharLexer> = ParserState<'src, L>;
+
 /// A lexer that reads forward through one source session.
 pub trait LexIt {
     /// The token type, which may borrow from the source.

@@ -66,7 +66,9 @@ source with `'src`.
 
 The [grammar reference](docs/src/reference/grammar.md) covers captures, spans,
 bounded repetition, semantic predicates, and fallible actions. The
-[migration guide](docs/src/guide/migration.md) describes API changes.
+[migration guide](docs/src/guide/migration.md) describes API changes. The
+[language example](parse-it/examples/language.rs) combines borrowed ASTs,
+included grammar rules, check-only parsing, and error recovery.
 
 ## Error reporting
 

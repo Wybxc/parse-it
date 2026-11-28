@@ -470,6 +470,29 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     }
 
     #[doc(hidden)]
+    pub fn external<T>(
+        &mut self,
+        consumes: bool,
+        call: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.rule(
+            false,
+            |input| {
+                let start = input.cursor();
+                let output = call(input)?;
+                if consumes && input.cursor().token_index() == start.token_index() {
+                    return Err(Failure::Fatal(Error::resource(
+                        Span::empty(input.offset()),
+                        "external parser did not satisfy #[consumes_input]",
+                    )));
+                }
+                Ok(output)
+            },
+            |_, failure| Err(failure),
+        )
+    }
+
+    #[doc(hidden)]
     pub fn choose<T>(
         &mut self,
         boundary: u32,
@@ -636,6 +659,96 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             }
         }
         Ok(output)
+    }
+
+    #[doc(hidden)]
+    pub fn separated<T>(
+        &mut self,
+        required: bool,
+        trailing: bool,
+        item: impl FnMut(&mut Self) -> Result<T, Failure>,
+        separator: impl FnMut(&mut Self) -> Result<(), Failure>,
+    ) -> Result<Vec<T>, Failure> {
+        self.list(required, trailing, item, separator, Vec::new(), Vec::push)
+    }
+
+    #[doc(hidden)]
+    pub fn separated_unit(
+        &mut self,
+        required: bool,
+        trailing: bool,
+        item: impl FnMut(&mut Self) -> Result<(), Failure>,
+        separator: impl FnMut(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.list(required, trailing, item, separator, (), |(), ()| {})
+    }
+
+    fn list<T, A>(
+        &mut self,
+        required: bool,
+        trailing: bool,
+        mut item: impl FnMut(&mut Self) -> Result<T, Failure>,
+        mut separator: impl FnMut(&mut Self) -> Result<(), Failure>,
+        mut output: A,
+        mut push: impl FnMut(&mut A, T),
+    ) -> Result<A, Failure> {
+        let mut first = self.fork();
+        match item(&mut first).map_err(|failure| first.resolve(failure)) {
+            Ok(value) => {
+                self.accept_iteration(first)?;
+                push(&mut output, value);
+            }
+            Err(Failure::Mismatch(error)) if !required => {
+                self.effects.retry_repetition |= error.has_recovery_point();
+                self.effects.note(error);
+                return Ok(output);
+            }
+            Err(failure) => return Err(failure),
+        }
+
+        loop {
+            let mut separator_fork = self.fork();
+            if let Err(failure) = separator(&mut separator_fork) {
+                self.finish_growth(separator_fork.resolve(failure))?;
+                break;
+            }
+            let mut item_fork = separator_fork.fork();
+            match item(&mut item_fork).map_err(|failure| item_fork.resolve(failure)) {
+                Ok(value) => {
+                    separator_fork.cut |= item_fork.cut;
+                    separator_fork.apply(item_fork.cursor(), item_fork.effects);
+                    self.accept_iteration(separator_fork)?;
+                    push(&mut output, value);
+                }
+                Err(Failure::Mismatch(error)) if trailing => {
+                    self.cut |= separator_fork.cut;
+                    self.apply(separator_fork.cursor(), separator_fork.effects);
+                    self.effects.note(error);
+                    break;
+                }
+                Err(failure) => {
+                    if let Failure::Mismatch(error) = &failure {
+                        self.effects.retry_repetition |= error.has_recovery_point();
+                    }
+                    self.finish_growth(separator_fork.resolve(failure))?;
+                    break;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn accept_iteration(&mut self, fork: Self) -> Result<(), Failure> {
+        if fork.position.index == self.position.index
+            && fork.repair_snapshot() == self.repair_snapshot()
+        {
+            return Err(Failure::Fatal(Error::no_progress(Span::empty(
+                self.offset(),
+            ))));
+        }
+        self.cut |= fork.cut;
+        self.apply(fork.cursor(), fork.effects);
+        Ok(())
     }
 
     #[doc(hidden)]

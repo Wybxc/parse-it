@@ -1,6 +1,12 @@
+mod fragments;
+
 use std::rc::Rc;
 
-use syn::{parse::discouraged::Speculative, punctuated::Punctuated, Attribute, Token};
+use syn::{
+    parse::{discouraged::Speculative, Parser as _},
+    punctuated::Punctuated,
+    Attribute, Token,
+};
 
 #[derive(Debug)]
 pub struct ParseIt {
@@ -167,6 +173,7 @@ pub struct ParserMod {
     pub mod_name: syn::Ident,
     pub items: Vec<syn::Item>,
     pub parsers: Vec<Parser>,
+    pub externals: Vec<External>,
     pub config: ModuleConfig,
 }
 
@@ -178,26 +185,84 @@ impl ParserMod {
     ) -> syn::Result<Self> {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
-        let mut parsers = vec![];
-        let mut items = vec![];
-        while !content.is_empty() {
-            let fork = content.fork();
-            if fork.call(Attribute::parse_outer).is_ok()
-                && fork.parse::<syn::Visibility>().is_ok()
-                && fork.parse::<syn::Ident>().is_ok()
-                && fork.peek(Token![->])
-            {
-                parsers.push(content.parse::<Parser>()?);
-            } else {
-                items.push(content.parse::<syn::Item>()?);
+        let fragments = fragments::Fragments::load(content.parse()?)?;
+        let (mut items, parsers, externals) = (|content: syn::parse::ParseStream| {
+            let mut parsers = Vec::new();
+            let mut items = Vec::new();
+            let mut externals = Vec::new();
+            while !content.is_empty() {
+                let fork = content.fork();
+                let attrs = fork.call(Attribute::parse_outer)?;
+                if fork.peek(Token![extern]) && fork.peek2(syn::Ident) {
+                    externals.push(External::parse(content, attrs)?);
+                } else if fork.parse::<syn::Visibility>().is_ok()
+                    && fork.parse::<syn::Ident>().is_ok()
+                    && fork.peek(Token![->])
+                {
+                    parsers.push(content.parse::<Parser>()?);
+                } else {
+                    items.push(content.parse::<syn::Item>()?);
+                }
             }
-        }
+            Ok((items, parsers, externals))
+        })
+        .parse2(fragments.tokens)?;
+        items.extend(fragments.dependencies);
         Ok(Self {
             attrs: common_attrs,
             items,
             mod_name,
             parsers,
+            externals,
             config,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct External {
+    pub name: syn::Ident,
+    pub function: syn::Path,
+    pub output: Option<syn::Type>,
+    pub consumes: bool,
+}
+
+impl External {
+    fn parse(input: syn::parse::ParseStream, attrs: Vec<Attribute>) -> syn::Result<Self> {
+        let mut consumes = false;
+        for attr in attrs {
+            if attr.path().is_ident("consumes_input")
+                && matches!(attr.meta, syn::Meta::Path(_))
+                && !consumes
+            {
+                consumes = true;
+            } else {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "expected at most one #[consumes_input] attribute",
+                ));
+            }
+        }
+        input.call(Attribute::parse_outer)?;
+        input.parse::<Token![extern]>()?;
+        let keyword = input.parse::<syn::Ident>()?;
+        if keyword != "parser" {
+            return Err(syn::Error::new(keyword.span(), "expected extern parser"));
+        }
+        let name = input.parse()?;
+        let output = if input.parse::<Option<Token![->]>>()?.is_some() {
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        input.parse::<Token![=]>()?;
+        let function = input.parse()?;
+        input.parse::<Token![;]>()?;
+        Ok(Self {
+            name,
+            function,
+            output,
+            consumes,
         })
     }
 }
@@ -526,12 +591,52 @@ impl syn::parse::Parse for Part {
 ///        | NonTerminal
 /// Terminal ::= Literal | Pat | '<' Type '>'
 /// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Library {
+    Separated { required: bool, trailing: bool },
+    Delimited,
+    Terminated,
+    ManyUntil,
+}
+
+impl Library {
+    fn from_name(name: &syn::Ident) -> Option<Self> {
+        match name.to_string().as_str() {
+            "Separated" => Some(Self::Separated {
+                required: false,
+                trailing: false,
+            }),
+            "Separated1" => Some(Self::Separated {
+                required: true,
+                trailing: false,
+            }),
+            "SeparatedTrailing" => Some(Self::Separated {
+                required: false,
+                trailing: true,
+            }),
+            "Delimited" => Some(Self::Delimited),
+            "Terminated" => Some(Self::Terminated),
+            "ManyUntil" => Some(Self::ManyUntil),
+            _ => None,
+        }
+    }
+
+    fn arity(self) -> usize {
+        if self == Self::Delimited {
+            3
+        } else {
+            2
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Atom {
     Empty(proc_macro2::Span),
     End(proc_macro2::Span),
     Cut(proc_macro2::Span),
     Expect(syn::Lit),
+    Library(Library, Vec<Production>, proc_macro2::Span),
     SpanCapture(Box<Production>, bool, proc_macro2::Span),
     Bounded(Box<Atom>, Box<syn::Expr>, Option<Box<syn::Expr>>),
     Terminal(syn::Lit),
@@ -580,6 +685,25 @@ impl syn::parse::Parse for Atom {
         } else if lookahead.peek(syn::Ident) {
             let peek = input.fork();
             let ident = peek.parse::<syn::Ident>()?;
+            if let Some(library) = Library::from_name(&ident).filter(|_| peek.peek(Token![<])) {
+                input.advance_to(&peek);
+                input.parse::<Token![<]>()?;
+                let mut args = Vec::new();
+                while !input.peek(Token![>]) {
+                    args.push(input.parse::<Production>()?);
+                    if !input.peek(Token![>]) {
+                        input.parse::<Token![,]>()?;
+                    }
+                }
+                input.parse::<Token![>]>()?;
+                if args.len() != library.arity() {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!("{ident} expects {} grammar arguments", library.arity()),
+                    ));
+                }
+                return Ok(Atom::Library(library, args, ident.span()));
+            }
             if ident == "Expect" && peek.peek(Token![<]) {
                 input.advance_to(&peek);
                 input.parse::<Token![<]>()?;

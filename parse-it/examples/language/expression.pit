@@ -1,0 +1,19 @@
+Expr -> Expr<'src> {
+    lhs:Expr '+' rhs:Atom => Expr::Add(Box::new(lhs), Box::new(rhs)),
+    Atom => self,
+}
+
+Atom -> Expr<'src> {
+    callee:Identifier '(' ^ args:Separated<Expr, ','> Expect<')'> => Expr::Call { callee, args },
+    Identifier => Expr::Ident(self),
+    Integer => Expr::Number(self),
+    '(' Expr ')' => self,
+}
+
+Identifier -> &'src str {
+    Token::Ident(name) if name != "let" => name,
+}
+
+Integer -> u64 {
+    Token::Number(text) =>? text.parse(),
+}

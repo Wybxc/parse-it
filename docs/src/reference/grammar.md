@@ -83,3 +83,25 @@ Use `balanced('(', ')')` inside `#[recover(...)]` to skip over nested pairs
 while looking for a synchronizer. The scanner leaves an enclosing
 `before(...)` token for the caller. A report's `Error::repair` identifies
 an insertion or synchronization.
+
+## Compose rules
+
+Use `Separated<Item, Sep>` for a list that may be empty,
+`Separated1<Item, Sep>` for a nonempty list, and
+`SeparatedTrailing<Item, Sep>` when a trailing separator is allowed.
+Each form keeps the items and discards separators. `Delimited<Open, P, Close>`
+and `Terminated<P, End>` keep the inner value. `ManyUntil<P, End>`
+collects items until it recognizes and consumes the ending expression.
+
+Put `include!("grammar/expressions.pit");` in a parser module to splice in
+rules and Rust items from a file relative to the crate root. Included files
+participate in the same analysis. Cargo tracks edits to them through a
+generated `include_str!` dependency.
+
+Declare a handwritten rule with
+`extern parser Name -> Value = path::to::function;`. The function receives
+a mutable `ParseInput<'src, Lexer>` and returns `Result<Value, Failure>`.
+An external failure rolls back the token position with the rest of the
+branch. Attach `#[consumes_input]` to assert that a successful call
+consumes an input event. A rule without a visibility modifier lives in the
+grammar namespace and can use the same name as its Rust output type.
