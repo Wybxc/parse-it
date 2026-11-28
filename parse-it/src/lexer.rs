@@ -1,6 +1,6 @@
 //! Lexing for the parser.
 
-use std::{hash::Hash, rc::Rc};
+use std::{fmt, hash::Hash, rc::Rc};
 
 use regex_automata::{Anchored, Input, PatternID};
 
@@ -16,6 +16,25 @@ pub struct Span {
     /// The end of the span, exclusive
     pub end: usize,
 }
+
+/// A lexer failed to recognize the next token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexError {
+    /// The byte range at which lexing failed.
+    pub span: Span,
+}
+
+impl fmt::Display for LexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "lexical error at bytes {}..{}",
+            self.span.start, self.span.end
+        )
+    }
+}
+
+impl std::error::Error for LexError {}
 
 /// A trait for types that can be converted to another type.
 pub trait TryConvert<T> {
@@ -72,7 +91,7 @@ impl<'a> LexerState<'a> {
         self.start = self.cursor;
         self.cursor = end.offset();
         let pattern = end.pattern();
-        
+
         self.memo.insert(cursor, ((pattern, regex), self.cursor()));
         Some(pattern)
     }
@@ -101,6 +120,17 @@ impl<'a> LexerState<'a> {
     /// Check if the lexer is at the end of the input.
     pub fn is_empty(&self) -> bool {
         self.cursor >= self.input.len()
+    }
+
+    /// Report a failure at the current input offset.
+    ///
+    /// The span covers the next UTF-8 character, or is empty at the end of input.
+    pub fn error(&self) -> LexError {
+        let start = self.cursor.min(self.input.len());
+        let end = start + self.input[start..].chars().next().map_or(0, char::len_utf8);
+        LexError {
+            span: Span { start, end },
+        }
     }
 
     /// Advance the lexer to the given cursor position.

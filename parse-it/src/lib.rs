@@ -58,7 +58,7 @@ pub mod parser;
 pub use parse_it_macros::parse_it;
 
 pub use crate::{
-    lexer::{CharLexer, Cursor, LexerState},
+    lexer::{CharLexer, Cursor, LexError, LexerState},
     memo::{left_rec, memorize, Memo},
     parser::{Error, ParserState},
 };
@@ -73,6 +73,23 @@ pub trait LexIt {
 
     /// Get the next token from the lexer.
     fn next<'a>(&self, lexbuf: &mut LexerState<'a>) -> Option<Self::Token<'a>>;
+
+    /// Get the next token, distinguishing a lexing error from the end of the stream.
+    ///
+    /// The default adapter treats `None` as an error if source bytes remain
+    /// after calling [`Self::next`]. Lexers can override this method to report
+    /// errors at EOF or to end a token stream deliberately before EOF.
+    fn try_next<'a>(
+        &self,
+        lexbuf: &mut LexerState<'a>,
+    ) -> Result<Option<Self::Token<'a>>, LexError> {
+        let token = self.next(lexbuf);
+        if token.is_none() && !lexbuf.is_empty() {
+            Err(lexbuf.error())
+        } else {
+            Ok(token)
+        }
+    }
 }
 
 /// A parser.

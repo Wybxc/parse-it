@@ -57,6 +57,11 @@ Repetitions (`*` and `+`) count only matches that consume input. A match that
 leaves the byte offset unchanged ends the repetition. Obvious cases, such as
 repeating a lookahead or an optional expression, are rejected at compile time.
 
+Use `LexIt::try_next` to read tokens with lexical errors. It returns `Ok(None)`
+at the end of the token stream and a `LexError` with a byte range on failure.
+The generated lexer reports an unmatched UTF-8 character at its input offset.
+An unfinished token that reaches EOF has an empty error range at EOF.
+
 ## Planned features
 
 - [x] Parser generation
