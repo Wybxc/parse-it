@@ -49,9 +49,9 @@ fn main() {
 }
 ```
 
-`ParseIt::parse` can succeed after matching a prefix of its input. To check
-whether any source bytes remain, call `parse_stream` with a `ParserState` and
-check `ParserState::is_empty()` after a successful parse.
+`ParseIt::parse` checks the complete token stream. Use `parse_prefix` to
+match a prefix and get both the result and the consumed byte range.
+`parse_stream` starts from an existing `ParserState`.
 
 Repetitions (`*` and `+`) count only matches that consume input. A match that
 leaves the byte offset unchanged ends the repetition. Obvious cases, such as
@@ -64,7 +64,7 @@ An unfinished token that reaches EOF has an empty error range at EOF.
 
 ## Error reporting
 
-Use `parse_complete` to parse a complete token stream, including any trailing
+`parse_complete` is an alias for `parse`. Both accept any trailing
 trivia skipped by the lexer. A custom lexer defines the end of its token stream
 by returning `Ok(None)` from `try_next`.
 

@@ -2,7 +2,10 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{punctuated::Punctuated, visit_mut::VisitMut};
 
-use crate::lexer::middle::{Action, LexerImpl, Middle};
+use crate::{
+    lexer::middle::{Action, LexerImpl, Middle},
+    utils::capture_ident,
+};
 
 pub struct Context {
     crate_name: TokenStream,
@@ -15,7 +18,7 @@ impl Middle {
         let mut result = TokenStream::new();
         let ctx = Context {
             crate_name: self.crate_name,
-            lexbuf: format_ident!("r#__lexbuf", span = Span::call_site()),
+            lexbuf: format_ident!("__lexbuf", span = Span::mixed_site()),
             _debug: self.debug,
         };
 
@@ -48,6 +51,7 @@ impl LexerImpl {
             quote! { () }
         };
 
+        let capture = capture_ident();
         let mut regexes = vec![];
         let mut actions = vec![];
         for (i, rule) in self.rules.into_iter().enumerate() {
@@ -58,7 +62,7 @@ impl LexerImpl {
                     let (action, ret_ty) = it.expand(ctx)?;
                     Ok((
                         quote! {{
-                            let __self: #inner_ty = #inner;
+                            let #capture: #inner_ty = #inner;
                             #action
                         }},
                         ret_ty,
@@ -156,7 +160,7 @@ impl LexerImpl {
                             #previous_offset = Some(#offset);
                             if let Some(pat) = #lexbuf.run(regex) {
                                 let #token_start = #lexbuf.span().start;
-                                let __self = #lexbuf.lexeme();
+                                let #capture = #lexbuf.lexeme();
                                 let value = match pat.as_u32() as usize {
                                     #(#actions,)*
                                     _ => unreachable!(),

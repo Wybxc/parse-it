@@ -78,14 +78,14 @@ pub enum LintLevel {
 }
 
 #[derive(Debug)]
-pub struct ParserConfig {
+pub struct ModuleConfig {
     pub crate_name: Option<syn::Path>,
     pub parse_macros: Rc<Vec<syn::Path>>,
     pub debug: bool,
     pub lints: LintLevel,
 }
 
-impl Default for ParserConfig {
+impl Default for ModuleConfig {
     fn default() -> Self {
         Self {
             crate_name: None,
@@ -103,22 +103,9 @@ impl Default for ParserConfig {
     }
 }
 
-#[derive(Debug)]
-pub struct ParserMod {
-    pub attrs: Vec<syn::Attribute>,
-    pub mod_name: syn::Ident,
-    pub items: Vec<syn::Item>,
-    pub parsers: Vec<Parser>,
-    pub config: ParserConfig,
-}
-
-impl ParserMod {
-    fn parse(
-        attrs: Vec<Attribute>,
-        mod_name: syn::Ident,
-        content: syn::parse::ParseStream,
-    ) -> syn::Result<Self> {
-        let mut config = ParserConfig::default();
+impl ModuleConfig {
+    fn parse(attrs: Vec<Attribute>) -> syn::Result<(Self, Vec<Attribute>)> {
+        let mut config = Self::default();
         let mut common_attrs = vec![];
         for attr in attrs {
             if attr.path().is_ident("parse_it") {
@@ -162,7 +149,7 @@ impl ParserMod {
                             }
                         };
                     } else {
-                        Err(syn::Error::new_spanned(meta.path, "unknown attribute"))?
+                        return Err(meta.error("unknown parse_it option"));
                     }
                     Ok(())
                 })?;
@@ -170,6 +157,26 @@ impl ParserMod {
                 common_attrs.push(attr);
             }
         }
+        Ok((config, common_attrs))
+    }
+}
+
+#[derive(Debug)]
+pub struct ParserMod {
+    pub attrs: Vec<syn::Attribute>,
+    pub mod_name: syn::Ident,
+    pub items: Vec<syn::Item>,
+    pub parsers: Vec<Parser>,
+    pub config: ModuleConfig,
+}
+
+impl ParserMod {
+    fn parse(
+        attrs: Vec<Attribute>,
+        mod_name: syn::Ident,
+        content: syn::parse::ParseStream,
+    ) -> syn::Result<Self> {
+        let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
         let mut parsers = vec![];
         let mut items = vec![];
@@ -526,36 +533,12 @@ impl syn::parse::Parse for Atom {
 }
 
 #[derive(Debug)]
-pub struct LexerConfig {
-    pub crate_name: Option<syn::Path>,
-    pub parse_macros: Rc<Vec<syn::Path>>,
-    pub debug: bool,
-}
-
-impl Default for LexerConfig {
-    fn default() -> Self {
-        Self {
-            crate_name: None,
-            parse_macros: Rc::new(vec![
-                syn::parse_quote! { print },
-                syn::parse_quote! { println },
-                syn::parse_quote! { eprint },
-                syn::parse_quote! { eprintln },
-                syn::parse_quote! { format },
-                syn::parse_quote! { dbg },
-            ]),
-            debug: false,
-        }
-    }
-}
-
-#[derive(Debug)]
 pub struct LexerMod {
     pub attrs: Vec<syn::Attribute>,
     pub mod_name: syn::Ident,
     pub items: Vec<syn::Item>,
     pub lexers: Vec<Lexer>,
-    pub config: ParserConfig,
+    pub config: ModuleConfig,
 }
 
 impl LexerMod {
@@ -564,25 +547,21 @@ impl LexerMod {
         mod_name: syn::Ident,
         content: syn::parse::ParseStream,
     ) -> syn::Result<Self> {
-        let mut common_attrs = vec![];
-        for attr in attrs {
-            if attr.path().is_ident("parse_it") {
-                attr.parse_nested_meta(|_meta| todo!())?;
-            } else {
-                common_attrs.push(attr);
-            }
-        }
+        let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
         let mut lexers = vec![];
         let mut items = vec![];
         while !content.is_empty() {
             let fork = content.fork();
-            if let Ok(lexer) = fork.parse::<Lexer>() {
-                content.advance_to(&fork);
-                lexers.push(lexer);
+            if fork.parse::<syn::Visibility>().is_ok()
+                && fork.parse::<syn::Ident>().is_ok()
+                && (fork.peek(Token![->])
+                    || fork.peek(syn::token::Paren)
+                    || fork.peek(syn::token::Brace))
+            {
+                lexers.push(content.parse::<Lexer>()?);
             } else {
-                let item = content.parse::<syn::Item>()?;
-                items.push(item);
+                items.push(content.parse::<syn::Item>()?);
             }
         }
 
@@ -591,7 +570,7 @@ impl LexerMod {
             mod_name,
             items,
             lexers,
-            config: Default::default(),
+            config,
         })
     }
 }
@@ -706,4 +685,32 @@ fn requires_comma_to_be_match_arm(expr: &syn::Expr) -> bool {
             | Expr::TryBlock(_)
             | Expr::Const(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mod, ParseIt};
+
+    #[test]
+    fn lexer_options_use_the_same_validation_as_parser_options() {
+        let input = syn::parse2::<ParseIt>(quote::quote! {
+            #[lexer]
+            #[parse_it(crate = "crate::runtime", debug = true)]
+            mod words { Word -> () { "a" => (), } }
+        })
+        .unwrap();
+        let Mod::Lexer(lexer) = &input.mods[0] else {
+            panic!("expected lexer module");
+        };
+        assert!(lexer.config.debug);
+        assert!(lexer.config.crate_name.is_some());
+
+        let error = syn::parse2::<ParseIt>(quote::quote! {
+            #[lexer]
+            #[parse_it(typo = "value")]
+            mod words { Word -> () { "a" => (), } }
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown parse_it option"));
+    }
 }

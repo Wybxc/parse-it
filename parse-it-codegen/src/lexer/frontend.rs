@@ -126,12 +126,7 @@ impl LexerRule {
 
         let mut visitor = RewriteSelfVisitor::new(ctx.parse_macros.clone());
         visitor.visit_expr_mut(&mut action);
-        let self_ident = visitor.self_ident;
 
-        Action {
-            action,
-            ret_ty,
-            self_ident,
-        }
+        Action { action, ret_ty }
     }
 }

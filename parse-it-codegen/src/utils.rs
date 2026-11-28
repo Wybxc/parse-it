@@ -4,6 +4,10 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, ToTokens};
 use syn::{punctuated::Punctuated, visit_mut::VisitMut, Token};
 
+pub fn capture_ident() -> syn::Ident {
+    format_ident!("__parse_it_capture", span = Span::mixed_site())
+}
+
 pub struct RewriteSelfVisitor {
     pub parse_macros: Rc<Vec<syn::Path>>,
     /// replace `self` with this ident
@@ -16,20 +20,27 @@ impl RewriteSelfVisitor {
     pub fn new(parse_macros: Rc<Vec<syn::Path>>) -> Self {
         Self {
             parse_macros,
-            self_ident: format_ident!("r#__self", span = Span::call_site()),
+            self_ident: capture_ident(),
             referred_self: false,
         }
     }
 }
 
 impl VisitMut for RewriteSelfVisitor {
-    fn visit_ident_mut(&mut self, i: &mut proc_macro2::Ident) {
-        if i == "self" {
-            let span = i.span();
-            *i = self.self_ident.clone();
-            i.set_span(span);
+    fn visit_expr_path_mut(&mut self, path: &mut syn::ExprPath) {
+        if path.qself.is_none() && path.path.is_ident("self") {
+            let ident = &mut path.path.segments[0].ident;
+            let span = ident.span().resolved_at(self.self_ident.span());
+            *ident = self.self_ident.clone();
+            ident.set_span(span);
             self.referred_self = true;
+        } else {
+            syn::visit_mut::visit_expr_path_mut(self, path);
         }
+    }
+
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {
+        // Nested Rust items have their own scope, including any receiver named self.
     }
 
     fn visit_macro_mut(&mut self, m: &mut syn::Macro) {

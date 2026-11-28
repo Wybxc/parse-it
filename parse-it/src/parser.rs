@@ -20,6 +20,15 @@ use crate::{
     LexIt,
 };
 
+/// A successful prefix parse and the source bytes it consumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefix<T> {
+    /// The parsed value.
+    pub output: T,
+    /// The byte range consumed from the start of the input.
+    pub consumed: Span,
+}
+
 /// The result of parsing with recovery enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseReport<T> {

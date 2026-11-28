@@ -51,11 +51,17 @@ fn repetition_counts_only_consuming_matches() {
     assert_eq!(state.parse_char('b').unwrap(), 'b');
     assert!(state.is_empty());
 
-    assert!(zero_or_more.parse("b").unwrap().is_empty());
-    assert_eq!(one_or_more.parse("éb").unwrap().len(), 1);
+    assert!(zero_or_more.parse_prefix("b").unwrap().output.is_empty());
+    assert_eq!(one_or_more.parse_prefix("éb").unwrap().output.len(), 1);
     assert!(one_or_more.parse("b").is_err());
     assert!(one_or_more.parse("").is_err());
-    assert_eq!(grammar::Guarded::default().parse("ééb").unwrap(), 2);
+    assert_eq!(
+        grammar::Guarded::default()
+            .parse_prefix("ééb")
+            .unwrap()
+            .output,
+        2
+    );
 }
 
 #[test]

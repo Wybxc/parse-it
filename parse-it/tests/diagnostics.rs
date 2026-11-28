@@ -110,13 +110,19 @@ fn diagnostics_keep_the_farthest_position_and_merge_ordered_expectations() {
 #[test]
 fn complete_parsing_distinguishes_trailing_input_from_a_deeper_eof_failure() {
     let parser = grammar::Character::default();
-    assert!(parser.parse("é🙂").is_ok());
-    let error = parser.parse_complete("é🙂").unwrap_err();
+    assert_eq!(
+        parser.parse_prefix("é🙂").unwrap().consumed,
+        Span { start: 0, end: 2 }
+    );
+    let error = parser.parse("é🙂").unwrap_err();
     assert_eq!(error.expected(), &[Expected::EndOfInput]);
     assert_eq!(error.span, Span { start: 2, end: 6 });
 
     let parser = grammar::Group::default();
-    assert!(parser.parse("[a").is_ok());
+    assert_eq!(
+        parser.parse_prefix("[a").unwrap().consumed,
+        Span { start: 0, end: 0 }
+    );
     let error = parser.parse_complete("[a").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert_eq!(error.span, Span { start: 2, end: 2 });

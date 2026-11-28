@@ -60,7 +60,7 @@ pub use parse_it_macros::parse_it;
 pub use crate::{
     lexer::{CharLexer, Cursor, LexError, LexerState},
     memo::{left_rec, memorize, Memo},
-    parser::{Error, ErrorKind, Expected, ParseReport, ParserState},
+    parser::{Error, ErrorKind, Expected, ParseReport, ParserState, Prefix},
 };
 
 /// A lexer.
@@ -105,16 +105,8 @@ pub trait ParseIt {
         state: &mut ParserState<'a, Self::Lexer>,
     ) -> Result<Self::Output, Error>;
 
-    /// Parse from the start of a string. A successful match may leave input
-    /// unconsumed. Use [`Self::parse_stream`] and [`ParserState::is_empty`] to
-    /// inspect whether any source bytes remain.
+    /// Parse a complete token stream, accepting trailing trivia skipped by the lexer.
     fn parse(&self, input: &str) -> Result<Self::Output, Error> {
-        let mut state = ParserState::new(input);
-        self.parse_stream(&mut state)
-    }
-
-    /// Parse a complete token stream, accepting any trailing trivia skipped by the lexer.
-    fn parse_complete(&self, input: &str) -> Result<Self::Output, Error> {
         let mut state = ParserState::new(input);
         let output = self
             .parse_stream(&mut state)
@@ -123,12 +115,32 @@ pub trait ParseIt {
         Ok(output)
     }
 
+    /// An alias for [`Self::parse`].
+    fn parse_complete(&self, input: &str) -> Result<Self::Output, Error> {
+        self.parse(input)
+    }
+
+    /// Parse a prefix and return its output and consumed UTF-8 byte range.
+    fn parse_prefix(&self, input: &str) -> Result<Prefix<Self::Output>, Error> {
+        let mut state = ParserState::new(input);
+        let output = self
+            .parse_stream(&mut state)
+            .map_err(|error| state.take_error(error))?;
+        Ok(Prefix {
+            output,
+            consumed: lexer::Span {
+                start: 0,
+                end: state.offset(),
+            },
+        })
+    }
+
     /// Parse the complete input, enabling grammar recovery points after a strict failure.
     ///
     /// A successful repair contributes a diagnostic and a grammar-defined placeholder.
     /// Semantic actions can run speculatively and may run again during recovery.
     fn parse_recovering(&self, input: &str) -> ParseReport<Self::Output> {
-        if let Ok(output) = self.parse_complete(input) {
+        if let Ok(output) = self.parse(input) {
             return ParseReport {
                 output: Some(output),
                 errors: Vec::new(),

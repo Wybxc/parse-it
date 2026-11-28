@@ -4,8 +4,6 @@ use proc_macro2::TokenStream;
 pub struct Action {
     pub action: syn::Expr,
     pub ret_ty: Option<syn::Type>,
-    /// replace `self` with this ident
-    pub self_ident: syn::Ident,
 }
 
 #[derive(Debug, Clone)]
