@@ -30,6 +30,7 @@ dependencies = [
 name = "parse-it-codegen"
 version = "0.3.0"
 dependencies = [
+ "parse-it",
  "proc-macro2",
  "quote",
  "regex-syntax",

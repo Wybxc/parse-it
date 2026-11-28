@@ -5,3 +5,6 @@ mod core;
 mod frontend;
 mod summary;
 mod templates;
+
+#[cfg(test)]
+mod interpreter;
