@@ -230,7 +230,7 @@ impl Parsing {
                     quote_spanned! { span => let #value = #result; }
                 }
                 ParseOp::JustType(ty) => quote_spanned! { span =>
-                    let #value = #state.parse_literal_type::<#ty>();
+                    let #value = #state.parse_type::<#ty>();
                 },
                 ParseOp::Pat(p, caps) => quote_spanned! { span =>
                     let #value = #state.parse_with(|tt| match tt {

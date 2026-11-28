@@ -7,8 +7,6 @@
 ```rust
 use parse_it::{ParseIt, parse_it};
 
-type Lexer = parse_it::CharLexer;
-
 #[derive(Debug, Clone)]
 pub enum Instr {
     Left,
@@ -24,6 +22,8 @@ parse_it! {
     #[parser]
     mod parse {
         use super::Instr;
+
+        type Lexer = parse_it::CharLexer;
 
         pub Brainfuck -> Vec<Instr> {
             Primitive* => self,
@@ -48,6 +48,10 @@ fn main() {
     println!("{:?}", instrs);
 }
 ```
+
+`ParseIt::parse` can succeed after matching a prefix of its input. To check
+whether any source bytes remain, call `parse_stream` with a `ParserState` and
+check `ParserState::is_empty()` after a successful parse.
 
 ## Planned features
 

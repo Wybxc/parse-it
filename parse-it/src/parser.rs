@@ -40,8 +40,8 @@ impl Error {
 /// A parser is a function `Fn(&ParserState) -> Result<T, Error>`, that takes a
 /// `&ParserState` as input and returns the parsed result or an error.
 ///
-/// The common use case is to call the [`parse`](ParserState::parse) method to
-/// read a token from the lexer and advance the state by one token.
+/// Use [`ParserState::parse_with`] to read a token from the lexer and advance
+/// the state by one token.
 ///
 /// ```
 /// # use parse_it::*;
@@ -128,10 +128,12 @@ impl<'a, L: LexIt + Clone> ParserState<'a, L> {
     }
 
     /// Parse a token that can be converted to the given type.
+    ///
+    /// The `<T>` grammar terminal uses this method and converts the token
+    /// with [`TryConvert<T>`].
     pub fn parse_type<T>(&mut self) -> Result<T, Error>
     where
         L::Token<'a>: TryConvert<T>,
-        T: PartialEq,
     {
         self.parse_with(|tt| tt.try_convert())
     }

@@ -88,7 +88,9 @@ pub trait ParseIt {
         state: &mut ParserState<'a, Self::Lexer>,
     ) -> Result<Self::Output, Error>;
 
-    /// Parse from a string.
+    /// Parse from the start of a string. A successful match may leave input
+    /// unconsumed. Use [`Self::parse_stream`] and [`ParserState::is_empty`] to
+    /// inspect whether any source bytes remain.
     fn parse(&self, input: &str) -> Result<Self::Output, Error> {
         let mut state = ParserState::new(input);
         self.parse_stream(&mut state)

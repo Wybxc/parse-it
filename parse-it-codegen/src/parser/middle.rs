@@ -264,7 +264,7 @@ pub enum ParseOp {
     /// ```
     Just(syn::Lit),
     /// ```ignore
-    /// {state}.parse_literal_type::<{ty}>()
+    /// {state}.parse_type::<{ty}>()
     /// ```
     JustType(syn::Type),
     /// ```ignore
