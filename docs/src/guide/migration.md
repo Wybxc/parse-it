@@ -1,4 +1,4 @@
-# Migrating from 0.3
+# Migrating from 0.3 to 0.4
 
 ## Parse a whole document or a prefix
 
@@ -95,3 +95,16 @@ Use `#[parse_it(lexer_match = "ordered")]` on a lexer module while migrating
 from ordered regex matching. `lex!(Rule)` reads an optional token from a
 sublexer and `lex_one!(Rule)` requires one. Stateful handwritten lexers can
 use `parse_it::lexer::ModeStack` for nested modes.
+
+## Check syntax or build a tree
+
+Use `check` for whole-input recognition and `parse_syntax` for a concrete
+syntax tree with trivia and recovery diagnostics. Keep semantic decisions
+in predicates and fallible actions so recognition can omit ordinary AST
+construction. Managed state changes follow the transaction rules in the
+[grammar reference](../reference/grammar.md).
+
+Memo tables are scoped to an invocation. Ordinary output construction has
+no blanket `Clone` bound. Seed-growing rules still require cloneable outputs
+and compatible effects. Use `#[parse_it(optimize = false)]` to compare literal
+dispatch and automatic memoization with the plain backend.

@@ -1,7 +1,6 @@
 [book]
 authors = ["忘忧北萱草"]
 language = "en"
-multilingual = false
 src = "src"
 title = "The \"Parse It\" Book"
 
@@ -9,10 +8,12 @@ title = "The \"Parse It\" Book"
 edition = "2021"
 
 [preprocessor.admonish]
+optional = true
 command = "mdbook-admonish"
 assets_version = "3.0.2"    # do not edit: managed by `mdbook-admonish install`
 
 [preprocessor.catppuccin]
+optional = true
 assets_version = "2.1.0" # DO NOT EDIT: Managed by `mdbook-catppuccin install`
 
 [output.html]

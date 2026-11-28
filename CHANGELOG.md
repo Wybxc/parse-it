@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `parse` requires complete input. Use `parse_prefix` to accept a prefix.
+- The lexer and parser use input sessions, fallible lexing, and outputs that can borrow from the source.
+- Sequence captures are flat. Typed terminals capture by default. Lexers default to longest match.
+- Standard parsing requires no cloned output. General seed-growing rules continue to use cloneable values.
+
+### Added
+
+- Core Grammar capture and execution semantics, grammar templates, value parameters, file fragments, and external parsers.
+- Read-only context, transactional construction and recognition state, and a specialized syntax check.
+- Direct and mutual left recursion, selective memoization, and grammar lints.
+- Labeled diagnostics, bounded repairs, and lossless syntax trees with token dependencies.
+- Language examples, a reference interpreter, UTF-8 mutation testing, and parsing benchmarks.
+
+Migration details are in the [0.4 guide](docs/src/guide/migration.md).
+
 ## [0.3.0](https://github.com/Wybxc/parse-it/compare/parse-it-v0.2.0...parse-it-v0.3.0) - 2025-07-18
 
 ### Added

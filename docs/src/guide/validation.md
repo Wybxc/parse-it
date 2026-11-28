@@ -38,6 +38,9 @@ PARSE_IT_FUZZ_SEED=1254 PARSE_IT_FUZZ_CASES=20000 \
   cargo test --locked -p parse-it --example language fuzz_utf8
 ```
 
+Build this book with `mdbook build docs` using mdBook 0.5. The book loads the
+optional theme and admonition preprocessors when they are installed.
+
 ## Benchmarks
 
 ```sh

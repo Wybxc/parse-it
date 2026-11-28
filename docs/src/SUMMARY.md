@@ -5,7 +5,7 @@
 # User Guide
 
 - [Getting Started](./getting-started.md)
-- [Migrating from 0.3](./guide/migration.md)
+- [Migrating from 0.3 to 0.4](./guide/migration.md)
 - [Examples and validation](./guide/validation.md)
 
 # Reference
