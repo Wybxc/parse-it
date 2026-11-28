@@ -25,6 +25,22 @@ pub enum RepairStrategy {
     Replace,
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum LiteralHead {
+    Character(char),
+    Literal(&'static str),
+}
+
+impl LiteralHead {
+    fn expected(self) -> Expected {
+        match self {
+            Self::Character(value) => Expected::Char(value),
+            Self::Literal(value) => Expected::Literal(value.into()),
+        }
+    }
+}
+
 /// A successful prefix parse and the source bytes it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefix<T> {
@@ -483,6 +499,10 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         self.recovering
     }
 
+    pub(crate) fn memo_position(&self) -> (Checkpoint, usize) {
+        (self.cursor(), self.depth)
+    }
+
     pub(crate) fn repair_snapshot(&self) -> usize {
         self.insertions.as_ref().map_or(0, |insertion| insertion.id)
     }
@@ -665,6 +685,62 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             .map_err(|(failure, _)| failure)
     }
 
+    #[doc(hidden)]
+    pub fn choose_literal<T>(
+        &mut self,
+        boundary: u32,
+        heads: &[LiteralHead],
+        strict_first: bool,
+        select: impl FnOnce(&str) -> Option<usize>,
+        mut branch: impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let selected = if self.recovering {
+            None
+        } else {
+            let mut input = self.input.borrow_mut();
+            let source = input.source();
+            match input.at(self.position.index.0) {
+                Entry::Token { span, .. } => {
+                    select(&source[span.start..span.end]).map(|index| (index, *span))
+                }
+                _ => None,
+            }
+        };
+        let Some((index, span)) = selected else {
+            return self.choose(boundary, heads.len(), strict_first, branch);
+        };
+        let token_index = self.position.index;
+        let mismatch = |head: LiteralHead| {
+            Error::unexpected(span, Some(head.expected())).at_token(token_index)
+        };
+        let mut failed = ParseEffects::default();
+        match self.try_branch(boundary, index, false, &mut branch) {
+            Ok((value, fork)) => {
+                for &head in &heads[..index] {
+                    failed.note(mismatch(head));
+                }
+                if let Some(error) = failed.farthest {
+                    self.effects.note(error);
+                }
+                self.commit_from(fork);
+                Ok(value)
+            }
+            Err(Failure::Mismatch(error)) => {
+                for &head in &heads[..index] {
+                    failed.note(mismatch(head));
+                }
+                failed.note(error);
+                for &head in &heads[index + 1..] {
+                    failed.note(mismatch(head));
+                }
+                Err(Failure::Mismatch(
+                    failed.farthest.expect("selected branch failed"),
+                ))
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
     fn try_extending_transaction<T>(
         &mut self,
         boundary: u32,
@@ -696,27 +772,36 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     ) -> Result<(T, usize), (Failure, Option<usize>)> {
         let mut failed = ParseEffects::default();
         for index in indices {
-            let mut fork = self.fork();
-            fork.choice = Some(boundary);
-            fork.recovering = recovering;
-            match branch(&mut fork, index) {
-                Ok(value) => {
+            match self.try_branch(boundary, index, recovering, branch) {
+                Ok((value, fork)) => {
                     if let Some(error) = failed.farthest {
                         self.effects.note(error);
                     }
                     self.commit_from(fork);
                     return Ok((value, index));
                 }
-                Err(failure) => match fork.resolve(failure) {
-                    Failure::Mismatch(error) => failed.note(error),
-                    failure => return Err((failure, Some(index))),
-                },
+                Err(Failure::Mismatch(error)) => failed.note(error),
+                Err(failure) => return Err((failure, Some(index))),
             }
         }
         Err((
             Failure::Mismatch(failed.farthest.unwrap_or_else(|| self.error())),
             None,
         ))
+    }
+
+    fn try_branch<T>(
+        &self,
+        boundary: u32,
+        index: usize,
+        recovering: bool,
+        branch: &mut impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+    ) -> Result<(T, Self), Failure> {
+        let mut fork = self.fork();
+        fork.choice = Some(boundary);
+        fork.recovering = recovering;
+        let value = branch(&mut fork, index).map_err(|failure| fork.resolve(failure))?;
+        Ok((value, fork))
     }
 
     #[doc(hidden)]

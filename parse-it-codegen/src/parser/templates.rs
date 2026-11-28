@@ -198,6 +198,7 @@ impl Engine {
                     }],
                     recovery: None,
                     label: None,
+                    lints: Default::default(),
                 });
                 Atom::NonTerminal(helper)
             };

@@ -54,6 +54,7 @@ pub struct Grammar {
     pub(super) externals: Vec<External>,
     pub(super) lint_warnings: TokenStream,
     pub(super) debug: bool,
+    pub(super) optimize: bool,
     pub(super) environment: EnvironmentSpec,
 }
 
@@ -64,6 +65,7 @@ pub(super) struct Rule {
     pub(super) left_recursive: bool,
     pub(super) recursion_group: Option<(usize, usize)>,
     pub(super) iterative_prefix: usize,
+    pub(super) memo_failures: (bool, bool),
     pub(super) recovery: Option<Recovery>,
     pub(super) label: Option<syn::LitStr>,
     pub(super) vis: syn::Visibility,
@@ -92,6 +94,32 @@ impl Node {
             shape.extend(&part.captures);
         }
         Self::new(Kind::Sequence(parts), shape, span)
+    }
+
+    pub(super) fn walk(&self, visit: &mut impl FnMut(&Self)) {
+        visit(self);
+        match &self.kind {
+            Kind::Sequence(parts)
+            | Kind::Choice {
+                branches: parts, ..
+            } => {
+                for part in parts {
+                    part.walk(visit);
+                }
+            }
+            Kind::Repeat { body, .. }
+            | Kind::Lookahead { body, .. }
+            | Kind::WithSpan { body, .. }
+            | Kind::Bind(body) => body.walk(visit),
+            Kind::List {
+                item, separator, ..
+            } => {
+                item.walk(visit);
+                separator.walk(visit);
+            }
+            Kind::Construct(action) => action.body.walk(visit),
+            _ => {}
+        }
     }
 
     pub(super) fn constructs_recognition(&self) -> bool {

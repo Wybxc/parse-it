@@ -74,6 +74,34 @@ pub fn left_rec<'src, L: LexIt, T: Clone>(
     .map_err(Failure::into_error)
 }
 
+/// A failure-only memo for repeated rules whose recognition has no opaque effects.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct FailureMemo {
+    failures: RefCell<FxHashMap<(Checkpoint, usize), Error>>,
+}
+
+impl FailureMemo {
+    pub fn parse<'src, L: LexIt, E: Environment, T>(
+        &self,
+        state: &mut ParserState<'src, L, E>,
+        parse: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if state.is_recovering() {
+            return parse(state);
+        }
+        let key = state.memo_position();
+        if let Some(error) = self.failures.borrow().get(&key).cloned() {
+            return Err(Failure::Mismatch(error));
+        }
+        let result = parse(state);
+        if let Err(Failure::Mismatch(error)) = &result {
+            self.failures.borrow_mut().insert(key, error.clone());
+        }
+        result
+    }
+}
+
 type Key = (Checkpoint, bool, usize);
 
 /// The typed seed and final-result table of a recursive rule.
@@ -208,5 +236,35 @@ impl<T: Clone> ParserMemo<T> {
             .insert(key, MemoEntry::Success(parsed.clone()));
         state.apply(parsed.end, parsed.effects);
         Ok(parsed.value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::CharLexer;
+
+    use super::*;
+
+    #[test]
+    fn failure_tables_reuse_mismatches_only_in_the_same_session() {
+        let table = FailureMemo::default();
+        let calls = Cell::new(0);
+        let mut input = ParserState::<CharLexer>::new("é");
+        let parse = |input: &mut ParserState<'_, CharLexer>| {
+            calls.set(calls.get() + 1);
+            input.parse_char('x').map_err(Failure::from)
+        };
+        let first = table.parse(&mut input, parse);
+        assert!(first.is_err());
+        assert_eq!(table.parse(&mut input, parse), first);
+        assert_eq!(calls.get(), 1);
+
+        let mut other = ParserState::<CharLexer>::new("é");
+        assert_eq!(table.parse(&mut other, parse), first);
+        other.enable_recovery();
+        assert_eq!(table.parse(&mut other, parse), first);
+        assert_eq!(calls.get(), 3);
     }
 }

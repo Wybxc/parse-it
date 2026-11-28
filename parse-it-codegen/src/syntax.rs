@@ -77,7 +77,7 @@ pub enum Mod {
     Lexer(LexerMod),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub enum LintLevel {
     Allow,
     #[default]
@@ -85,12 +85,69 @@ pub enum LintLevel {
     Deny,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LintOverrides {
+    pub shadowed_alternative: Option<LintLevel>,
+    pub unused_rule: Option<LintLevel>,
+    pub unused_capture: Option<LintLevel>,
+}
+
+impl LintOverrides {
+    fn parse(&mut self, attr: Attribute) -> syn::Result<Option<Attribute>> {
+        let path = attr.path();
+        let level = if path.is_ident("allow") {
+            LintLevel::Allow
+        } else if path.is_ident("warn") {
+            LintLevel::Warn
+        } else if path.is_ident("deny") || path.is_ident("forbid") {
+            LintLevel::Deny
+        } else {
+            return Ok(Some(attr));
+        };
+        let list = attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?;
+        let mut remaining = Vec::new();
+        let mut has_grammar_lints = false;
+        for lint in list {
+            let Some(name) = lint.path().get_ident() else {
+                remaining.push(lint);
+                continue;
+            };
+            let target = match name.to_string().as_str() {
+                "shadowed_alternative" => &mut self.shadowed_alternative,
+                "unused_rule" => &mut self.unused_rule,
+                "unused_capture" => &mut self.unused_capture,
+                _ => {
+                    remaining.push(lint);
+                    continue;
+                }
+            };
+            if !matches!(lint, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    lint,
+                    "expected a grammar lint name",
+                ));
+            }
+            *target = Some(level);
+            has_grammar_lints = true;
+        }
+        if !has_grammar_lints {
+            Ok(Some(attr))
+        } else if remaining.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(syn::parse_quote!(#[#path(#(#remaining),*)])))
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ModuleConfig {
     pub crate_name: Option<syn::Path>,
     pub parse_macros: Rc<Vec<syn::Path>>,
     pub debug: bool,
+    pub optimize: bool,
     pub lints: LintLevel,
+    pub lint_overrides: LintOverrides,
     pub longest_match: bool,
 }
 
@@ -107,7 +164,9 @@ impl Default for ModuleConfig {
                 syn::parse_quote! { dbg },
             ]),
             debug: false,
+            optimize: true,
             lints: LintLevel::default(),
+            lint_overrides: LintOverrides::default(),
             longest_match: true,
         }
     }
@@ -145,6 +204,8 @@ impl ModuleConfig {
                         let value = meta.value()?;
                         let value = value.parse::<syn::LitBool>()?;
                         config.debug = value.value;
+                    } else if meta.path.is_ident("optimize") {
+                        config.optimize = meta.value()?.parse::<syn::LitBool>()?.value;
                     } else if meta.path.is_ident("lexer_match") {
                         let value = meta.value()?.parse::<syn::LitStr>()?;
                         config.longest_match = match value.value().as_str() {
@@ -175,7 +236,7 @@ impl ModuleConfig {
                     }
                     Ok(())
                 })?;
-            } else {
+            } else if let Some(attr) = config.lint_overrides.parse(attr)? {
                 common_attrs.push(attr);
             }
         }
@@ -321,6 +382,7 @@ pub struct Parser {
     pub rules: Vec<Rule>,
     pub recovery: Option<Recovery>,
     pub label: Option<syn::LitStr>,
+    pub lints: LintOverrides,
 }
 
 type Signatures = HashMap<syn::Ident, CallSyntax>;
@@ -393,6 +455,7 @@ impl RawParser {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut recovery = None;
         let mut label = None;
+        let mut lints = LintOverrides::default();
         for attr in input.call(Attribute::parse_outer)? {
             if attr.path().is_ident("recover") {
                 if recovery.is_some() {
@@ -411,10 +474,10 @@ impl RawParser {
                     ));
                 }
                 label = Some(description);
-            } else {
+            } else if let Some(attr) = lints.parse(attr)? {
                 return Err(syn::Error::new_spanned(
                     attr,
-                    "expected a recover or label attribute",
+                    "expected a recover, label, or grammar lint attribute",
                 ));
             }
         }
@@ -458,6 +521,7 @@ impl RawParser {
                 rules: Vec::new(),
                 recovery,
                 label,
+                lints,
             },
             body: content.parse()?,
         })

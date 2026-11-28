@@ -3,10 +3,14 @@ use quote::quote_spanned;
 
 use crate::{
     hash::{HashMap, HashSet},
-    syntax::{Atom, Library, LintLevel, Parser, ParserMod, Production},
+    syntax::{Atom, Library, LintLevel, ParserMod, Production},
 };
 
-use super::{core::RuleId, frontend::literal_bound};
+use super::{
+    core::{Kind, Node, RuleId},
+    frontend::literal_bound,
+    summary::{Analysis, Approximation},
+};
 
 struct LeftCall {
     name: syn::Ident,
@@ -19,24 +23,23 @@ pub(super) struct RecursionAnalysis {
 }
 
 impl ParserMod {
-    pub(super) fn left_recursive_rules(&self) -> Result<RecursionAnalysis, TokenStream> {
-        let productive = fixed_point(
-            &self.parsers,
-            self.externals
-                .iter()
-                .map(|rule| rule.name.clone())
-                .collect(),
-            Production::can_match,
-        );
-        let nullable = fixed_point(
-            &self.parsers,
-            self.externals
-                .iter()
-                .filter(|rule| !rule.consumes)
-                .map(|rule| rule.name.clone())
-                .collect(),
-            Production::can_match_empty,
-        );
+    pub(super) fn left_recursive_rules(
+        &self,
+        analysis: &Analysis<'_>,
+    ) -> Result<RecursionAnalysis, TokenStream> {
+        let nullable = self
+            .parsers
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| analysis.nullable(RuleId(*index)) != Approximation::Impossible)
+            .map(|(_, parser)| parser.name.clone())
+            .chain(
+                self.externals
+                    .iter()
+                    .filter(|rule| !rule.consumes)
+                    .map(|rule| rule.name.clone()),
+            )
+            .collect();
         let names: HashMap<_, _> = self
             .parsers
             .iter()
@@ -92,10 +95,11 @@ impl ParserMod {
             }
         }
 
-        if let Some(parser) = self
+        if let Some((_, parser)) = self
             .parsers
             .iter()
-            .find(|parser| !productive.contains(&parser.name))
+            .enumerate()
+            .find(|(index, _)| analysis.productive(RuleId(*index)) == Approximation::Impossible)
         {
             return Err(syn::Error::new(
                 parser.name.span(),
@@ -107,62 +111,109 @@ impl ParserMod {
         Ok(RecursionAnalysis { recursive, groups })
     }
 
-    pub(super) fn lint_alternatives(&self) -> Result<TokenStream, TokenStream> {
-        const MESSAGE: &str = "unreachable grammar alternative is shadowed by an earlier one";
-        let mut diagnostics = TokenStream::new();
-        if matches!(self.config.lints, LintLevel::Allow) {
-            return Ok(diagnostics);
-        }
-
-        for parser in &self.parsers {
-            inspect_alternatives(
-                parser
-                    .rules
-                    .iter()
-                    .map(|rule| (&rule.production, rule.predicate.is_none() && !rule.fallible)),
-                &mut |span| {
-                    let diagnostic = match self.config.lints {
-                        LintLevel::Allow => unreachable!(),
-                        LintLevel::Warn => quote_spanned! { span =>
-                            const _: () = {
-                                #[deprecated(note = #MESSAGE)]
-                                const SHADOWED_GRAMMAR_ALTERNATIVE: () = ();
-                                SHADOWED_GRAMMAR_ALTERNATIVE
-                            };
-                        },
-                        LintLevel::Deny => syn::Error::new(span, MESSAGE).to_compile_error(),
+    pub(super) fn lint_grammar(&self, rules: &[Node]) -> Result<TokenStream, TokenStream> {
+        let mut warnings = TokenStream::new();
+        let mut errors = TokenStream::new();
+        let mut report = |level, span, lint: &str, message: &str| {
+            let message = format!("{message} [{lint}]");
+            match level {
+                LintLevel::Allow => {}
+                LintLevel::Warn => warnings.extend(quote_spanned! { span =>
+                    const _: () = {
+                        #[deprecated(note = #message)]
+                        const GRAMMAR_LINT: () = ();
+                        GRAMMAR_LINT
                     };
-                    diagnostics.extend(diagnostic);
-                },
-            );
+                }),
+                LintLevel::Deny => errors.extend(syn::Error::new(span, message).to_compile_error()),
+            }
+        };
+        let roots: Vec<_> = self
+            .parsers
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !matches!(rule.vis, syn::Visibility::Inherited))
+            .map(|(index, _)| RuleId(index))
+            .collect();
+        let mut reachable = vec![false; rules.len()];
+        let mut pending = roots.clone();
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut reachable[id.0], true) {
+                continue;
+            }
+            rules[id.0].walk(&mut |node| {
+                if let Kind::Call(callee, _) = node.kind {
+                    pending.push(callee);
+                }
+            });
         }
-
-        if matches!(self.config.lints, LintLevel::Deny) && !diagnostics.is_empty() {
-            Err(diagnostics)
-        } else {
-            Ok(diagnostics)
-        }
-    }
-}
-
-fn fixed_point(
-    parsers: &[Parser],
-    mut known: HashSet<syn::Ident>,
-    accepts: impl Fn(&Production, &HashSet<syn::Ident>) -> bool,
-) -> HashSet<syn::Ident> {
-    loop {
-        let previous_len = known.len();
-        for parser in parsers {
-            if parser
-                .rules
-                .iter()
-                .any(|rule| accepts(&rule.production, &known))
+        let global = self.config.lint_overrides;
+        let default = self.config.lints;
+        for (index, parser) in self.parsers.iter().enumerate() {
+            let local = parser.lints;
+            let shadowing = local
+                .shadowed_alternative
+                .or(global.shadowed_alternative)
+                .unwrap_or(default);
+            if !matches!(shadowing, LintLevel::Allow) {
+                inspect_alternatives(
+                    parser
+                        .rules
+                        .iter()
+                        .map(|rule| (&rule.production, rule.predicate.is_none() && !rule.fallible)),
+                    &mut |span| {
+                        report(
+                            shadowing,
+                            span,
+                            "shadowed_alternative",
+                            "unreachable grammar alternative is shadowed by an earlier one",
+                        )
+                    },
+                );
+            }
+            if !roots.is_empty()
+                && !reachable[index]
+                && !parser.name.to_string().starts_with("__ParseItInstance")
             {
-                known.insert(parser.name.clone());
+                let level = local.unused_rule.or(global.unused_rule).unwrap_or(default);
+                report(
+                    level,
+                    parser.name.span(),
+                    "unused_rule",
+                    &format!("rule `{}` is unreachable from a public parser", parser.name),
+                );
+            }
+            let captures = local
+                .unused_capture
+                .or(global.unused_capture)
+                .unwrap_or(default);
+            if !matches!(captures, LintLevel::Allow) {
+                rules[index].walk(&mut |node| {
+                    let Kind::Construct(action) = &node.kind else {
+                        return;
+                    };
+                    if action.uses_aggregate {
+                        return;
+                    }
+                    let mut uses = action.used_names.clone();
+                    action.body.runtime_references(&mut uses);
+                    for name in action.body.captures.names() {
+                        if !name.to_string().starts_with('_') && !uses.contains(&name) {
+                            report(
+                                captures,
+                                name.span(),
+                                "unused_capture",
+                                &format!("capture `{name}` is unused"),
+                            );
+                        }
+                    }
+                });
             }
         }
-        if known.len() == previous_len {
-            return known;
+        if errors.is_empty() {
+            Ok(warnings)
+        } else {
+            Err(errors)
         }
     }
 }
@@ -280,10 +331,6 @@ fn inspect_alternatives<'a>(
 }
 
 impl Production {
-    fn can_match(&self, productive: &HashSet<syn::Ident>) -> bool {
-        self.parts().all(|part| part.part.can_match(productive))
-    }
-
     fn can_match_empty(&self, nullable: &HashSet<syn::Ident>) -> bool {
         self.parts().all(|part| part.part.can_match_empty(nullable))
     }
@@ -308,28 +355,6 @@ impl Production {
 }
 
 impl Atom {
-    fn can_match(&self, productive: &HashSet<syn::Ident>) -> bool {
-        match self {
-            Self::Library(library, args, _) => match library {
-                Library::Separated { required, .. } => !required || args[0].can_match(productive),
-                Library::ManyUntil => args[1].can_match(productive),
-                _ => args.iter().all(|body| body.can_match(productive)),
-            },
-            Self::NonTerminal(name) | Self::ValueCall(name, _) => productive.contains(name),
-            Self::Sub(production) | Self::SpanCapture(production, ..) => {
-                production.can_match(productive)
-            }
-            Self::Choice(first, rest) => {
-                first.can_match(productive) || rest.iter().any(|p| p.can_match(productive))
-            }
-            Self::Repeat1(atom) | Self::LookAhead(atom) => atom.can_match(productive),
-            Self::Bounded(atom, min, _) => {
-                literal_bound(min).unwrap_or(0) == 0 || atom.can_match(productive)
-            }
-            _ => true,
-        }
-    }
-
     // Predicates are treated as potentially successful empty matches.
     fn can_match_empty(&self, nullable: &HashSet<syn::Ident>) -> bool {
         match self {
@@ -585,6 +610,49 @@ mod tests {
             .compile()
             .expect("allowed lints should generate a parser");
         assert!(middle.lint_warnings.is_empty());
+    }
+
+    #[test]
+    fn core_facts_find_a_nullable_repeat_through_nonterminals() {
+        let rules = quote! {
+            pub Items -> () { Empty* => (), }
+            Empty -> () { Optional => (), }
+            Optional -> () { 'a'? => (), }
+        };
+        let error = grammar(quote! { #[allow(unused_rule)] }, rules)
+            .compile()
+            .err()
+            .expect("the repeat can stall at EOF");
+        assert!(error.to_string().contains("without consuming tokens"));
+    }
+
+    #[test]
+    fn named_lint_overrides_apply_to_modules_and_rules() {
+        let rules = quote! {
+            pub Entry -> () { unused:@'x' => (), }
+            #[allow(unused_rule)]
+            Private -> () { 'b' => (), }
+        };
+        let error = grammar(
+            quote! { #[deny(unused_capture, unused_rule)] },
+            rules.clone(),
+        )
+        .compile()
+        .err()
+        .expect("the unused capture is a denied lint");
+        assert!(error.to_string().contains("capture `unused` is unused"));
+        assert!(!error
+            .to_string()
+            .contains("is unreachable from a public parser"));
+
+        let result = grammar(
+            quote! { #[allow(unused_capture, unused_rule, dead_code)] },
+            rules,
+        )
+        .compile()
+        .expect("the overrides suppress both lints");
+        assert!(result.lint_warnings.is_empty());
+        assert_eq!(result.attrs.len(), 1, "the Rust lint is retained");
     }
 
     #[test]

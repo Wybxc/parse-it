@@ -47,6 +47,13 @@ impl CaptureShape {
         }
     }
 
+    pub(super) fn names(&self) -> impl Iterator<Item = syn::Ident> + '_ {
+        self.slots
+            .iter()
+            .flatten()
+            .flat_map(|pattern| bindings_of(pattern))
+    }
+
     pub(super) fn needed_by(&self, references: &References) -> bool {
         self.slots.iter().flatten().any(|pattern| {
             bindings_of(pattern)

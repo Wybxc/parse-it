@@ -193,3 +193,22 @@ passing the declared capabilities in context, construction state,
 recognition state order. Successful complete parses commit the selected
 effects. Failed complete parses roll them back. Checking preserves changes
 needed during recognition and rolls back its session when it finishes.
+
+## Static analysis and automatic optimization
+
+The compiler computes rule facts for productivity, zero-width matches and
+opaque operations. It rejects unbounded repetition when it can prove the
+operand succeeds at end of input without consuming a token. Unknown cases
+keep the runtime progress check. Finite repetition permits empty matches.
+
+Alternatives with distinct required literal heads can dispatch directly on
+the first token. The generated recognizer preserves the grammar's choice
+order, cuts and expected tokens. Repeated calls without opaque effects can
+reuse a strict mismatch at the same input position and rule depth. Failure
+tables never hold output values. Set `#[parse_it(optimize = false)]` to
+disable these two automatic optimizations.
+
+The grammar lints `shadowed_alternative`, `unused_rule`, and `unused_capture`
+can be configured with `#[allow(...)]`, `#[warn(...)]`, or `#[deny(...)]` on
+the module or rule. An unused private rule is diagnosed when the module
+defines public entries and none can reach that rule.

@@ -16,6 +16,7 @@ use super::{
         Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, Node, Rule, RuleId,
         Terminal,
     },
+    summary::Analysis,
 };
 
 struct Builder {
@@ -148,8 +149,30 @@ impl ParserMod {
         }
 
         // These diagnostics retain the source-level ordering of the authored grammar.
-        let lint_warnings = self.lint_alternatives()?;
-        let recursion = self.left_recursive_rules()?;
+        let lint_warnings = self.lint_grammar(&rules)?;
+        let analysis = Analysis::new(&rules, &self.externals);
+        let recursion = self.left_recursive_rules(&analysis)?;
+        analysis
+            .check_repetitions()
+            .map_err(syn::Error::into_compile_error)?;
+        let auto_memo = self.config.optimize && !self.config.debug && !environment.transactional();
+        let memo_policies = self
+            .parsers
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                let id = RuleId(index);
+                let eligible = auto_memo
+                    && !recursion.recursive.contains(&id)
+                    && analysis.call_count(id) > 1
+                    && rule.parameters.is_empty();
+                let effects = analysis.effects(id);
+                (
+                    eligible && !effects.opaque_emit,
+                    eligible && !effects.opaque_check,
+                )
+            })
+            .collect::<Vec<_>>();
         let mut membership = vec![None; rules.len()];
         for (group, members) in recursion.groups.iter().enumerate() {
             for (index, rule) in members.iter().enumerate() {
@@ -182,6 +205,7 @@ impl ParserMod {
                     left_recursive,
                     recursion_group,
                     iterative_prefix,
+                    memo_failures: memo_policies[id.0],
                     name: rule.name,
                     body,
                     recovery: rule.recovery,
@@ -216,6 +240,7 @@ impl ParserMod {
             externals: self.externals,
             lint_warnings,
             debug: self.config.debug,
+            optimize: self.config.optimize,
             environment,
         })
     }

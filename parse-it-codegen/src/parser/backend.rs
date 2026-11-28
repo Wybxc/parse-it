@@ -7,11 +7,13 @@ use crate::syntax::{Recovery, RepairStrategy};
 use super::{
     capture::{generated, materialize, References},
     core::{Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId, Terminal},
+    summary::disjoint_literal_heads,
 };
 
 struct Context {
     crate_name: TokenStream,
     debug: bool,
+    optimize: bool,
     memo_type: Ident,
     memos: Ident,
     externals: Vec<crate::syntax::External>,
@@ -83,6 +85,7 @@ impl Grammar {
         let context = Context {
             crate_name: self.crate_name,
             debug: self.debug,
+            optimize: self.optimize && !self.environment.transactional(),
             memo_type: generated("__ParseItMemos"),
             memos: generated("__parse_it_memos"),
             externals: self.externals,
@@ -91,21 +94,24 @@ impl Grammar {
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
-        let fields = self
-            .rules
-            .iter()
-            .filter(|rule| rule.left_recursive && rule.iterative_prefix == 0)
-            .map(|rule| {
-                let emit = memo_field(rule.id, false);
-                let check = memo_field(rule.id, true);
+        let fields = self.rules.iter().map(|rule| {
+            let emit = memo_field(rule.id, false);
+            let check = memo_field(rule.id, true);
+            if rule.left_recursive && rule.iterative_prefix == 0 {
                 let output = &rule.output;
                 let table = if rule.recursion_group.is_some() {
                     quote!(GroupMemo)
                 } else {
                     quote!(ParserMemo)
                 };
-                quote! { #emit: #runtime::memo::#table<#output>, #check: #runtime::memo::#table<()> }
-            });
+                quote! { #emit: #runtime::memo::#table<#output>, #check: #runtime::memo::#table<()>, }
+            } else {
+                let (emit_cache, check_cache) = rule.memo_failures;
+                let emit = emit_cache.then(|| quote!(#emit: #runtime::memo::FailureMemo,));
+                let check = check_cache.then(|| quote!(#check: #runtime::memo::FailureMemo,));
+                quote!(#emit #check)
+            }
+        });
         let groups = (0..context.recursion_groups.len()).map(|group| {
             let emit = group_field(group, false);
             let check = group_field(group, true);
@@ -127,7 +133,7 @@ impl Grammar {
                 #[derive(Default)]
                 struct #memo_type<'src> {
                     source: ::std::marker::PhantomData<&'src str>,
-                    #(#fields,)*
+                    #(#fields)*
                     #(#groups,)*
                 }
                 #(#rules)*
@@ -479,6 +485,17 @@ impl Rule {
         } else {
             quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
         };
+        let memo_failures = if checking {
+            self.memo_failures.1
+        } else {
+            self.memo_failures.0
+        };
+        let parse = if memo_failures {
+            let table = memo_field(self.id, checking);
+            quote!(#memos.#table.parse(#state, |#state| #parse))
+        } else {
+            parse
+        };
         let parse = if let Some(label) = &self.label {
             let start = generated("__parse_it_rule_start");
             quote! {{
@@ -587,11 +604,28 @@ impl Emitter<'_> {
             Kind::Sequence(parts) => self.sequence(parts, state, span),
             Kind::Choice { id, branches } => {
                 let fork = self.local("fork");
-                let branches = branches
+                let heads = if self.context.optimize && branches.len() > 1 {
+                    disjoint_literal_heads(branches)
+                } else {
+                    None
+                };
+                let alternatives = branches
                     .iter()
                     .map(|branch| self.node(branch, &fork, true))
                     .collect::<Vec<_>>();
-                emit_choice(state, &fork, *id, &branches, strict_first)
+                if let Some(heads) = heads {
+                    emit_dispatch(
+                        state,
+                        &fork,
+                        *id,
+                        &alternatives,
+                        &heads,
+                        strict_first,
+                        runtime,
+                    )
+                } else {
+                    emit_choice(state, &fork, *id, &alternatives, strict_first)
+                }
             }
             Kind::Repeat { body, bounds } => {
                 let fork = self.local("repeat");
@@ -948,6 +982,47 @@ fn emit_choice(
             #(#indices => #branches,)*
             _ => ::std::unreachable!(),
         })
+    }
+}
+
+fn emit_dispatch(
+    state: &Ident,
+    fork: &Ident,
+    boundary: u32,
+    branches: &[TokenStream],
+    heads: &[&Terminal],
+    strict_first: bool,
+    runtime: &TokenStream,
+) -> TokenStream {
+    let mut patterns = Vec::with_capacity(heads.len());
+    let mut expectations = Vec::with_capacity(heads.len());
+    for head in heads {
+        match head {
+            Terminal::Character(ch) => {
+                patterns.push(syn::LitStr::new(&ch.value().to_string(), ch.span()));
+                expectations.push(quote!(#runtime::parser::LiteralHead::Character(#ch)));
+            }
+            Terminal::Literal(text) => {
+                patterns.push(text.clone());
+                expectations.push(quote!(#runtime::parser::LiteralHead::Literal(#text)));
+            }
+            _ => unreachable!("only literal heads are dispatched"),
+        }
+    }
+    let index = generated("__parse_it_choice_index");
+    let indices = 0..branches.len();
+    let targets = indices.clone();
+    quote! {
+        #state.choose_literal(#boundary, &[#(#expectations),*], #strict_first,
+            |lexeme| match lexeme {
+                #(#patterns => Some(#targets),)*
+                _ => None,
+            },
+            |#fork, #index| match #index {
+                #(#indices => #branches,)*
+                _ => ::std::unreachable!(),
+            }
+        )
     }
 }
 
