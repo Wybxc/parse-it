@@ -10,7 +10,7 @@ parse_it! {
         }
 
         pub Word -> String {
-            r"[a-z]+" => format!("{}", self::decorate(self)),
+            r"[a-z]+" => format!("[{}]", self::decorate(self)),
         }
     }
 
@@ -54,7 +54,7 @@ fn capture_self_preserves_rust_paths_receivers_and_opaque_macro_tokens() {
     let mut lexer = lex::Word::new();
     assert_eq!(
         lexer.try_next(&mut LexerState::new("words")).unwrap(),
-        Some("WORDS".into())
+        Some("[WORDS]".into())
     );
     assert_eq!(grammar::Word::default().parse("a").unwrap(), "A literal");
     assert_eq!(grammar::Formatting::default().parse("2a").unwrap(), "{ a}");
