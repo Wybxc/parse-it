@@ -191,8 +191,9 @@ impl ParserImpl {
                     state: &mut #crate_name::ParserState<'a, Lexer>
                 ) -> Result<#ret_ty, ::parse_it::Error> {
                     #depends_def
-                    let result = self.parse_memo(state, #depends_use);
-                    result
+                    // The entry rule needs a fresh memo for each parse.
+                    let parser = <Self as ::std::default::Default>::default();
+                    parser.parse_memo(state, #depends_use)
                 }
             }
         })
