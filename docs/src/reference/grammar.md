@@ -69,7 +69,23 @@ a terminal and cannot call the current rule directly. The compiler keeps
 suffix choices in source order and moves the accumulator into an action
 only after matching its entire suffix. This preserves recognition and
 semantic values for ordinary actions whose results depend on their inputs.
-More general recursive shapes still use typed seed growth.
+General direct and mutual left recursion use typed seed growth. The compiler
+groups rules that can call each other before consuming a token. At each entry
+position the group reevaluates requested members in declaration order. The
+first success creates a seed, including a zero-width success. Later successes
+replace it only after consuming strictly more tokens. Equal-width results
+retain the earlier value. A committed or fatal failure ends growth for that
+member. Intermediate seeds are confined to the active group invocation, and
+only its final entry result is memoized. Cycles through lookahead are rejected.
+
+Seed-growing actions and external parsers can run multiple times. Use
+side-effect-free code and cloneable output for these rules. The compiler
+rejects seed-growing rules with mutable parser environments. For grammars
+combining left and right recursion, test the intended associativity or
+separate the precedence levels into rules. The bounded growth approach draws
+on [Warth et al.](https://tinlizzie.org/~awarth/papers/pepm08.pdf),
+[Medeiros et al.](https://arxiv.org/abs/1207.0443), and
+[Tratt's analysis](https://tratt.net/laurie/research/pubs/html/tratt__direct_left_recursive_parsing_expression_grammars/).
 
 ## Explicit recovery
 

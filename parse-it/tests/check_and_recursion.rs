@@ -88,3 +88,76 @@ fn check_skips_ordinary_construction_and_preserves_recognition() {
     assert!(parser.check("25").is_ok());
     assert_eq!(parser.check("256").unwrap_err().kind(), ErrorKind::Semantic);
 }
+
+parse_it! {
+    #[parser]
+    mod mutual {
+        type Lexer = parse_it::CharLexer;
+
+        pub A -> String {
+            b:B 'a' => b + "a",
+            'x' => "x".into(),
+        }
+        pub B -> String {
+            a:A 'b' => a + "b",
+            'y' => "y".into(),
+        }
+
+        pub Three -> usize {
+            n:Two 'a' => n + 1,
+        }
+        Two -> usize {
+            n:One 'b' => n + 1,
+        }
+        One -> usize {
+            n:Three 'c' => n + 1,
+            empty => 0,
+        }
+
+        pub Focus -> () {
+            &'z' Other 'z' => (),
+            'x' => (),
+        }
+        pub Other -> () {
+            Focus 'a' => (),
+            'x' =>? Err::<(), _>("unwanted semantic action"),
+        }
+
+        pub Committed -> () {
+            Partner '+' ^ 'n' => (),
+            'n' => (),
+        }
+        Partner -> () {
+            Committed '-' 'n' => (),
+            'b' => (),
+        }
+    }
+}
+
+#[test]
+fn mutual_recursion_grows_only_demanded_seeds_and_keeps_heads_independent() {
+    let a = mutual::A::default();
+    let b = mutual::B::default();
+    assert_eq!(a.parse("xbaba").unwrap(), "xbaba");
+    assert_eq!(a.parse("yaba").unwrap(), "yaba");
+    assert_eq!(b.parse("xbab").unwrap(), "xbab");
+    assert_eq!(b.parse("yab").unwrap(), "yab");
+    for source in ["", "x", "y", "ya", "xbab", "xbababa", "yay"] {
+        assert_eq!(a.check(source).is_ok(), a.parse(source).is_ok());
+        assert_eq!(b.check(source).is_ok(), b.parse(source).is_ok());
+    }
+    let partial = a.parse("xab").unwrap_err();
+    assert_eq!(partial.span.start, 1);
+
+    assert_eq!(mutual::Three::default().parse("bacba").unwrap(), 5);
+    mutual::Three::default().check("ba").unwrap();
+    mutual::Focus::default().parse("x").unwrap();
+    assert_eq!(
+        mutual::Other::default().parse("x").unwrap_err().kind(),
+        ErrorKind::Semantic
+    );
+
+    let failure = mutual::Committed::default().parse("b+").unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(failure.span.start, 2);
+}

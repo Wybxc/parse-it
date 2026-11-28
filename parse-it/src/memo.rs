@@ -1,5 +1,9 @@
 //! Memoization for recursive grammar rules.
 
+mod group;
+
+pub use self::group::{GroupMemo, RecursionGroup};
+
 use std::{cell::RefCell, hash::Hash};
 
 use rustc_hash::FxHashMap;

@@ -132,9 +132,9 @@ repairs already committed to the parse state. `output` is then `None`.
 
 Parse It reports duplicate definitions, missing parser references, rules
 without a base case, invalid repetitions, and unsupported left recursion at
-compile time. Direct left recursion is supported, including calls after nullable
-prefixes. Indirect left recursion and left recursion through lookahead report
-a grammar error.
+compile time. Direct and mutual left recursion are supported, including calls
+after nullable prefixes. Left-recursive cycles through lookahead report a
+grammar error.
 
 Provably shadowed alternatives produce a warning by default. Set
 `#[parse_it(lints = "deny")]` on the parser module to reject them, or

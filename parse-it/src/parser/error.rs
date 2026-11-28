@@ -199,7 +199,7 @@ impl Error {
         self
     }
 
-    pub(super) fn merge(mut self, mut other: Self) -> Self {
+    pub(crate) fn merge(mut self, mut other: Self) -> Self {
         let recovery_available = self.recovery_available || other.recovery_available;
         self.recovery_available = recovery_available;
         other.recovery_available = recovery_available;

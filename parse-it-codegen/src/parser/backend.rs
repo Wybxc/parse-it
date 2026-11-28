@@ -14,6 +14,7 @@ struct Context {
     memos: Ident,
     externals: Vec<crate::syntax::External>,
     environment: EnvironmentSpec,
+    recursion_groups: Vec<Vec<RuleId>>,
 }
 
 impl Context {
@@ -84,6 +85,7 @@ impl Grammar {
             memos: generated("__parse_it_memos"),
             externals: self.externals,
             environment: self.environment,
+            recursion_groups: self.recursion_groups,
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
@@ -95,8 +97,18 @@ impl Grammar {
                 let emit = memo_field(rule.id, false);
                 let check = memo_field(rule.id, true);
                 let output = &rule.output;
-                quote! { #emit: #runtime::memo::ParserMemo<#output>, #check: #runtime::memo::ParserMemo<()> }
+                let table = if rule.recursion_group.is_some() {
+                    quote!(GroupMemo)
+                } else {
+                    quote!(ParserMemo)
+                };
+                quote! { #emit: #runtime::memo::#table<#output>, #check: #runtime::memo::#table<()> }
             });
+        let groups = (0..context.recursion_groups.len()).map(|group| {
+            let emit = group_field(group, false);
+            let check = group_field(group, true);
+            quote! { #emit: #runtime::memo::RecursionGroup, #check: #runtime::memo::RecursionGroup }
+        });
         let environment = context.environment_declaration();
         let attrs = self.attrs;
         let module = self.mod_name;
@@ -114,6 +126,7 @@ impl Grammar {
                 struct #memo_type<'src> {
                     source: ::std::marker::PhantomData<&'src str>,
                     #(#fields,)*
+                    #(#groups,)*
                 }
                 #(#rules)*
             }
@@ -131,6 +144,27 @@ fn rule_function(id: RuleId, checking: bool) -> Ident {
     let id = id.0;
     let mode = if checking { "check" } else { "parse" };
     format_ident!("__parse_it_{}_rule_{}", mode, id, span = Span::mixed_site())
+}
+
+fn group_field(group: usize, checking: bool) -> Ident {
+    let mode = if checking { "check" } else { "parse" };
+    format_ident!(
+        "__parse_it_{}_group_{}",
+        mode,
+        group,
+        span = Span::mixed_site()
+    )
+}
+
+fn candidate_function(id: RuleId, checking: bool) -> Ident {
+    let id = id.0;
+    let mode = if checking { "check" } else { "parse" };
+    format_ident!(
+        "__parse_it_{}_candidate_{}",
+        mode,
+        id,
+        span = Span::mixed_site()
+    )
 }
 
 impl Rule {
@@ -383,7 +417,54 @@ impl Rule {
             }
             None => quote!(|_, error| Err(error)),
         };
-        let parse = if self.left_recursive && self.iterative_prefix == 0 {
+        let mut candidate_declaration = TokenStream::new();
+        let parse = if let Some((group, member)) = self.recursion_group {
+            let candidate = candidate_function(self.id, checking);
+            candidate_declaration = quote! {
+                fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                    -> Result<#output, #runtime::Failure>
+                {
+                    #parser
+                }
+            };
+            let group_field = group_field(group, checking);
+            let table = memo_field(self.id, checking);
+            let members = &context.recursion_groups[group];
+            let len = members.len();
+            let growth = generated("__parse_it_growth");
+            let additions = members.iter().enumerate().map(|(index, &id)| {
+                let table = memo_field(id, checking);
+                let candidate = candidate_function(id, checking);
+                quote! {
+                    if #growth.needs(#index) {
+                        advanced |= #memos.#table.grow(#state, #growth, |fork| #candidate(fork, #memos));
+                    }
+                }
+            });
+            let tables = members.iter().map(|&id| memo_field(id, checking));
+            let driver = quote! {
+                #memos.#group_field.parse(
+                    #state, #member, #len, &#memos.#table,
+                    |#state, #growth| {
+                        let mut advanced = false;
+                        #(#additions)*
+                        advanced
+                    },
+                    |#growth| { #(#memos.#tables.clear(#growth);)* },
+                )
+            };
+            if recovery_point {
+                quote! {
+                    if #memos.#group_field.is_active(#state) {
+                        #driver
+                    } else {
+                        #state.rule(true, |#state| #driver, #recover)
+                    }
+                }
+            } else {
+                driver
+            }
+        } else if self.left_recursive && self.iterative_prefix == 0 {
             let field = memo_field(self.id, checking);
             quote! { #memos.#field.parse(#state, #recovery_point, |#state| #parser, #recover) }
         } else {
@@ -398,6 +479,7 @@ impl Rule {
             TokenStream::new()
         };
         quote! {
+            #candidate_declaration
             fn #method<#lifetimes>(
                 #state: &mut #state_type,
                 #memos: &#memo_type<'src>,

@@ -149,12 +149,16 @@ impl ParserMod {
 
         // These diagnostics retain the source-level ordering of the authored grammar.
         let lint_warnings = self.lint_alternatives()?;
-        let left_recursive = self.left_recursive_rules()?;
-        if let Some(rule) = self
-            .parsers
-            .iter()
-            .find(|rule| !rule.parameters.is_empty() && left_recursive.contains(&rule.name))
-        {
+        let recursion = self.left_recursive_rules()?;
+        let mut membership = vec![None; rules.len()];
+        for (group, members) in recursion.groups.iter().enumerate() {
+            for (index, rule) in members.iter().enumerate() {
+                membership[rule.0] = Some((group, index));
+            }
+        }
+        if let Some(rule) = self.parsers.iter().find(|rule| {
+            !rule.parameters.is_empty() && recursion.recursive.contains(&builder.names[&rule.name])
+        }) {
             return Err(syn::Error::new(rule.name.span(),
                 "left recursion in a rule with value parameters requires a parameter-aware memo policy",
             ).into_compile_error());
@@ -166,8 +170,9 @@ impl ParserMod {
             .zip(rules)
             .map(|(rule, body)| {
                 let id = builder.names[&rule.name];
-                let left_recursive = left_recursive.contains(&rule.name);
-                let iterative_prefix = if left_recursive {
+                let left_recursive = recursion.recursive.contains(&id);
+                let recursion_group = membership[id.0];
+                let iterative_prefix = if left_recursive && recursion_group.is_none() {
                     body.iterative_prefix(id)
                 } else {
                     0
@@ -175,6 +180,7 @@ impl ParserMod {
                 Rule {
                     id,
                     left_recursive,
+                    recursion_group,
                     iterative_prefix,
                     name: rule.name,
                     body,
@@ -205,6 +211,7 @@ impl ParserMod {
             mod_name: self.mod_name,
             items: self.items,
             rules,
+            recursion_groups: recursion.groups,
             externals: self.externals,
             lint_warnings,
             debug: self.config.debug,

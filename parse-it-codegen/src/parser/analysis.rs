@@ -6,15 +6,20 @@ use crate::{
     syntax::{Atom, Library, LintLevel, Parser, ParserMod, Production},
 };
 
-use super::frontend::literal_bound;
+use super::{core::RuleId, frontend::literal_bound};
 
 struct LeftCall {
     name: syn::Ident,
     in_lookahead: bool,
 }
 
+pub(super) struct RecursionAnalysis {
+    pub(super) recursive: HashSet<RuleId>,
+    pub(super) groups: Vec<Vec<RuleId>>,
+}
+
 impl ParserMod {
-    pub(super) fn left_recursive_rules(&self) -> Result<HashSet<syn::Ident>, TokenStream> {
+    pub(super) fn left_recursive_rules(&self) -> Result<RecursionAnalysis, TokenStream> {
         let productive = fixed_point(
             &self.parsers,
             self.externals
@@ -32,38 +37,58 @@ impl ParserMod {
                 .collect(),
             Production::can_match_empty,
         );
-        let mut direct = HashSet::default();
-        let mut graph = HashMap::default();
+        let names: HashMap<_, _> = self
+            .parsers
+            .iter()
+            .enumerate()
+            .map(|(index, parser)| (&parser.name, RuleId(index)))
+            .collect();
+        let graph: Vec<Vec<_>> =
+            self.parsers
+                .iter()
+                .map(|parser| {
+                    let mut calls = Vec::new();
+                    collect_left_calls(
+                        parser.rules.iter().map(|rule| {
+                            (&rule.production, rule.predicate.is_none() && !rule.fallible)
+                        }),
+                        &nullable,
+                        false,
+                        &mut calls,
+                    );
+                    calls
+                        .into_iter()
+                        .filter_map(|call| names.get(&call.name).map(|&target| (target, call)))
+                        .collect()
+                })
+                .collect();
 
-        for parser in &self.parsers {
-            let mut calls = Vec::new();
-            collect_left_calls(
-                parser
-                    .rules
-                    .iter()
-                    .map(|rule| (&rule.production, rule.predicate.is_none() && !rule.fallible)),
-                &nullable,
-                false,
-                &mut calls,
-            );
-            for call in calls.iter().filter(|call| call.name == parser.name) {
-                if call.in_lookahead {
-                    return Err(syn::Error::new(
-                        call.name.span(),
-                        "left recursion through lookahead is not supported",
-                    )
-                    .to_compile_error());
-                }
-                direct.insert(parser.name.clone());
+        let mut recursive = HashSet::default();
+        let mut groups = Vec::new();
+        let mut owners = vec![0; graph.len()];
+        let components = Components::of(&graph);
+        for (index, component) in components.iter().enumerate() {
+            for &member in component {
+                owners[member.0] = index;
             }
-            graph.insert(parser.name.clone(), calls);
         }
-
-        let mut path = Vec::new();
-        let mut visited = HashSet::default();
-        for parser in &self.parsers {
-            if let Some(error) = indirect_cycle(&parser.name, &graph, &mut path, &mut visited) {
-                return Err(error.to_compile_error());
+        for component in components {
+            for &member in &component {
+                for (target, call) in &graph[member.0] {
+                    if owners[member.0] == owners[target.0] {
+                        if call.in_lookahead {
+                            return Err(syn::Error::new(
+                                call.name.span(),
+                                "left recursion through lookahead is not supported",
+                            )
+                            .to_compile_error());
+                        }
+                        recursive.insert(member);
+                    }
+                }
+            }
+            if component.len() > 1 {
+                groups.push(component);
             }
         }
 
@@ -79,7 +104,7 @@ impl ParserMod {
             .to_compile_error());
         }
 
-        Ok(direct)
+        Ok(RecursionAnalysis { recursive, groups })
     }
 
     pub(super) fn lint_alternatives(&self) -> Result<TokenStream, TokenStream> {
@@ -142,39 +167,72 @@ fn fixed_point(
     }
 }
 
-fn indirect_cycle<'a>(
-    name: &'a syn::Ident,
-    graph: &'a HashMap<syn::Ident, Vec<LeftCall>>,
-    path: &mut Vec<&'a syn::Ident>,
-    visited: &mut HashSet<&'a syn::Ident>,
-) -> Option<syn::Error> {
-    if !visited.insert(name) {
-        return None;
+struct Components<'a> {
+    graph: &'a [Vec<(RuleId, LeftCall)>],
+    positions: Vec<Option<usize>>,
+    low: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<RuleId>,
+    next: usize,
+    groups: Vec<Vec<RuleId>>,
+}
+
+impl<'a> Components<'a> {
+    fn of(graph: &'a [Vec<(RuleId, LeftCall)>]) -> Vec<Vec<RuleId>> {
+        let mut search = Self {
+            graph,
+            positions: vec![None; graph.len()],
+            low: vec![0; graph.len()],
+            on_stack: vec![false; graph.len()],
+            stack: Vec::new(),
+            next: 0,
+            groups: Vec::new(),
+        };
+        for id in 0..graph.len() {
+            if search.positions[id].is_none() {
+                search.visit(RuleId(id));
+            }
+        }
+        search.groups
     }
-    path.push(name);
-    for call in graph.get(name).into_iter().flatten() {
-        if &call.name == name {
-            continue;
+
+    fn visit(&mut self, rule: RuleId) {
+        let index = rule.0;
+        let position = self.next;
+        self.next += 1;
+        self.positions[index] = Some(position);
+        self.low[index] = position;
+        self.on_stack[index] = true;
+        self.stack.push(rule);
+
+        for &(target, _) in &self.graph[index] {
+            if let Some(position) = self.positions[target.0] {
+                if self.on_stack[target.0] {
+                    self.low[index] = self.low[index].min(position);
+                }
+            } else {
+                self.visit(target);
+                self.low[index] = self.low[index].min(self.low[target.0]);
+            }
         }
-        if let Some(start) = path.iter().position(|entry| *entry == &call.name) {
-            let cycle = path[start..]
-                .iter()
-                .copied()
-                .chain(std::iter::once(&call.name))
-                .map(syn::Ident::to_string)
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            return Some(syn::Error::new(
-                call.name.span(),
-                format!("indirect left recursion is not supported ({cycle})"),
-            ));
-        }
-        if let Some(error) = indirect_cycle(&call.name, graph, path, visited) {
-            return Some(error);
+
+        if self.low[index] == position {
+            let mut group = Vec::new();
+            loop {
+                let member = self
+                    .stack
+                    .pop()
+                    .expect("component root remains on the stack");
+                self.on_stack[member.0] = false;
+                group.push(member);
+                if member == rule {
+                    break;
+                }
+            }
+            group.sort_unstable_by_key(|member| member.0);
+            self.groups.push(group);
         }
     }
-    path.pop();
-    None
 }
 
 fn collect_left_calls<'a>(
@@ -480,11 +538,11 @@ mod tests {
             ),
             (
                 quote! {
-                    A -> () { (Prefix B) 'a' => (), 'b' => (), }
+                    A -> () { (Prefix &B) 'a' => (), 'b' => (), }
                     B -> () { A 'b' => (), 'c' => (), }
                     Prefix -> () { ' '? => (), }
                 },
-                "A -> B -> A",
+                "left recursion through lookahead",
             ),
         ];
 
