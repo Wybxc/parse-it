@@ -5,8 +5,8 @@ use quote::{quote, quote_spanned};
 use syn::{spanned::Spanned, visit_mut::VisitMut};
 
 use crate::{
-    hash::{HashMap, HashSet, OrderedMap, OrderedSet},
-    parser::middle::{Capture, MemoKind, Middle, ParserImpl, ParserRef, Parsing},
+    hash::{HashMap, HashSet, OrderedMap},
+    parser::middle::{Capture, Middle, ParserImpl, ParserRef, Parsing},
     syntax::{Atom, Parser, ParserMod, Part, Production, Rule},
     utils::RewriteSelfVisitor,
 };
@@ -14,7 +14,6 @@ use crate::{
 #[derive(Default)]
 struct Context {
     pub parse_macros: Rc<Vec<syn::Path>>,
-    pub left_calls: HashMap<syn::Ident, HashSet<syn::Ident>>,
     pub left_recursion: HashSet<syn::Ident>,
     pub direct_depends: HashMap<syn::Ident, OrderedMap<syn::Ident, ParserRef>>,
     pub depends: HashMap<syn::Ident, OrderedMap<syn::Ident, ParserRef>>,
@@ -28,7 +27,8 @@ impl ParserMod {
         };
 
         self.check_missing_items(&mut ctx)?;
-        self.analyze_left_recursion(&mut ctx);
+        let lint_warnings = self.lint_alternatives()?;
+        ctx.left_recursion = self.left_recursive_rules()?;
         self.analyze_depends(&mut ctx);
 
         let crate_name = match &self.config.crate_name {
@@ -48,17 +48,30 @@ impl ParserMod {
             mod_name: self.mod_name,
             items: self.items,
             parsers,
+            lint_warnings,
             debug: self.config.debug,
         };
         Ok(middle)
     }
 
     fn check_missing_items(&self, ctx: &mut Context) -> Result<(), TokenStream> {
-        let parsers = self
-            .parsers
-            .iter()
-            .map(|p| p.name.clone())
-            .collect::<HashSet<_>>();
+        let mut parsers = HashSet::default();
+        for parser in &self.parsers {
+            if !parsers.insert(parser.name.clone()) {
+                return Err(syn::Error::new(
+                    parser.name.span(),
+                    format!("duplicate parser `{}`", parser.name),
+                )
+                .to_compile_error());
+            }
+            if parser.rules.is_empty() {
+                return Err(syn::Error::new(
+                    parser.name.span(),
+                    "parser must have at least one rule",
+                )
+                .to_compile_error());
+            }
+        }
         for parser in &self.parsers {
             for depend in parser.analyze_direct_depends(ctx).keys() {
                 if !parsers.contains(depend) {
@@ -68,32 +81,6 @@ impl ParserMod {
             }
         }
         Ok(())
-    }
-
-    fn analyze_left_recursion(&self, ctx: &mut Context) {
-        for parser in &self.parsers {
-            parser.analyze_left_calls(ctx);
-        }
-
-        // left recursion is a FVS in the left_calls graph
-        for name in ctx.left_calls.keys() {
-            if ctx.left_recursion.contains(name) {
-                continue;
-            }
-            let mut stack = OrderedSet::default();
-            stack.insert(name);
-            while let Some(name) = stack.pop_back() {
-                for dep in &ctx.left_calls[name] {
-                    if ctx.left_recursion.contains(dep) {
-                        continue;
-                    }
-                    if !stack.insert(dep) || dep == name {
-                        ctx.left_recursion.insert(name.clone());
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     fn analyze_depends(&self, ctx: &mut Context) {
@@ -125,43 +112,22 @@ impl Parser {
             .iter()
             .map(|(p, i)| (i.clone(), p.clone()))
             .collect();
-        if self.rules.is_empty() {
-            return Err(
-                quote_spanned! { self.name.span() => compile_error!("parser must have at least one rule"); },
-            );
-        }
         let parser = Parsing::choice_nocap(
             self.rules.into_iter().map(|rule| rule.compile(ctx)),
             self.name.span(),
         )?;
 
-        let memo = if ctx.left_recursion.contains(&self.name) {
-            MemoKind::LeftRec
-        } else {
-            MemoKind::Memorize
-        };
-
+        let left_recursive = ctx.left_recursion.contains(&self.name);
         Ok(ParserImpl {
             name: self.name,
             curr,
             parser,
-            memo,
+            left_recursive,
+            recovery: self.recovery,
             vis: self.vis,
             ret_ty: self.ty,
             depends,
         })
-    }
-
-    fn analyze_left_calls<'a>(&self, ctx: &'a mut Context) -> &'a HashSet<syn::Ident> {
-        ctx.left_calls
-            .entry(self.name.clone())
-            .or_insert_with(move || {
-                let mut set = HashSet::default();
-                for rule in &self.rules {
-                    set.extend(rule.left_calls());
-                }
-                set
-            })
     }
 
     fn analyze_direct_depends<'a>(
@@ -203,15 +169,6 @@ impl Rule {
 
         Ok(parser.map(self.action))
     }
-
-    fn left_calls(&self) -> impl Iterator<Item = syn::Ident> + '_ {
-        self.production
-            .first_progress()
-            .filter_map(|part| match &part.part {
-                Atom::NonTerminal(p) => Some(p.clone()),
-                _ => None,
-            })
-    }
 }
 
 impl Production {
@@ -224,27 +181,6 @@ impl Production {
         Ok(result)
     }
 
-    /// Iterate over the parts that may "make first progress" when parsing.
-    fn first_progress(&self) -> impl Iterator<Item = &Part> {
-        let mut iter = self.parts();
-        let mut finished = false;
-        std::iter::from_fn(move || {
-            if finished {
-                return None;
-            }
-            for part in iter.by_ref() {
-                if part.part.must_progress() {
-                    finished = true;
-                    return Some(part);
-                } else if part.part.may_progress() {
-                    return Some(part);
-                }
-            }
-            finished = true;
-            None
-        })
-    }
-
     fn analyze_direct_depends(
         &self,
         depends: &mut OrderedMap<syn::Ident, ParserRef>,
@@ -255,17 +191,11 @@ impl Production {
         }
     }
 
-    /// Whether this production must make progress when parsing.
-    fn must_progress(&self) -> bool {
-        self.first_progress().any(|p| p.part.must_progress())
-    }
-
-    /// Whether this production may make progress when parsing.
     fn may_progress(&self) -> bool {
-        self.first_progress().any(|p| p.part.may_progress())
+        self.parts().any(|part| part.part.may_progress())
     }
 
-    fn is_infallible(&self) -> bool {
+    pub(super) fn is_infallible(&self) -> bool {
         self.parts().all(|part| part.part.is_infallible())
     }
 }
@@ -343,7 +273,7 @@ impl Atom {
         }
     }
 
-    fn first_token_span(&self) -> Span {
+    pub(super) fn first_token_span(&self) -> Span {
         match self {
             Atom::Terminal(lit) => lit.span(),
             Atom::PatTerminal(pat) => pat.span(),
@@ -380,24 +310,6 @@ impl Atom {
             | Atom::LookAhead(p)
             | Atom::LookAheadNot(p) => p.analyze_direct_depends(depends, curr),
             _ => {}
-        }
-    }
-
-    /// Whether this atom must make progress when parsing.
-    fn must_progress(&self) -> bool {
-        match self {
-            Atom::Terminal(_)
-            | Atom::PatTerminal(_)
-            | Atom::TypePterminal(_)
-            | Atom::NonTerminal(_) => true,
-            Atom::Repeat(_) | Atom::Optional(_) | Atom::LookAhead(_) | Atom::LookAheadNot(_) => {
-                false
-            }
-            Atom::Sub(p) => p.must_progress(),
-            Atom::Choice(first, rest) => {
-                first.must_progress() && rest.iter().all(|p| p.must_progress())
-            }
-            Atom::Repeat1(p) => p.must_progress(),
         }
     }
 

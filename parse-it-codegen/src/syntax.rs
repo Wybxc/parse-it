@@ -69,11 +69,20 @@ pub enum Mod {
     Lexer(LexerMod),
 }
 
+#[derive(Debug, Default)]
+pub enum LintLevel {
+    Allow,
+    #[default]
+    Warn,
+    Deny,
+}
+
 #[derive(Debug)]
 pub struct ParserConfig {
     pub crate_name: Option<syn::Path>,
     pub parse_macros: Rc<Vec<syn::Path>>,
     pub debug: bool,
+    pub lints: LintLevel,
 }
 
 impl Default for ParserConfig {
@@ -89,6 +98,7 @@ impl Default for ParserConfig {
                 syn::parse_quote! { dbg },
             ]),
             debug: false,
+            lints: LintLevel::default(),
         }
     }
 }
@@ -138,6 +148,19 @@ impl ParserMod {
                         let value = meta.value()?;
                         let value = value.parse::<syn::LitBool>()?;
                         config.debug = value.value;
+                    } else if meta.path.is_ident("lints") {
+                        let value = meta.value()?.parse::<syn::LitStr>()?;
+                        config.lints = match value.value().as_str() {
+                            "allow" => LintLevel::Allow,
+                            "warn" => LintLevel::Warn,
+                            "deny" => LintLevel::Deny,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "expected \"allow\", \"warn\", or \"deny\"",
+                                ))
+                            }
+                        };
                     } else {
                         Err(syn::Error::new_spanned(meta.path, "unknown attribute"))?
                     }
@@ -152,12 +175,14 @@ impl ParserMod {
         let mut items = vec![];
         while !content.is_empty() {
             let fork = content.fork();
-            if let Ok(parser) = fork.parse::<Parser>() {
-                content.advance_to(&fork);
-                parsers.push(parser);
+            if fork.call(Attribute::parse_outer).is_ok()
+                && fork.parse::<syn::Visibility>().is_ok()
+                && fork.parse::<syn::Ident>().is_ok()
+                && fork.peek(Token![->])
+            {
+                parsers.push(content.parse::<Parser>()?);
             } else {
-                let item = content.parse::<syn::Item>()?;
-                items.push(item);
+                items.push(content.parse::<syn::Item>()?);
             }
         }
         Ok(Self {
@@ -171,7 +196,7 @@ impl ParserMod {
 }
 
 /// ```text
-/// Parser ::= Vis Name '->' Type '{' Rule* '}'
+/// Parser ::= Recovery? Vis Name '->' Type '{' Rule* '}'
 /// ```
 #[derive(Debug)]
 pub struct Parser {
@@ -179,10 +204,24 @@ pub struct Parser {
     pub name: syn::Ident,
     pub ty: syn::Type,
     pub rules: Vec<Rule>,
+    pub recovery: Option<Recovery>,
 }
 
 impl syn::parse::Parse for Parser {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let mut recovery = None;
+        for attr in input.call(Attribute::parse_outer)? {
+            if !attr.path().is_ident("recover") {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "expected a recover attribute",
+                ));
+            }
+            if recovery.is_some() {
+                return Err(syn::Error::new_spanned(attr, "duplicate recover attribute"));
+            }
+            recovery = Some(Recovery::parse(attr)?);
+        }
         let vis = input.parse::<syn::Visibility>()?;
         let name = input.parse::<syn::Ident>()?;
         input.parse::<Token![->]>()?;
@@ -202,6 +241,75 @@ impl syn::parse::Parse for Parser {
             name,
             ty,
             rules,
+            recovery,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Recovery {
+    pub until: Vec<syn::LitStr>,
+    pub before: Vec<syn::LitStr>,
+    pub fallback: syn::Expr,
+}
+
+impl Recovery {
+    fn parse(attr: Attribute) -> syn::Result<Self> {
+        let mut until = None;
+        let mut before = None;
+        let mut fallback = None;
+        attr.parse_nested_meta(|meta| {
+            let target = if meta.path.is_ident("until") {
+                &mut until
+            } else if meta.path.is_ident("before") {
+                &mut before
+            } else if meta.path.is_ident("with") {
+                if fallback.is_some() {
+                    return Err(meta.error("duplicate fallback expression"));
+                }
+                fallback = Some(meta.value()?.parse()?);
+                return Ok(());
+            } else {
+                return Err(meta.error("expected until(...), before(...), or with = expression"));
+            };
+            if target.is_some() {
+                return Err(meta.error("duplicate synchronization list"));
+            }
+            let content;
+            syn::parenthesized!(content in meta.input);
+            let literals =
+                content.parse_terminated(|input| input.parse::<syn::Lit>(), Token![,])?;
+            if literals.is_empty() {
+                return Err(content.error("expected at least one synchronization token"));
+            }
+            let mut tokens = Vec::new();
+            for literal in literals {
+                let token = match literal {
+                    syn::Lit::Char(ch) => syn::LitStr::new(&ch.value().to_string(), ch.span()),
+                    syn::Lit::Str(text) if !text.value().is_empty() => text,
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            other,
+                            "expected a character or nonempty string literal",
+                        ))
+                    }
+                };
+                tokens.push(token);
+            }
+            *target = Some(tokens);
+            Ok(())
+        })?;
+        if until.is_none() && before.is_none() {
+            return Err(syn::Error::new_spanned(
+                &attr,
+                "expected until(...) or before(...)",
+            ));
+        }
+        Ok(Self {
+            until: until.unwrap_or_default(),
+            before: before.unwrap_or_default(),
+            fallback: fallback
+                .ok_or_else(|| syn::Error::new_spanned(&attr, "missing with = expression"))?,
         })
     }
 }

@@ -75,6 +75,9 @@ impl LexerImpl {
         let state_type = quote! { #crate_name::LexerState<'lex> };
         // A lex! sublexer must still fail if it runs out of input inside a token.
         let allow_eof = format_ident!("__allow_eof", span = Span::mixed_site());
+        let token_start = format_ident!("__token_start", span = Span::mixed_site());
+        let previous_offset = format_ident!("__previous_offset", span = Span::mixed_site());
+        let offset = format_ident!("__offset", span = Span::mixed_site());
         let (run_signature, eof_check, wrappers) = if inputs.is_empty() {
             (
                 quote! {
@@ -144,13 +147,21 @@ impl LexerImpl {
                 )]
                 #run_signature -> Result<Option<#ret_ty>, ()> {
                     Self::REGEX.with(|regex| {
+                        let mut #previous_offset = None;
                         'lex: loop {
+                            let #offset = #lexbuf.cursor().offset();
+                            if #previous_offset == Some(#offset) {
+                                return Err(());
+                            }
+                            #previous_offset = Some(#offset);
                             if let Some(pat) = #lexbuf.run(regex) {
+                                let #token_start = #lexbuf.span().start;
                                 let __self = #lexbuf.lexeme();
                                 let value = match pat.as_u32() as usize {
                                     #(#actions,)*
                                     _ => unreachable!(),
                                 };
+                                #lexbuf.finish_token(#token_start);
                                 return Ok(Some(value));
                             } else {
                                 #eof_check

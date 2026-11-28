@@ -20,6 +20,10 @@ parse_it! {
         pub EndMarker -> &'static str {
             r"$" => "end",
         }
+
+        pub NoProgress -> () {
+            r"" => continue,
+        }
     }
 }
 
@@ -65,4 +69,14 @@ fn fallible_lexing_preserves_matches_at_eof_and_the_default_adapter() {
     let mut state = LexerState::new("é");
     assert_eq!(lexer.try_next(&mut state).unwrap(), Some('é'));
     assert_eq!(lexer.try_next(&mut state).unwrap(), None);
+}
+
+#[test]
+fn a_zero_width_skip_reports_a_lexical_error_instead_of_looping() {
+    let lexer = lex::NoProgress::new();
+    let mut state = LexerState::new("é");
+    assert_eq!(
+        lexer.try_next(&mut state).unwrap_err().span,
+        Span { start: 0, end: 2 }
+    );
 }

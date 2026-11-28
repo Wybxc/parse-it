@@ -60,7 +60,7 @@ pub use parse_it_macros::parse_it;
 pub use crate::{
     lexer::{CharLexer, Cursor, LexError, LexerState},
     memo::{left_rec, memorize, Memo},
-    parser::{Error, ParserState},
+    parser::{Error, ErrorKind, Expected, ParseReport, ParserState},
 };
 
 /// A lexer.
@@ -111,6 +111,45 @@ pub trait ParseIt {
     fn parse(&self, input: &str) -> Result<Self::Output, Error> {
         let mut state = ParserState::new(input);
         self.parse_stream(&mut state)
+    }
+
+    /// Parse a complete token stream, accepting any trailing trivia skipped by the lexer.
+    fn parse_complete(&self, input: &str) -> Result<Self::Output, Error> {
+        let mut state = ParserState::new(input);
+        let output = self
+            .parse_stream(&mut state)
+            .map_err(|error| state.take_error(error))?;
+        state.require_end()?;
+        Ok(output)
+    }
+
+    /// Parse the complete input, enabling grammar recovery points after a strict failure.
+    ///
+    /// A successful repair contributes a diagnostic and a grammar-defined placeholder.
+    /// Semantic actions can run speculatively and may run again during recovery.
+    fn parse_recovering(&self, input: &str) -> ParseReport<Self::Output> {
+        if let Ok(output) = self.parse_complete(input) {
+            return ParseReport {
+                output: Some(output),
+                errors: Vec::new(),
+            };
+        }
+
+        let mut state = ParserState::new(input);
+        state.enable_recovery();
+        let result = self
+            .parse_stream(&mut state)
+            .map_err(|error| state.take_error(error))
+            .and_then(|output| state.require_end().map(|()| output));
+        let mut errors = state.take_effects().recovered;
+        let output = match result {
+            Ok(output) => Some(output),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        };
+        ParseReport { output, errors }
     }
 }
 

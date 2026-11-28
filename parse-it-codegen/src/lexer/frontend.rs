@@ -26,11 +26,13 @@ impl LexerMod {
             None => quote! { ::parse_it },
         };
 
-        let lexers = self
-            .lexers
-            .iter()
-            .map(|lexer| (lexer.name.clone(), lexer))
-            .collect::<HashMap<_, _>>();
+        let mut lexers = HashMap::default();
+        for lexer in &self.lexers {
+            if lexers.insert(lexer.name.clone(), lexer).is_some() {
+                let message = format!("duplicate lexer `{}`", lexer.name);
+                return Err(syn::Error::new(lexer.name.span(), message).to_compile_error());
+            }
+        }
         let lexers = self
             .lexers
             .iter()

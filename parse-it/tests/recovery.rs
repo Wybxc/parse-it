@@ -1,0 +1,141 @@
+use parse_it::{lexer::Span, parse_it, ErrorKind, ParseIt};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+
+        pub Block -> Vec<Option<char>> { '{' Statement* '}' => self, }
+
+        pub Statements -> Vec<Option<char>> { Statement* => self, }
+
+        pub Guarded -> Vec<Option<char>> {
+            Statement '!' => vec![],
+            !Statement Statement* => self,
+        }
+
+        pub Alternative -> &'static str {
+            Statement => "statement",
+            'x' ';' => "another alternative",
+        }
+
+        pub Single -> Option<char> { Statement => self, }
+
+        #[recover(until(';'), before('}'), with = None)]
+        Statement -> Option<char> {
+            c:@['a' | 'b'] ';' => Some(c),
+            '(' ';' 'a' ')' ';' => Some('a'),
+        }
+
+        pub Sum -> usize {
+            lhs:Sum '+' rhs:Operand => lhs + rhs,
+            Operand => self,
+        }
+
+        #[recover(until(';'), with = 0)]
+        Operand -> usize { '1' ';' => 1, }
+    }
+
+    #[lexer]
+    mod lex {
+        pub Tokens -> () {
+            r"\s+" => continue,
+            "a" => (),
+            ";" => (),
+            "end" => (),
+            r"$" => (),
+        }
+    }
+
+    #[parser]
+    mod tokens {
+        type Lexer = super::lex::Tokens;
+
+        pub Records -> Vec<bool> { Record* => self, }
+
+        #[recover(until(';', "end"), with = false)]
+        Record -> bool { 'a' ';' => true, }
+    }
+}
+
+#[test]
+fn recovery_keeps_later_statements_and_the_enclosing_delimiter() {
+    let parser = grammar::Block::default();
+    let input = "{a;x;b;y}";
+    assert!(parser.parse_complete(input).is_err());
+
+    let report = parser.parse_recovering(input);
+    assert_eq!(report.output, Some(vec![Some('a'), None, Some('b'), None]));
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.errors[0].found(input), Some("x"));
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 3, end: 5 }));
+    assert_eq!(report.errors[1].found(input), Some("y"));
+    assert_eq!(report.errors[1].skipped(), Some(Span { start: 7, end: 8 }));
+
+    let report = parser.parse_recovering("{}");
+    assert_eq!(report.output, Some(Vec::new()));
+    assert!(report.errors.is_empty());
+}
+
+#[test]
+fn recovery_uses_a_synchronizer_after_failure_and_can_finish_at_eof() {
+    let parser = grammar::Statements::default();
+    let report = parser.parse_recovering("(;x);b;");
+    assert_eq!(report.output, Some(vec![None, Some('b')]));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].span, Span { start: 2, end: 3 });
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 0, end: 5 }));
+
+    let report = parser.parse_recovering("a;b");
+    assert_eq!(report.output, Some(vec![Some('a'), None]));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 2, end: 3 }));
+}
+
+#[test]
+fn recovery_preserves_strict_alternatives_and_replays_only_committed_errors() {
+    let report = grammar::Alternative::default().parse_recovering("x;");
+    assert_eq!(report.output, Some("another alternative"));
+    assert!(report.errors.is_empty());
+
+    // The first branch recovers a statement, then fails on '!'. The second branch
+    // first probes in strict mode and then reuses the recovered memo entry.
+    let report = grammar::Guarded::default().parse_recovering("x;b;");
+    assert_eq!(report.output, Some(vec![None, Some('b')]));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 0, end: 2 }));
+}
+
+#[test]
+fn recovery_preserves_errors_already_committed_before_a_fatal_error() {
+    let report = grammar::Single::default().parse_recovering("x;?");
+    assert_eq!(report.output, None);
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 0, end: 2 }));
+    assert_eq!(report.errors[1].span, Span { start: 2, end: 3 });
+    assert_eq!(report.errors[1].skipped(), None);
+}
+
+#[test]
+fn recovery_is_kept_once_when_a_left_recursive_seed_grows() {
+    let report = grammar::Sum::default().parse_recovering("1;+x;+1;");
+    assert_eq!(report.output, Some(2));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 3, end: 5 }));
+}
+
+#[test]
+fn recovery_skips_unrecognized_characters_and_ignores_trailing_trivia() {
+    let input = "a;🙂enda; \n ";
+    let report = tokens::Records::default().parse_recovering(input);
+    assert_eq!(report.output, Some(vec![true, false, true]));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].kind(), ErrorKind::Lexical);
+    assert_eq!(report.errors[0].found(input), Some("🙂"));
+    assert_eq!(report.errors[0].skipped(), Some(Span { start: 2, end: 9 }));
+
+    let report = tokens::Records::default().parse_recovering(" \n ");
+    assert_eq!(report.output, Some(Vec::new()));
+    assert!(report.errors.is_empty());
+}

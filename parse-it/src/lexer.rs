@@ -55,7 +55,14 @@ pub struct Cursor {
     start: usize,
 }
 
-/// TODO
+impl Cursor {
+    /// The byte offset at which the next token can be read.
+    pub fn offset(self) -> usize {
+        self.cursor
+    }
+}
+
+/// The position and source of a lexer invocation.
 #[derive(Clone)]
 pub struct LexerState<'a> {
     start: usize,
@@ -133,6 +140,19 @@ impl<'a> LexerState<'a> {
         }
     }
 
+    pub(crate) fn bump(&mut self) -> Option<char> {
+        let ch = self.input[self.cursor..].chars().next()?;
+        self.start = self.cursor;
+        self.cursor += ch.len_utf8();
+        Some(ch)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_token(&mut self, start: usize) {
+        debug_assert!(start <= self.cursor && self.input.is_char_boundary(start));
+        self.start = start;
+    }
+
     /// Advance the lexer to the given cursor position.
     pub fn advance_to_cursor(&mut self, cursor: Cursor) {
         self.start = cursor.start;
@@ -152,16 +172,6 @@ impl LexIt for CharLexer {
     }
 
     fn next<'a>(&self, lexbuf: &mut LexerState<'a>) -> Option<Self::Token<'a>> {
-        thread_local! {
-            static REGEX: Regex = Regex::new(r".").unwrap();
-        }
-        REGEX.with(|regex| {
-            if lexbuf.run(regex).is_some() {
-                let lexeme = lexbuf.lexeme();
-                Some(lexeme.chars().next().unwrap())
-            } else {
-                None
-            }
-        })
+        lexbuf.bump()
     }
 }

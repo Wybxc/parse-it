@@ -4,7 +4,7 @@ use std::{cell::RefCell, fmt::Debug, hash::Hash};
 
 use rustc_hash::FxHashMap;
 
-use crate::{lexer::Cursor, Error, LexIt, ParserState};
+use crate::{lexer::Cursor, parser::ParseEffects, Error, LexIt, ParserState};
 
 /// Memorization for a parser.
 ///
@@ -38,6 +38,10 @@ impl<P: Clone + Eq + Hash, T: Clone> Memo<P, T> {
     /// Insert a memoized value.
     pub fn insert(&self, pos: P, value: (T, P)) {
         self.map.borrow_mut().insert(pos, value);
+    }
+
+    fn remove(&self, pos: &P) {
+        self.map.borrow_mut().remove(pos);
     }
 }
 
@@ -127,5 +131,103 @@ pub fn left_rec<L: LexIt + Clone, T: Clone>(
         }
         state.advance_to_cursor(last.1);
         last.0.ok_or_else(|| state.error())
+    }
+}
+
+/// Memoized parser results and their diagnostic effects.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ParserMemo<T: Clone> {
+    entries: Memo<(Cursor, bool), Option<Parsed<T>>>,
+}
+
+#[derive(Debug, Clone)]
+struct Parsed<T> {
+    value: T,
+    effects: ParseEffects,
+}
+
+impl<T: Clone> Default for ParserMemo<T> {
+    fn default() -> Self {
+        Self {
+            entries: Memo::default(),
+        }
+    }
+}
+
+impl<T: Clone> ParserMemo<T> {
+    #[doc(hidden)]
+    pub fn parse<L: LexIt + Clone>(
+        &self,
+        state: &mut ParserState<L>,
+        left_recursive: bool,
+        mut parser: impl FnMut(&mut ParserState<L>) -> Result<T, Error>,
+        recover: impl FnOnce(&mut ParserState<L>, Error) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // Lookahead probes in a recovery run must use strict memo entries.
+        let recovering = state.is_recovering();
+        let key = (state.cursor(), recovering);
+        if let Some((seed, (end, _))) = self.entries.get(&key) {
+            let parsed = seed.ok_or_else(|| state.error())?;
+            state.apply(end, parsed.effects);
+            return Ok(parsed.value);
+        }
+
+        self.entries.insert(key, (None, key));
+        let mut best = None;
+        let mut end = key.0;
+        let failure = loop {
+            let mut fork = state.fork();
+            let value = match parser(&mut fork) {
+                Ok(value) => value,
+                Err(error) => break Some(fork.take_error(error)),
+            };
+            if best.is_some() && fork.offset() <= end.offset() {
+                break fork.take_effects().farthest;
+            }
+            end = fork.cursor();
+            best = Some(Parsed {
+                value,
+                effects: fork.take_effects(),
+            });
+
+            if !left_recursive {
+                break None;
+            }
+            // Within the next attempt, a recursive call replays the current seed.
+            self.entries.insert(key, (best.clone(), (end, recovering)));
+        };
+
+        let parsed = if let Some(mut parsed) = best {
+            if let Some(error) = failure {
+                parsed.effects.note(error);
+            }
+            parsed
+        } else {
+            let error = failure.unwrap_or_else(|| state.error());
+            let mut fork = state.fork();
+            let recovered = if recovering {
+                recover(&mut fork, error)
+            } else {
+                Err(error)
+            };
+            let value = match recovered {
+                Ok(value) => value,
+                Err(error) => {
+                    self.entries.remove(&key);
+                    return Err(error);
+                }
+            };
+            end = fork.cursor();
+            Parsed {
+                value,
+                effects: fork.take_effects(),
+            }
+        };
+
+        self.entries
+            .insert(key, (Some(parsed.clone()), (end, recovering)));
+        state.apply(end, parsed.effects);
+        Ok(parsed.value)
     }
 }

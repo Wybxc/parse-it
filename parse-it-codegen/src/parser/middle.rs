@@ -3,7 +3,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{spanned::Spanned, visit::Visit};
 
-use crate::hash::OrderedMap;
+use crate::{hash::OrderedMap, syntax::Recovery};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Value {
@@ -310,73 +310,27 @@ pub enum ParseOp {
     /// }
     /// ```
     IgnoreThen { prev: Value, next: Box<Parsing> },
-    /// ```ignore
-    /// let fork = &mut {state}.fork();
-    /// let mut results = vec![];
-    /// while let Ok(value) = {parser/fork} {
-    ///     if fork.error().span.end <= {state}.error().span.end {
-    ///         break;
-    ///     }
-    ///     {state}.advance_to(fork);
-    ///     results.push(value);
-    /// }
-    /// if results.len() >= {at_least} {
-    ///     Ok(results)
-    /// } else {
-    ///     Err(state.error())
-    /// }
-    /// ```
+    /// Repeat while matches consume input.
     Repeat {
         parser: Box<Parsing>,
         at_least: usize,
     },
-    /// ```ignore
-    /// {parser}.ok()
-    /// ```
+    /// Match an expression if present.
     Optional { parser: Box<Parsing> },
-    /// ```ignore
-    /// let fork = &{state}.fork();
-    /// {parser/fork}.map(|_| ())
-    /// ```
+    /// Require an expression to match without consuming input.
     LookAhead { parser: Box<Parsing> },
-    /// ```ignore
-    /// let fork = &{state}.fork();
-    /// if let Ok(value) = {parser/fork} {
-    ///     Err(state.error())
-    /// } else {
-    ///     Ok(())
-    /// }
-    /// ```
+    /// Require an expression to fail without consuming input.
     LookAheadNot { parser: Box<Parsing> },
-    /// ```ignore
-    /// let mut fork = &{state}.fork();
-    /// if let Ok(value) = {parser[0]/fork} {
-    ///     {state}.advance_to(fork);
-    ///     Ok(value)
-    /// } else if let Ok(value) = {
-    ///     fork = &{state}.fork();
-    ///     {parser[1]/fork}
-    /// } {
-    ///     {state}.advance_to(fork);
-    ///     Ok(value)
-    /// } ... else {
-    ///     Err(state.error())
-    /// }
-    /// ```
+    /// Use the first successful alternative.
     Choice { parsers: Vec<Parsing> },
-}
-
-pub enum MemoKind {
-    None,
-    Memorize,
-    LeftRec,
 }
 
 pub struct ParserImpl {
     pub name: syn::Ident,
     pub curr: ParserRef,
     pub parser: Parsing,
-    pub memo: MemoKind,
+    pub left_recursive: bool,
+    pub recovery: Option<Recovery>,
     pub vis: syn::Visibility,
     pub ret_ty: syn::Type,
     pub depends: Vec<(ParserRef, syn::Ident)>,
@@ -409,5 +363,6 @@ pub struct Middle {
     pub mod_name: syn::Ident,
     pub items: Vec<syn::Item>,
     pub parsers: Vec<ParserImpl>,
+    pub lint_warnings: TokenStream,
     pub debug: bool,
 }
