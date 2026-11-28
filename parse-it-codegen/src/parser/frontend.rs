@@ -12,7 +12,10 @@ use crate::{
 
 use super::{
     capture::{bindings_of, CaptureShape, References},
-    core::{Bounds, Construction, ExternalId, Grammar, Kind, Node, Rule, RuleId, Terminal},
+    core::{
+        Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, Node, Rule, RuleId,
+        Terminal,
+    },
 };
 
 struct Builder {
@@ -46,6 +49,7 @@ impl ParserMod {
     }
 
     fn elaborate(self) -> Result<Grammar, TokenStream> {
+        let environment = EnvironmentSpec::from_items(&self.items);
         let mut names = HashMap::default();
         for (i, rule) in self.parsers.iter().enumerate() {
             if names.insert(rule.name.clone(), RuleId(i)).is_some() {
@@ -102,6 +106,21 @@ impl ParserMod {
                 if let Some(predicate) = &mut predicate {
                     rewrite.visit_expr_mut(predicate);
                 }
+                if environment.state {
+                    let mut recognition_uses = References::default();
+                    body.runtime_references(&mut recognition_uses);
+                    if let Some(predicate) = &predicate {
+                        recognition_uses.visit_expr(predicate);
+                    }
+                    if alt.fallible {
+                        recognition_uses.visit_expr(&action);
+                    }
+                    if recognition_uses.contains_name("state") {
+                        return Err(syn::Error::new(alt.action.span(),
+                            "construction state cannot drive recognition; declare a RecognitionState",
+                        ).into_compile_error());
+                    }
+                }
                 let mut references = References::default();
                 references.visit_expr(&action);
                 if let Some(predicate) = &predicate {
@@ -141,7 +160,7 @@ impl ParserMod {
             ).into_compile_error());
         }
 
-        let rules = self
+        let rules: Vec<_> = self
             .parsers
             .into_iter()
             .zip(rules)
@@ -167,6 +186,19 @@ impl ParserMod {
             })
             .collect();
 
+        if environment.transactional() {
+            if let Some(rule) = rules
+                .iter()
+                .find(|rule| rule.left_recursive && rule.iterative_prefix == 0)
+            {
+                return Err(syn::Error::new(
+                    rule.name.span(),
+                    "seed-growing left recursion with mutable state requires replayable effects",
+                )
+                .into_compile_error());
+            }
+        }
+
         Ok(Grammar {
             attrs: self.attrs,
             crate_name,
@@ -176,6 +208,7 @@ impl ParserMod {
             externals: self.externals,
             lint_warnings,
             debug: self.config.debug,
+            environment,
         })
     }
 }

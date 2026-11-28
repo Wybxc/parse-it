@@ -132,3 +132,30 @@ Template calls instantiate ordinary grammar rules before analysis. Instances
 with the same type and grammar arguments are reused, including recursive
 calls to the same instance. An expanding recursive template is diagnosed
 when it reaches the instantiation limit.
+
+## Context and state
+
+Declare a grammar module's `type Context` to expose a read-only `context`
+in Rust arguments, bounds, predicates and actions. Invoke the entry rule via
+`parse_with_context(source, &options)` or `check_with_context`.
+
+Declare `type State` for construction state and use `state` in ordinary
+actions. The value must implement `TransactionalState`. The standard
+policies are `CloneState`, append-only `TruncateState`, `JournalState`
+for explicit undo, and `DeferredState` for outermost-commit effects.
+`SimpleState` deliberately retains speculative changes.
+
+Use `type RecognitionState` and `recognition` when the state can affect
+later matches, such as typedef names in C. This state implements
+`RecognitionState` and has a snapshot identity. The compiler avoids
+value caches in grammars with mutable state. Construction state is
+reserved for ordinary construction and recovery actions.
+
+The corresponding entry points are `parse_with_state`,
+`parse_with_recognition`, and the equivalent `check_with_…` and
+`parse_recovering_with_…` forms. When more than one capability is
+configured, use `parse_with`, `check_with` or `parse_recovering_with`,
+passing the declared capabilities in context, construction state,
+recognition state order. Successful complete parses commit the selected
+effects. Failed complete parses roll them back. Checking preserves changes
+needed during recognition and rolls back its session when it finishes.

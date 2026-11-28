@@ -9,6 +9,7 @@ use self::buffer::{Entry, TokenBuffer};
 pub use self::error::{Error, ErrorKind, Expected, Failure, IntoDiagnostic, Repair};
 
 use crate::{
+    effects::Environment,
     lexer::{Span, TryConvert},
     LexIt, LexerState,
 };
@@ -139,7 +140,7 @@ struct Insertion {
 /// assert_eq!(state.parse_char('é').unwrap(), 'é');
 /// assert!(state.is_empty());
 /// ```
-pub struct ParserState<'src, L: LexIt> {
+pub struct ParserState<'src, L: LexIt, E: Environment = ()> {
     input: Rc<RefCell<TokenBuffer<'src, L>>>,
     position: Checkpoint,
     effects: ParseEffects,
@@ -149,6 +150,8 @@ pub struct ParserState<'src, L: LexIt> {
     choice: Option<u32>,
     cut: bool,
     insertions: Option<Rc<Insertion>>,
+    environment: E,
+    transaction: RefCell<Option<E::Mark>>,
 }
 
 impl<'src, L: LexIt> ParserState<'src, L> {
@@ -159,6 +162,13 @@ impl<'src, L: LexIt> ParserState<'src, L> {
 
     /// Create a session with custom resource limits.
     pub fn with_limits(input: &'src str, limits: ResourceLimits) -> Self {
+        Self::with_environment(input, limits, ())
+    }
+}
+
+impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
+    #[doc(hidden)]
+    pub fn with_environment(input: &'src str, limits: ResourceLimits, environment: E) -> Self {
         let input = LexerState::new(input);
         let position = Checkpoint {
             session: input.id(),
@@ -178,7 +188,14 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             choice: None,
             cut: false,
             insertions: None,
+            environment,
+            transaction: RefCell::new(None),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn environment(&self) -> &E {
+        &self.environment
     }
 
     /// Get the current parsing checkpoint.
@@ -306,6 +323,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     pub fn advance_to(&mut self, other: &Self) {
         let start = self.offset();
         self.advance_to_cursor(other.cursor());
+        other.commit_transaction();
         if self.choice == other.choice {
             self.cut |= other.cut;
         }
@@ -352,7 +370,81 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             choice: self.choice,
             cut: false,
             insertions: self.insertions.clone(),
+            environment: self.environment.clone(),
+            transaction: RefCell::new(E::TRANSACTIONAL.then(|| self.environment.checkpoint())),
         }
+    }
+
+    fn commit_transaction(&self) {
+        if let Some(mark) = self.transaction.borrow_mut().take() {
+            self.environment.commit(mark);
+        }
+    }
+
+    fn commit_from(&mut self, mut fork: Self) {
+        fork.commit_transaction();
+        self.apply(fork.cursor(), fork.take_effects());
+    }
+
+    #[doc(hidden)]
+    pub fn parse_to_end<T>(
+        &mut self,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
+        let mut fork = self.fork();
+        let value = parser(&mut fork).map_err(Failure::into_error)?;
+        fork.require_end()?;
+        self.commit_from(fork);
+        Ok(value)
+    }
+
+    #[doc(hidden)]
+    pub fn check_to_end(
+        &self,
+        parser: impl FnOnce(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), Error> {
+        let mut fork = self.fork();
+        parser(&mut fork).map_err(Failure::into_error)?;
+        fork.require_end()
+    }
+
+    #[doc(hidden)]
+    pub fn recover_to_end<T>(
+        &mut self,
+        mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+    ) -> ParseReport<T> {
+        match self.parse_to_end(&mut parser) {
+            Ok(value) => {
+                return ParseReport {
+                    output: Some(value),
+                    errors: Vec::new(),
+                }
+            }
+            Err(error) if !error.can_synchronize() => {
+                return ParseReport {
+                    output: None,
+                    errors: vec![error],
+                };
+            }
+            Err(_) => {}
+        }
+        let mut fork = self.fork();
+        fork.enable_recovery();
+        let result = parser(&mut fork)
+            .map_err(Failure::into_error)
+            .and_then(|output| fork.require_end().map(|()| output));
+        let mut errors = std::mem::take(&mut fork.effects.recovered);
+        let output = match result {
+            Ok(value) => {
+                self.commit_from(fork);
+                Some(value)
+            }
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        };
+        ParseReport { output, errors }
     }
 
     pub(crate) fn enable_recovery(&mut self) {
@@ -461,11 +553,12 @@ impl<'src, L: LexIt> ParserState<'src, L> {
                         failure
                     });
                 }
+                drop(fork);
                 fork = self.rule_fork()?;
                 recover(&mut fork, failure)?
             }
         };
-        self.apply(fork.cursor(), fork.effects);
+        self.commit_from(fork);
         Ok(value)
     }
 
@@ -508,18 +601,29 @@ impl<'src, L: LexIt> ParserState<'src, L> {
                     // An explicitly recoverable item may extend a greedy
                     // repetition that otherwise ended a successful branch.
                     // Retry only the branch already selected in strict mode.
+                    if strict.effects.retry_repetition && E::TRANSACTIONAL {
+                        let strict_end = strict.position.index;
+                        drop(value);
+                        drop(strict);
+                        return self.try_extending_transaction(
+                            boundary,
+                            index,
+                            strict_end,
+                            &mut branch,
+                        );
+                    }
                     if strict.effects.retry_repetition {
                         let mut repaired = self.fork();
                         match repaired.choose_in(boundary, index..index + 1, true, &mut branch) {
                             Ok((value, _)) if repaired.position.index > strict.position.index => {
-                                self.apply(repaired.cursor(), repaired.effects);
+                                self.commit_from(repaired);
                                 return Ok(value);
                             }
                             Err((failure, _)) if !failure.can_synchronize() => return Err(failure),
                             _ => {}
                         }
                     }
-                    self.apply(strict.cursor(), strict.effects);
+                    self.commit_from(strict);
                     return Ok(value);
                 }
                 Err((Failure::Mismatch(_), _)) => {}
@@ -529,6 +633,28 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             }
         }
         self.choose_in(boundary, indices, self.recovering, &mut branch)
+            .map(|(value, _)| value)
+            .map_err(|(failure, _)| failure)
+    }
+
+    fn try_extending_transaction<T>(
+        &mut self,
+        boundary: u32,
+        index: usize,
+        strict_end: TokenIndex,
+        branch: &mut impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut repaired = self.fork();
+        match repaired.choose_in(boundary, index..index + 1, true, branch) {
+            Ok((value, _)) if repaired.position.index > strict_end => {
+                self.commit_from(repaired);
+                return Ok(value);
+            }
+            Err((failure, _)) if !failure.can_synchronize() => return Err(failure),
+            _ => {}
+        }
+        drop(repaired);
+        self.choose_in(boundary, index..index + 1, false, branch)
             .map(|(value, _)| value)
             .map_err(|(failure, _)| failure)
     }
@@ -550,7 +676,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
                     if let Some(error) = failed.farthest {
                         self.effects.note(error);
                     }
-                    self.apply(fork.cursor(), fork.effects);
+                    self.commit_from(fork);
                     return Ok((value, index));
                 }
                 Err(failure) => match fork.resolve(failure) {
@@ -586,7 +712,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
         match parser(&mut fork).map_err(|failure| fork.resolve(failure)) {
             Ok(value) => {
                 self.cut |= fork.cut;
-                self.apply(fork.cursor(), fork.effects);
+                self.commit_from(fork);
                 Ok(Some(value))
             }
             Err(Failure::Mismatch(error)) => {
@@ -641,7 +767,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
                         || fork.repair_snapshot() != self.repair_snapshot() =>
                 {
                     self.cut |= fork.cut;
-                    self.apply(fork.cursor(), fork.effects);
+                    self.commit_from(fork);
                     push(&mut output, value);
                     count += 1;
                 }
@@ -716,13 +842,14 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             match item(&mut item_fork).map_err(|failure| item_fork.resolve(failure)) {
                 Ok(value) => {
                     separator_fork.cut |= item_fork.cut;
-                    separator_fork.apply(item_fork.cursor(), item_fork.effects);
+                    separator_fork.commit_from(item_fork);
                     self.accept_iteration(separator_fork)?;
                     push(&mut output, value);
                 }
                 Err(Failure::Mismatch(error)) if trailing => {
+                    drop(item_fork);
                     self.cut |= separator_fork.cut;
-                    self.apply(separator_fork.cursor(), separator_fork.effects);
+                    self.commit_from(separator_fork);
                     self.effects.note(error);
                     break;
                 }
@@ -747,7 +874,7 @@ impl<'src, L: LexIt> ParserState<'src, L> {
             ))));
         }
         self.cut |= fork.cut;
-        self.apply(fork.cursor(), fork.effects);
+        self.commit_from(fork);
         Ok(())
     }
 
@@ -896,5 +1023,13 @@ impl<'src, L: LexIt> ParserState<'src, L> {
                 .with_repair(Repair::Synchronize { skipped }),
         );
         Ok(())
+    }
+}
+
+impl<L: LexIt, E: Environment> Drop for ParserState<'_, L, E> {
+    fn drop(&mut self) {
+        if let Some(mark) = self.transaction.get_mut().take() {
+            self.environment.rollback(mark);
+        }
     }
 }

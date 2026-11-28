@@ -12,6 +12,38 @@ pub(super) struct RuleId(pub(super) usize);
 #[derive(Clone, Copy)]
 pub(super) struct ExternalId(pub(super) usize);
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct EnvironmentSpec {
+    pub(super) context: bool,
+    pub(super) state: bool,
+    pub(super) recognition: bool,
+}
+
+impl EnvironmentSpec {
+    pub(super) fn from_items(items: &[syn::Item]) -> Self {
+        let mut result = Self::default();
+        for item in items {
+            if let syn::Item::Type(ty) = item {
+                match ty.ident.to_string().as_str() {
+                    "Context" => result.context = true,
+                    "State" => result.state = true,
+                    "RecognitionState" => result.recognition = true,
+                    _ => {}
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn active(self) -> bool {
+        self.context || self.transactional()
+    }
+
+    pub(super) fn transactional(self) -> bool {
+        self.state || self.recognition
+    }
+}
+
 pub struct Grammar {
     pub(super) attrs: Vec<syn::Attribute>,
     pub(super) crate_name: TokenStream,
@@ -21,6 +53,7 @@ pub struct Grammar {
     pub(super) externals: Vec<External>,
     pub(super) lint_warnings: TokenStream,
     pub(super) debug: bool,
+    pub(super) environment: EnvironmentSpec,
 }
 
 pub(super) struct Rule {
@@ -56,6 +89,15 @@ impl Node {
             shape.extend(&part.captures);
         }
         Self::new(Kind::Sequence(parts), shape, span)
+    }
+
+    pub(super) fn constructs_recognition(&self) -> bool {
+        let Kind::Choice { branches, .. } = &self.kind else {
+            return false;
+        };
+        branches.iter().any(|branch| {
+            matches!(&branch.kind, Kind::Construct(action) if action.used_names.contains_name("recognition"))
+        })
     }
 
     pub(super) fn iterative_prefix(&self, rule: RuleId) -> usize {

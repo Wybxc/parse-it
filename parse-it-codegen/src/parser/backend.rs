@@ -4,7 +4,7 @@ use syn::{visit_mut::VisitMut, Ident};
 
 use super::{
     capture::{generated, materialize, References},
-    core::{Bounds, Construction, Grammar, Kind, Node, Rule, RuleId, Terminal},
+    core::{Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId, Terminal},
 };
 
 struct Context {
@@ -13,6 +13,66 @@ struct Context {
     memo_type: Ident,
     memos: Ident,
     externals: Vec<crate::syntax::External>,
+    environment: EnvironmentSpec,
+}
+
+impl Context {
+    fn environment_declaration(&self) -> TokenStream {
+        if !self.environment.active() {
+            return TokenStream::new();
+        }
+        let runtime = &self.crate_name;
+        let name = generated("__ParseItEnvironment");
+        let context = if self.environment.context {
+            quote!(Context)
+        } else {
+            quote!(())
+        };
+        let state = if self.environment.state {
+            quote!(State)
+        } else {
+            quote!(())
+        };
+        let recognition = if self.environment.recognition {
+            quote!(RecognitionState)
+        } else {
+            quote!(())
+        };
+        let track = self.environment.transactional();
+        quote!(type #name<'env> = #runtime::effects::Managed<'env, #context, #state, #recognition, #track>;)
+    }
+
+    fn parser_state(&self) -> (TokenStream, TokenStream) {
+        let runtime = &self.crate_name;
+        if self.environment.active() {
+            let name = generated("__ParseItEnvironment");
+            (
+                quote!('src, 'env),
+                quote!(#runtime::ParserState<'src, Lexer, #name<'env>>),
+            )
+        } else {
+            (quote!('src), quote!(#runtime::ParserState<'src, Lexer>))
+        }
+    }
+
+    fn with_effects(&self, state: &Ident, expression: TokenStream) -> TokenStream {
+        if !self.environment.active() {
+            return expression;
+        }
+        let context = effect_binding(self.environment.context, "context");
+        let construction = effect_binding(self.environment.state, "state");
+        let recognition = effect_binding(self.environment.recognition, "recognition");
+        quote! { #state.environment().with(|#context, #construction, #recognition| #expression) }
+    }
+}
+
+fn effect_binding(enabled: bool, name: &str) -> TokenStream {
+    if enabled {
+        let name = Ident::new(name, Span::call_site());
+        quote!(#name)
+    } else {
+        quote!(_)
+    }
 }
 
 impl Grammar {
@@ -23,6 +83,7 @@ impl Grammar {
             memo_type: generated("__ParseItMemos"),
             memos: generated("__parse_it_memos"),
             externals: self.externals,
+            environment: self.environment,
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
@@ -36,6 +97,7 @@ impl Grammar {
                 let output = &rule.output;
                 quote! { #emit: #runtime::memo::ParserMemo<#output>, #check: #runtime::memo::ParserMemo<()> }
             });
+        let environment = context.environment_declaration();
         let attrs = self.attrs;
         let module = self.mod_name;
         let items = self.items;
@@ -47,6 +109,7 @@ impl Grammar {
             mod #module {
                 #(#items)*
                 #warnings
+                #environment
                 #[derive(Default)]
                 struct #memo_type<'src> {
                     source: ::std::marker::PhantomData<&'src str>,
@@ -84,6 +147,16 @@ impl Rule {
         }
         let parse_rule = rule_function(self.id, false);
         let check_rule = rule_function(self.id, true);
+        if context.environment.active() {
+            let methods = self.managed_methods(context, &parse_rule, &check_rule);
+            return quote! {
+                #emit
+                #check
+                #[derive(Debug, Default, Clone, Copy)]
+                #vis struct #name { _entry: () }
+                impl #name { #methods }
+            };
+        }
         if !self.parameters.is_empty() {
             let parameters = self.parameter_declarations();
             let names = self
@@ -151,6 +224,92 @@ impl Rule {
         }
     }
 
+    fn managed_methods(
+        &self,
+        context: &Context,
+        parse_rule: &Ident,
+        check_rule: &Ident,
+    ) -> TokenStream {
+        let runtime = &context.crate_name;
+        let memo_type = &context.memo_type;
+        let env_type = generated("__ParseItEnvironment");
+        let vis = &self.vis;
+        let output = &self.output;
+        let env = context.environment;
+        let suffix = match (env.context, env.state, env.recognition) {
+            (true, false, false) => "_context",
+            (false, true, false) => "_state",
+            (false, false, true) => "_recognition",
+            _ => "",
+        };
+        let parse = format_ident!("parse_with{}", suffix);
+        let check = format_ident!("check_with{}", suffix);
+        let recover = format_ident!("parse_recovering_with{}", suffix);
+        let mut bindings = Vec::new();
+        let mut parameters = Vec::new();
+        let mut arguments = Vec::new();
+        for (enabled, key, ty, mutable) in [
+            (env.context, "context", "Context", false),
+            (env.state, "state", "State", true),
+            (env.recognition, "recognition", "RecognitionState", true),
+        ] {
+            let name = generated(key);
+            if enabled {
+                let ty = Ident::new(ty, Span::call_site());
+                parameters.push(if mutable {
+                    quote!(#name: &mut #ty)
+                } else {
+                    quote!(#name: &#ty)
+                });
+                arguments.push(quote!(#name));
+            } else if mutable {
+                bindings.push(quote!(let mut #name = ();));
+                arguments.push(quote!(&mut #name));
+            } else {
+                arguments.push(quote!(&()));
+            }
+        }
+        let setup = quote! {
+            #(#bindings)*
+            let environment = #env_type::new(#(#arguments),*);
+            let mut input = #runtime::ParserState::with_environment(source, Default::default(), environment);
+            let memos = #memo_type::default();
+        };
+        let args = self.parameter_declarations();
+        let names = self
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.name)
+            .collect::<Vec<_>>();
+        let recovery_method = args.is_empty().then(|| {
+            quote! {
+                #vis fn #recover<'src>(&self, source: &'src str #(, #parameters)*)
+                    -> #runtime::ParseReport<#output>
+                {
+                    #setup
+                    input.recover_to_end(|input| #parse_rule(input, &memos))
+                }
+            }
+        });
+        quote! {
+            #vis fn #parse<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+                -> Result<#output, #runtime::Error>
+            {
+                #setup
+                input.parse_to_end(|input| #parse_rule(input, &memos #(, #names)*))
+            }
+
+            #vis fn #check<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+                -> Result<(), #runtime::Error>
+            {
+                #setup
+                input.check_to_end(|input| #check_rule(input, &memos #(, #names)*))
+            }
+
+            #recovery_method
+        }
+    }
+
     fn parameter_declarations(&self) -> Vec<TokenStream> {
         self.parameters
             .iter()
@@ -170,6 +329,7 @@ impl Rule {
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
         let parameters = self.parameter_declarations();
+        let (lifetimes, state_type) = context.parser_state();
         let output = if checking {
             quote!(())
         } else {
@@ -182,7 +342,20 @@ impl Rule {
             checking,
             rule_output: &self.output,
         };
-        let parser = if self.iterative_prefix != 0 {
+        let parser = if self.iterative_prefix != 0
+            && checking
+            && context.environment.recognition
+            && self.body.constructs_recognition()
+        {
+            let parse_rule = rule_function(self.id, false);
+            return quote! {
+                fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                    -> Result<(), #runtime::Failure>
+                {
+                    #parse_rule(#state, #memos).map(|_| ())
+                }
+            };
+        } else if self.iterative_prefix != 0 {
             emitter.iterate(self, &state)
         } else {
             emitter.node(&self.body, &state, !self.left_recursive)
@@ -200,6 +373,7 @@ impl Rule {
                 let fallback = &recovery.fallback;
                 let recovery_state = generated("__recovery_state");
                 let error = generated("__recovery_error");
+                let fallback = context.with_effects(&recovery_state, quote!((|| #fallback)()));
                 quote! {
                     |#recovery_state, #error| {
                         #recovery_state.recover_until(#error, &[#(#until),*], &[#(#before),*], &[#(#balanced),*])?;
@@ -224,8 +398,8 @@ impl Rule {
             TokenStream::new()
         };
         quote! {
-            fn #method<'src>(
-                #state: &mut #runtime::ParserState<'src, Lexer>,
+            fn #method<#lifetimes>(
+                #state: &mut #state_type,
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*
             ) -> ::std::result::Result<#output, #runtime::Failure> {
@@ -273,7 +447,16 @@ impl Emitter<'_> {
             Kind::Call(rule, arguments) => {
                 let function = rule_function(*rule, self.checking);
                 let memos = &self.context.memos;
-                let call = quote_spanned! {span=> #function(#state, #memos #(, #arguments)*) };
+                let values = (0..arguments.len())
+                    .map(|_| self.local("arg"))
+                    .collect::<Vec<_>>();
+                let args = arguments
+                    .iter()
+                    .map(|expr| self.context.with_effects(state, quote!(#expr)));
+                let call = quote_spanned! {span=> {
+                    #(let #values = #args;)*
+                    #function(#state, #memos #(, #values)*)
+                }};
                 discard(call, silent && !self.checking)
             }
             Kind::External(id) => {
@@ -318,11 +501,20 @@ impl Emitter<'_> {
                     Bounds::Bounded {
                         min,
                         max: Some(max),
-                    } => quote_spanned! {span=>
-                        #state.#method(#min, Some(#max), |#fork| #body)
-                    },
+                    } => {
+                        let lower = self.local("lower");
+                        let upper = self.local("upper");
+                        let min = self.context.with_effects(state, quote!(#min));
+                        let max = self.context.with_effects(state, quote!(#max));
+                        quote_spanned! {span=> {
+                            let #lower = #min;
+                            let #upper = #max;
+                            #state.#method(#lower, Some(#upper), |#fork| #body)
+                        }}
+                    }
                     Bounds::Bounded { min, max: None } => {
                         let count = self.local("count");
+                        let min = self.context.with_effects(state, quote!(#min));
                         quote_spanned! {span=> {
                             let #count = #min;
                             #state.#method(#count, Some(#count), |#fork| #body)
@@ -438,7 +630,13 @@ impl Emitter<'_> {
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
         let runtime = &self.context.crate_name;
         let checking = self.checking;
-        if checking && construction.predicate.is_none() && !construction.fallible {
+        let recognition_action = self.context.environment.recognition
+            && construction.used_names.contains_name("recognition");
+        if checking
+            && construction.predicate.is_none()
+            && !construction.fallible
+            && !recognition_action
+        {
             return self.node(&construction.body, state, true);
         }
         let source_span = self.local("action_start");
@@ -456,15 +654,17 @@ impl Emitter<'_> {
             runtime,
         );
         let verify = construction.predicate.as_ref().map(|predicate| {
+            let predicate = self.context.with_effects(state, quote!((|| #predicate)()));
             quote! {
-                if !(|| #predicate)() {
+                if !(#predicate) {
                     return Err(#runtime::Failure::predicate(#state.span_since(#source_span)));
                 }
             }
         });
+        let action = self.context.with_effects(state, quote!((|| #action)()));
         let build = if construction.fallible {
             let value = quote! {
-                (|| #action)().map_err(|error| #runtime::Failure::semantic(#state.span_since(#source_span), error))
+                #action.map_err(|error| #runtime::Failure::semantic(#state.span_since(#source_span), error))
             };
             if self.checking {
                 let output = self.rule_output;
@@ -473,9 +673,14 @@ impl Emitter<'_> {
                 value
             }
         } else if self.checking {
-            quote!(Ok::<(), #runtime::Failure>(()))
+            if recognition_action {
+                let output = self.rule_output;
+                quote! { let _: #output = #action; Ok::<(), #runtime::Failure>(()) }
+            } else {
+                quote!(Ok::<(), #runtime::Failure>(()))
+            }
         } else {
-            quote!(Ok::<_, #runtime::Failure>((|| #action)()))
+            quote!(Ok::<_, #runtime::Failure>(#action))
         };
         quote_spanned! {span=> (|| {
             #checkpoint
@@ -552,12 +757,13 @@ impl Emitter<'_> {
                 runtime,
             );
             let build = &action.action;
+            let build = self.context.with_effects(state, quote!((|| #build)()));
             extensions.push(quote_spanned! {branch.span=>
                 Ok(#choice_type::#variant(#pattern)) => {
                     let #matched = #values;
                     #bind
                     #[allow(clippy::redundant_closure_call)]
-                    let next = (|| #build)();
+                    let next = #build;
                     #accumulator = next;
                 }
             });

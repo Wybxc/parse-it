@@ -4,7 +4,10 @@ use std::{cell::RefCell, hash::Hash};
 
 use rustc_hash::FxHashMap;
 
-use crate::{parser::ParseEffects, Checkpoint, Error, ErrorKind, Failure, LexIt, ParserState};
+use crate::{
+    effects::Environment, parser::ParseEffects, Checkpoint, Error, ErrorKind, Failure, LexIt,
+    ParserState,
+};
 
 /// A generic table associating a parse value and end position with a start position.
 pub struct Memo<P, T> {
@@ -100,13 +103,17 @@ impl<T> Default for ParserMemo<T> {
 
 impl<T: Clone> ParserMemo<T> {
     #[doc(hidden)]
-    pub fn parse<'src, L: LexIt>(
+    pub fn parse<'src, L: LexIt, E: Environment>(
         &self,
-        state: &mut ParserState<'src, L>,
+        state: &mut ParserState<'src, L, E>,
         recovery_point: bool,
-        mut parser: impl FnMut(&mut ParserState<'src, L>) -> Result<T, Failure>,
-        recover: impl FnOnce(&mut ParserState<'src, L>, Failure) -> Result<T, Failure>,
+        mut parser: impl FnMut(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
+        recover: impl FnOnce(&mut ParserState<'src, L, E>, Failure) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
+        assert!(
+            !E::TRANSACTIONAL,
+            "memoized rules require a read-only environment"
+        );
         let key = (
             state.cursor(),
             state.is_recovering(),

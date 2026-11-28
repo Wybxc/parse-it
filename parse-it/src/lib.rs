@@ -51,6 +51,7 @@
 #![warn(missing_docs)]
 #![allow(clippy::needless_doctest_main)]
 
+pub mod effects;
 pub mod lexer;
 pub mod memo;
 pub mod parser;
@@ -58,6 +59,10 @@ pub mod parser;
 pub use parse_it_macros::parse_it;
 
 pub use crate::{
+    effects::{
+        CloneState, DeferredState, JournalState, RecognitionState, SimpleState, TransactionalState,
+        TruncateState,
+    },
     lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
     parser::{

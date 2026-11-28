@@ -165,7 +165,11 @@ impl References {
     }
 
     pub(super) fn contains(&self, name: &syn::Ident) -> bool {
-        self.names.contains(&name.to_string())
+        self.contains_name(&name.to_string())
+    }
+
+    pub(super) fn contains_name(&self, name: &str) -> bool {
+        self.names.contains(name)
     }
 
     fn visit_tokens(&mut self, input: TokenStream) {
