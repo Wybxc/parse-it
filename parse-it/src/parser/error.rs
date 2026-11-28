@@ -1,6 +1,8 @@
-use std::fmt;
+use std::{fmt, num::NonZeroUsize};
 
 use crate::lexer::{LexError, Span};
+
+use super::TokenIndex;
 
 /// What a parser expected at the point where it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,8 @@ pub enum Expected {
     Pattern(&'static str),
     /// A token convertible to the given Rust type.
     Type(&'static str),
+    /// The description supplied by a labeled grammar rule.
+    Label(&'static str),
     /// The end of the token stream.
     EndOfInput,
     /// A grammar expression was required to fail its lookahead.
@@ -27,6 +31,7 @@ impl fmt::Display for Expected {
             Self::Literal(literal) => write!(f, "{literal:?}"),
             Self::Pattern(pattern) => write!(f, "token matching {pattern}"),
             Self::Type(ty) => write!(f, "token of type {ty}"),
+            Self::Label(label) => f.write_str(label),
             Self::EndOfInput => f.write_str("end of input"),
             Self::NegativeLookahead => f.write_str("negative lookahead to succeed"),
         }
@@ -35,6 +40,7 @@ impl fmt::Display for Expected {
 
 /// A repair applied before continuing from a syntax error.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Repair {
     /// A missing terminal was accepted without consuming real input.
     Insert {
@@ -42,6 +48,23 @@ pub enum Repair {
         at: Span,
         /// The terminal that was inserted.
         expected: Expected,
+    },
+    /// One unexpected token was removed.
+    Delete {
+        /// The discarded token's source span.
+        span: Span,
+    },
+    /// One unexpected token was replaced with the expected token.
+    Replace {
+        /// The source span of the replaced token.
+        span: Span,
+        /// The token that was substituted.
+        expected: Expected,
+    },
+    /// A user-defined recovery parser accepted a replacement value.
+    Custom {
+        /// The source range consumed by that recovery.
+        consumed: Span,
     },
     /// A region was discarded to reach a synchronization token or EOF.
     Synchronize {
@@ -72,6 +95,110 @@ pub enum ErrorKind {
     Other,
 }
 
+/// Diagnostic severity for user interfaces and editor integrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Parsing failed or required a repair.
+    Error,
+    /// A nonfatal issue reported by an integration.
+    Warning,
+    /// Additional information.
+    Note,
+}
+
+/// An annotation on a source range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    /// The annotation's source range in bytes.
+    pub span: Span,
+    /// The accompanying explanation.
+    pub message: String,
+}
+
+/// An editor- and renderer-independent parse diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// How the diagnostic should be presented.
+    pub severity: Severity,
+    /// The parser's classification, if available.
+    pub code: Option<ErrorKind>,
+    /// A human-readable description.
+    pub message: String,
+    /// The main source range.
+    pub primary: Span,
+    /// Additional source annotations.
+    pub labels: Vec<Label>,
+    /// The expectations at the mismatch in grammar order.
+    pub expected: Vec<Expected>,
+    /// The repair selected by the recovering parse, if any.
+    pub repair: Option<Repair>,
+}
+
+/// A location expressed using one-based lines and Unicode scalar columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// The line number, beginning at 1.
+    pub line: usize,
+    /// The column number, beginning at 1.
+    pub column: usize,
+}
+
+impl SourceLocation {
+    /// Locate a UTF-8 byte offset. Invalid offsets have no source location.
+    pub fn at(source: &str, offset: usize) -> Option<Self> {
+        let prefix = source.get(..offset)?;
+        let line_prefix = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
+        Some(Self {
+            line: prefix.bytes().filter(|byte| *byte == b'\n').count() + 1,
+            column: line_prefix.chars().count() + 1,
+        })
+    }
+}
+
+impl Diagnostic {
+    /// Render the first line of the primary range and any secondary labels.
+    pub fn render(&self, source: &str) -> String {
+        use std::fmt::Write as _;
+
+        let mut rendered = self.message.clone();
+        if let Some(location) = SourceLocation::at(source, self.primary.start) {
+            let before = &source[..self.primary.start];
+            let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+            let tail = &source[line_start..];
+            let line = tail.split('\n').next().unwrap_or_default();
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let line_end = line_start + line.len();
+            let start = self.primary.start.min(line_end);
+            let end = self.primary.end.clamp(start, line_end);
+            let padding: String = source[line_start..start]
+                .chars()
+                .map(|ch| if ch == '\t' { '\t' } else { ' ' })
+                .collect();
+            let width = source
+                .get(start..end)
+                .map_or(0, |text| text.chars().count());
+            let marker = "^".repeat(width.max(1));
+            let _ = write!(
+                rendered,
+                "\n --> {}:{}\n  |\n{} | {}\n  | {}{}",
+                location.line, location.column, location.line, line, padding, marker,
+            );
+        }
+        for label in &self.labels {
+            if let Some(location) = SourceLocation::at(source, label.span.start) {
+                let _ = write!(
+                    rendered,
+                    "\n = {}:{} {}",
+                    location.line, location.column, label.message
+                );
+            } else {
+                let _ = write!(rendered, "\n = {}", label.message);
+            }
+        }
+        rendered
+    }
+}
+
 /// An error that occurred during parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -79,10 +206,17 @@ pub struct Error {
     pub span: Span,
     kind: ErrorKind,
     expected: Vec<Expected>,
-    repair: Option<Box<Repair>>,
-    lexical: Option<Box<LexError>>,
-    detail: Option<Box<str>>,
+    details: Option<Box<ErrorDetails>>,
+    token_index: Option<NonZeroUsize>,
     recovery_available: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ErrorDetails {
+    repair: Option<Repair>,
+    lexical: Option<LexError>,
+    message: Option<Box<str>>,
+    labels: Vec<Label>,
 }
 
 impl Error {
@@ -94,8 +228,52 @@ impl Error {
     /// Create a semantic diagnostic with an explanatory message.
     pub fn semantic(span: Span, message: impl Into<Box<str>>) -> Self {
         let mut error = Self::at(span, ErrorKind::Semantic, None);
-        error.detail = Some(message.into());
+        error.details_mut().message = Some(message.into());
         error
+    }
+
+    /// Attach additional source information to this error.
+    pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.details_mut().labels.push(Label {
+            span,
+            message: message.into(),
+        });
+        self
+    }
+
+    /// Get an owned diagnostic for presentation.
+    pub fn diagnostic(&self) -> Diagnostic {
+        let mut message = self.description().to_owned();
+        let _ = self.write_notes(&mut message);
+        Diagnostic {
+            severity: Severity::Error,
+            code: Some(self.kind),
+            message,
+            primary: self.span,
+            labels: self
+                .details
+                .as_ref()
+                .map_or_else(Vec::new, |details| details.labels.clone()),
+            expected: self.expected.clone(),
+            repair: self.repair().cloned(),
+        }
+    }
+
+    pub(super) fn at_token(mut self, token: TokenIndex) -> Self {
+        self.token_index = NonZeroUsize::new(token.get().saturating_add(1));
+        self
+    }
+
+    pub(super) fn label_at(&mut self, token: TokenIndex, label: &'static str) {
+        if self.token_index.map(NonZeroUsize::get) == Some(token.get().saturating_add(1))
+            && matches!(
+                self.kind,
+                ErrorKind::UnexpectedToken | ErrorKind::UnexpectedEof
+            )
+        {
+            self.expected.clear();
+            self.expected.push(Expected::Label(label));
+        }
     }
 
     /// Get the kind of failure.
@@ -105,7 +283,9 @@ impl Error {
 
     /// The underlying lexical failure, if one occurred.
     pub fn lexical(&self) -> Option<&LexError> {
-        self.lexical.as_deref()
+        self.details
+            .as_ref()
+            .and_then(|details| details.lexical.as_ref())
     }
 
     pub(crate) fn is_hard(&self) -> bool {
@@ -130,7 +310,7 @@ impl Error {
 
     pub(super) fn resource(span: Span, detail: &'static str) -> Self {
         let mut error = Self::at(span, ErrorKind::ResourceLimit, None);
-        error.detail = Some(detail.into());
+        error.details_mut().message = Some(detail.into());
         error
     }
 
@@ -152,7 +332,9 @@ impl Error {
 
     /// The repair applied to this diagnostic, if any.
     pub fn repair(&self) -> Option<&Repair> {
-        self.repair.as_deref()
+        self.details
+            .as_ref()
+            .and_then(|details| details.repair.as_ref())
     }
 
     /// Get the source range discarded by synchronization, if any.
@@ -187,15 +369,18 @@ impl Error {
             span,
             kind,
             expected: expected.into_iter().collect(),
-            repair: None,
-            lexical: None,
-            detail: None,
+            details: None,
+            token_index: None,
             recovery_available: false,
         }
     }
 
+    fn details_mut(&mut self) -> &mut ErrorDetails {
+        self.details.get_or_insert_with(Box::default)
+    }
+
     pub(super) fn with_repair(mut self, repair: Repair) -> Self {
-        self.repair = Some(Box::new(repair));
+        self.details_mut().repair = Some(repair);
         self
     }
 
@@ -214,7 +399,7 @@ impl Error {
                 | ErrorKind::ResourceLimit
                 | ErrorKind::Semantic => 3,
             };
-            (error.span.start, kind, error.span.end)
+            (error.span.start, error.token_index, kind, error.span.end)
         };
         match rank(&self).cmp(&rank(&other)) {
             std::cmp::Ordering::Less => return other,
@@ -226,6 +411,14 @@ impl Error {
                 self.expected.push(expected);
             }
         }
+        if let Some(details) = other.details {
+            for label in details.labels {
+                let labels = &mut self.details_mut().labels;
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
         self
     }
 }
@@ -233,14 +426,14 @@ impl Error {
 impl From<LexError> for Error {
     fn from(error: LexError) -> Self {
         let mut diagnostic = Self::at(error.span, ErrorKind::Lexical, None);
-        diagnostic.lexical = Some(Box::new(error));
+        diagnostic.details_mut().lexical = Some(error);
         diagnostic
     }
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self.kind {
+impl Error {
+    fn description(&self) -> &'static str {
+        match self.kind {
             ErrorKind::UnexpectedToken => "unexpected token",
             ErrorKind::UnexpectedEof => "unexpected end of input",
             ErrorKind::Lexical => "lexical error",
@@ -249,19 +442,14 @@ impl fmt::Display for Error {
             ErrorKind::Other => "parse error",
             ErrorKind::Semantic => "semantic error",
             ErrorKind::Predicate => "semantic predicate did not match",
-        };
-        if self.span.start == self.span.end {
-            write!(f, "{message} at byte {}", self.span.start)?;
-        } else {
-            write!(
-                f,
-                "{message} at bytes {}..{}",
-                self.span.start, self.span.end
-            )?;
         }
+    }
+
+    fn write_notes(&self, f: &mut impl fmt::Write) -> fmt::Result {
         if let Some(detail) = self
-            .detail
-            .as_deref()
+            .details
+            .as_ref()
+            .and_then(|details| details.message.as_deref())
             .or_else(|| self.lexical().and_then(|error| error.message.as_deref()))
         {
             write!(f, " ({detail})")?;
@@ -274,6 +462,22 @@ impl fmt::Display for Error {
             f.write_str(")")?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.description();
+        if self.span.start == self.span.end {
+            write!(f, "{message} at byte {}", self.span.start)?;
+        } else {
+            write!(
+                f,
+                "{message} at bytes {}..{}",
+                self.span.start, self.span.end
+            )?;
+        }
+        self.write_notes(f)
     }
 }
 
@@ -297,8 +501,8 @@ pub enum Failure {
 
 impl Failure {
     #[doc(hidden)]
-    pub fn predicate(span: Span) -> Self {
-        Self::Mismatch(Error::at(span, ErrorKind::Predicate, None))
+    pub(super) fn predicate_at(span: Span, token: TokenIndex) -> Self {
+        Self::Mismatch(Error::at(span, ErrorKind::Predicate, None).at_token(token))
     }
 
     #[doc(hidden)]

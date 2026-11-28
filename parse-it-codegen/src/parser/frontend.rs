@@ -185,6 +185,7 @@ impl ParserMod {
                     name: rule.name,
                     body,
                     recovery: rule.recovery,
+                    label: rule.label,
                     vis: rule.vis,
                     output: rule.ty,
                     parameters: rule.parameters,
@@ -290,7 +291,7 @@ impl Builder {
             Atom::Empty(_) => (Kind::Empty, CaptureShape::default()),
             Atom::End(_) => (Kind::End, CaptureShape::default()),
             Atom::Cut(_) => (Kind::Cut, CaptureShape::default()),
-            Atom::Expect(literal) => {
+            Atom::Expect(literal, strategy) => {
                 let terminal = match literal {
                     syn::Lit::Char(literal) => Terminal::Character(literal.clone()),
                     syn::Lit::Str(literal) => Terminal::Literal(literal.clone()),
@@ -303,7 +304,14 @@ impl Builder {
                 };
                 let site = self.next_choice;
                 self.next_choice += 1;
-                (Kind::Expect { site, terminal }, CaptureShape::default())
+                (
+                    Kind::Expect {
+                        site,
+                        terminal,
+                        strategy: *strategy,
+                    },
+                    CaptureShape::default(),
+                )
             }
             Atom::Library(library, args, _) => return self.library(*library, args, demand, span),
             Atom::Terminal(syn::Lit::Char(literal)) => (
@@ -571,7 +579,7 @@ impl Atom {
             | Self::End(span)
             | Self::Cut(span)
             | Self::SpanCapture(_, _, span) => *span,
-            Self::Terminal(literal) | Self::Expect(literal) => literal.span(),
+            Self::Terminal(literal) | Self::Expect(literal, _) => literal.span(),
             Self::Library(_, _, span) => *span,
             Self::PatTerminal(pattern) => pattern.span(),
             Self::TypePterminal(ty) => ty.span(),

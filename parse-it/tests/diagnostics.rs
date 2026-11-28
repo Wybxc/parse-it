@@ -1,4 +1,4 @@
-use parse_it::{lexer::Span, parse_it, ErrorKind, Expected, ParseIt};
+use parse_it::{lexer::Span, parse_it, ErrorKind, Expected, ParseIt, Severity, SourceLocation};
 
 parse_it! {
     #[parser]
@@ -85,6 +85,9 @@ parse_it! {
         pub LiteralSequence -> usize { word:"é" '!' => word.len(), }
 
         pub Pattern -> () { Token::Word => (), }
+
+        #[label("identifier")]
+        pub Labeled -> () { Token::Word '!' => (), }
 
         pub Typed -> u32 { <u32> => self, }
     }
@@ -199,4 +202,31 @@ fn token_lexer_preserves_trivia_utf8_and_nested_token_spans() {
 
     let error = token_grammar::Typed::default().parse(quoted).unwrap_err();
     assert_eq!(error.expected(), &[Expected::Type("u32")]);
+}
+
+#[test]
+fn diagnostic_labels_use_token_boundaries_and_render_unicode_locations() {
+    let parser = token_grammar::Labeled::default();
+    let source = "  \n\t!";
+    let error = parser.parse(source).unwrap_err();
+    assert_eq!(error.expected(), &[Expected::Label("identifier")]);
+    let diagnostic = error
+        .with_label(Span { start: 0, end: 2 }, "start of statement")
+        .diagnostic();
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert_eq!(diagnostic.code, Some(ErrorKind::UnexpectedToken));
+    assert_eq!(diagnostic.primary, Span { start: 4, end: 5 });
+    let rendered = diagnostic.render(source);
+    assert!(rendered.contains("expected identifier"), "{rendered}");
+    assert!(rendered.contains("2:2"), "{rendered}");
+    assert!(rendered.contains("1:1 start of statement"), "{rendered}");
+    assert_eq!(
+        parser.check("é").unwrap_err().expected(),
+        &[Expected::Char('!')]
+    );
+    assert_eq!(
+        SourceLocation::at("é🙂", 2),
+        Some(SourceLocation { line: 1, column: 2 })
+    );
+    assert!(SourceLocation::at("é🙂", 3).is_none());
 }

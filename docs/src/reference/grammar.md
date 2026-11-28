@@ -87,6 +87,16 @@ on [Warth et al.](https://tinlizzie.org/~awarth/papers/pepm08.pdf),
 [Medeiros et al.](https://arxiv.org/abs/1207.0443), and
 [Tratt's analysis](https://tratt.net/laurie/research/pubs/html/tratt__direct_left_recursive_parsing_expression_grammars/).
 
+## Diagnostics
+
+Put `#[label("identifier")]` on a rule to describe an initial mismatch using
+the grammar's terminology. After the rule consumes a token, errors report the
+expectations at the later position. `Error::diagnostic()` exposes the
+classification, expectations, byte span, annotations and repair.
+`Diagnostic::render(source)` shows the first affected line.
+`SourceLocation::at(source, offset)` reports one-based line and Unicode scalar
+column numbers for valid byte positions.
+
 ## Explicit recovery
 
 `Expect<')'>` matches the closing token in strict mode. In a recovering
@@ -97,8 +107,16 @@ progress only when it actually changes the selected repair history.
 
 Use `balanced('(', ')')` inside `#[recover(...)]` to skip over nested pairs
 while looking for a synchronizer. The scanner leaves an enclosing
-`before(...)` token for the caller. A report's `Error::repair` identifies
-an insertion or synchronization.
+`before(...)` token for the caller. `Expect<')', delete>` removes one
+unexpected input token when the following token matches. `Expect<')', replace>`
+accepts a substitute for one present token. These sites retain their strict
+matching behavior during ordinary parsing.
+
+Use `#[recover(using = repair_statement)]` to pass the failed rule's input
+and diagnostic to a handwritten recovery function. The function returns the
+same output type as the rule and must consume at least one token on success.
+`ParserState::discard_current` advances over one token or recoverable lexical
+error. `Error::repair` exposes the applied operation and its source range.
 
 ## Compose rules
 

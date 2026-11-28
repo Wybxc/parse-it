@@ -2,6 +2,8 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{visit_mut::VisitMut, Ident};
 
+use crate::syntax::{Recovery, RepairStrategy};
+
 use super::{
     capture::{generated, materialize, References},
     core::{Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId, Terminal},
@@ -396,26 +398,33 @@ impl Rule {
         };
         let recovery = self.recovery.as_ref().filter(|_| !checking);
         let recovery_point = recovery.is_some();
-        let recover = match recovery {
-            Some(recovery) => {
-                let until = &recovery.until;
-                let before = &recovery.before;
-                let balanced = recovery
-                    .balanced
-                    .iter()
-                    .map(|(open, close)| quote!((#open, #close)));
-                let fallback = &recovery.fallback;
-                let recovery_state = generated("__recovery_state");
-                let error = generated("__recovery_error");
-                let fallback = context.with_effects(&recovery_state, quote!((|| #fallback)()));
-                quote! {
-                    |#recovery_state, #error| {
+        let recovery_state = generated("__recovery_state");
+        let error = generated("__recovery_error");
+        let recover = if let Some(recovery) = recovery {
+            let label = self.label.as_ref().map(|label| quote! {
+                let #error = #recovery_state.describe_rule(#recovery_state.cursor(), #label, #error);
+            });
+            let body = match recovery {
+                Recovery::Synchronize {
+                    until,
+                    before,
+                    balanced,
+                    fallback,
+                } => {
+                    let balanced = balanced.iter().map(|(open, close)| quote!((#open, #close)));
+                    let fallback = context.with_effects(&recovery_state, quote!((|| #fallback)()));
+                    quote! {
                         #recovery_state.recover_until(#error, &[#(#until),*], &[#(#before),*], &[#(#balanced),*])?;
                         Ok(#fallback)
                     }
                 }
-            }
-            None => quote!(|_, error| Err(error)),
+                Recovery::Custom(function) => {
+                    quote! { #recovery_state.recover_with(#error, #function) }
+                }
+            };
+            quote! { |#recovery_state, #error| { #label #body } }
+        } else {
+            quote!(|_, error| Err(error))
         };
         let mut candidate_declaration = TokenStream::new();
         let parse = if let Some((group, member)) = self.recursion_group {
@@ -470,6 +479,15 @@ impl Rule {
         } else {
             quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
         };
+        let parse = if let Some(label) = &self.label {
+            let start = generated("__parse_it_rule_start");
+            quote! {{
+                let #start = #state.cursor();
+                #parse.map_err(|failure| #state.describe_rule(#start, #label, failure))
+            }}
+        } else {
+            parse
+        };
         let trace = if context.debug {
             quote! {
                 ::std::eprintln!("{} at byte {}: {}", ::std::stringify!(#name), #state.offset(),
@@ -516,7 +534,11 @@ impl Emitter<'_> {
             Kind::End => quote_spanned! {span=> #state.end() },
             Kind::Cut => quote_spanned! {span=> { #state.cut(); Ok::<(), #runtime::Failure>(()) } },
             Kind::Terminal(terminal) => terminal.emit(state, runtime, span, silent),
-            Kind::Expect { site, terminal } => {
+            Kind::Expect {
+                site,
+                terminal,
+                strategy,
+            } => {
                 let fork = self.local("expect");
                 let body = terminal.emit(&fork, runtime, span, true);
                 let expected = match terminal {
@@ -524,7 +546,14 @@ impl Emitter<'_> {
                     Terminal::Literal(lit) => quote!(#runtime::Expected::Literal(#lit.into())),
                     _ => unreachable!("expect is elaborated from a literal"),
                 };
-                quote_spanned! {span=> #state.expect(#site, || #expected, |#fork| #body) }
+                let strategy = match strategy {
+                    RepairStrategy::Insert => quote!(Insert),
+                    RepairStrategy::Delete => quote!(Delete),
+                    RepairStrategy::Replace => quote!(Replace),
+                };
+                quote_spanned! {span=>
+                    #state.expect(#site, #runtime::parser::RepairStrategy::#strategy, || #expected, |#fork| #body)
+                }
             }
             Kind::Call(rule, arguments) => {
                 let function = rule_function(*rule, self.checking);
@@ -739,7 +768,7 @@ impl Emitter<'_> {
             let predicate = self.context.with_effects(state, quote!((|| #predicate)()));
             quote! {
                 if !(#predicate) {
-                    return Err(#runtime::Failure::predicate(#state.span_since(#source_span)));
+                    return Err(#state.reject_predicate(#source_span));
                 }
             }
         });

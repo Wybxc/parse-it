@@ -2,7 +2,7 @@
 
 use proc_macro2::{Span, TokenStream};
 
-use crate::syntax::{External, Parameter, Recovery};
+use crate::syntax::{External, Parameter, Recovery, RepairStrategy};
 
 use super::capture::{CaptureShape, References};
 
@@ -65,6 +65,7 @@ pub(super) struct Rule {
     pub(super) recursion_group: Option<(usize, usize)>,
     pub(super) iterative_prefix: usize,
     pub(super) recovery: Option<Recovery>,
+    pub(super) label: Option<syn::LitStr>,
     pub(super) vis: syn::Visibility,
     pub(super) output: syn::Type,
     pub(super) parameters: Vec<Parameter>,
@@ -277,6 +278,7 @@ pub(super) enum Kind {
     Expect {
         site: u32,
         terminal: Terminal,
+        strategy: RepairStrategy,
     },
     Terminal(Terminal),
     Call(RuleId, Vec<syn::Expr>),

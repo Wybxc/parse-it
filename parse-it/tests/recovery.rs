@@ -31,6 +31,28 @@ parse_it! {
 
         pub Call -> () { 'f' '(' 'a' Expect<')'> ';' end => (), }
 
+        pub Delete -> () { 'f' Expect<')', delete> ';' => (), }
+        pub Replace -> () { 'f' Expect<')', replace> ';' => (), }
+
+        #[recover(using = skip_to_end)]
+        pub Custom -> &'static str { 'a' '!' => "valid", }
+
+        fn skip_to_end(input: &mut parse_it::ParseInput<'_>, error: &parse_it::Error)
+            -> Result<&'static str, parse_it::Failure>
+        {
+            assert_eq!(error.span.start, 0);
+            while !input.is_empty() {
+                input.discard_current()?;
+            }
+            Ok("repaired")
+        }
+
+        #[recover(using = no_progress)]
+        pub Stuck -> () { 'a' => (), }
+
+        fn no_progress(_: &mut parse_it::ParseInput<'_>, _: &parse_it::Error)
+            -> Result<(), parse_it::Failure> { Ok(()) }
+
         pub InsertOncePerSite -> () { 'x' Expect<')'> Expect<';'>* '!' end => (), }
 
 
@@ -230,4 +252,59 @@ fn a_zero_width_repair_cannot_repeat_at_the_same_site() {
     assert_eq!(report.output, Some(()));
     assert_eq!(report.errors.len(), 2);
     assert!(report.errors.iter().all(|error| error.skipped().is_none()));
+}
+
+#[test]
+fn local_repairs_delete_or_replace_only_in_the_recovery_pass() {
+    use parse_it::{Expected, Repair};
+
+    let parser = grammar::Delete::default();
+    assert!(parser.parse("fé);").is_err());
+    let report = parser.parse_recovering("fé);");
+    assert_eq!(report.output, Some(()));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(
+        report.errors[0].repair(),
+        Some(&Repair::Delete {
+            span: Span { start: 1, end: 3 },
+        })
+    );
+    let report = parser.parse_recovering("fé;");
+    assert!(report.output.is_none());
+    assert!(report.errors[0].repair().is_none());
+
+    let parser = grammar::Replace::default();
+    let report = parser.parse_recovering("fé;");
+    assert_eq!(report.output, Some(()));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(
+        report.errors[0].repair(),
+        Some(&Repair::Replace {
+            span: Span { start: 1, end: 3 },
+            expected: Expected::Char(')'),
+        })
+    );
+    let report = parser.parse_recovering("f");
+    assert_eq!(report.errors[0].expected(), &[Expected::Char(')')]);
+    assert!(report.errors[0].repair().is_none());
+}
+
+#[test]
+fn custom_rule_recovery_must_advance_before_publishing_its_repair() {
+    use parse_it::Repair;
+
+    let parser = grammar::Custom::default();
+    assert_eq!(parser.parse_recovering("a!").output, Some("valid"));
+    let report = parser.parse_recovering("é!");
+    assert_eq!(report.output, Some("repaired"));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(
+        report.errors[0].repair(),
+        Some(&Repair::Custom {
+            consumed: Span { start: 0, end: 3 },
+        })
+    );
+    let stuck = grammar::Stuck::default().parse_recovering("x");
+    assert!(stuck.output.is_none());
+    assert_eq!(stuck.errors[0].kind(), ErrorKind::NoProgress);
 }

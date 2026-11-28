@@ -197,6 +197,7 @@ impl Engine {
                         fallible: false,
                     }],
                     recovery: None,
+                    label: None,
                 });
                 Atom::NonTerminal(helper)
             };
@@ -210,7 +211,12 @@ impl Engine {
             }
         }
         if let Some(recovery) = &mut parser.recovery {
-            substitution.visit_expr_mut(&mut recovery.fallback);
+            match recovery {
+                crate::syntax::Recovery::Synchronize { fallback, .. } => {
+                    substitution.visit_expr_mut(fallback)
+                }
+                crate::syntax::Recovery::Custom(path) => substitution.visit_path_mut(path),
+            }
         }
         self.depth += 1;
         self.expand_rule(&mut parser)?;
@@ -296,7 +302,7 @@ impl Engine {
             Atom::End(_) => "end".into(),
             Atom::Cut(_) => "cut".into(),
             Atom::Terminal(lit) => format!("literal {}", render(lit)),
-            Atom::Expect(lit) => format!("expect {}", render(lit)),
+            Atom::Expect(lit, strategy) => format!("expect {strategy:?} {}", render(lit)),
             Atom::PatTerminal(pat) => format!("pattern {}", render(pat)),
             Atom::TypePterminal(ty) => format!("type {}", render(ty)),
             Atom::NonTerminal(name) => format!("call {name}"),

@@ -6,13 +6,24 @@ mod error;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use self::buffer::{Entry, TokenBuffer};
-pub use self::error::{Error, ErrorKind, Expected, Failure, IntoDiagnostic, Repair};
+pub use self::error::{
+    Diagnostic, Error, ErrorKind, Expected, Failure, IntoDiagnostic, Label, Repair, Severity,
+    SourceLocation,
+};
 
 use crate::{
     effects::Environment,
     lexer::{Span, TryConvert},
     LexIt, LexerState,
 };
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RepairStrategy {
+    Insert,
+    Delete,
+    Replace,
+}
 
 /// A successful prefix parse and the source bytes it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,20 +303,41 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         let source = input.source();
         match input.at(self.position.index.0) {
             Entry::Token { value, span } => {
-                let matched = matches(value, &source[span.start..span.end])
-                    .ok_or_else(|| Error::unexpected(*span, expected()))?;
+                let matched = matches(value, &source[span.start..span.end]).ok_or_else(|| {
+                    Error::unexpected(*span, expected()).at_token(self.position.index)
+                })?;
                 self.position.index.0 += 1;
                 self.position.offset = span.end;
                 Ok(matched)
             }
-            Entry::End(offset) => Err(Error::eof(*offset, expected())),
+            Entry::End(offset) => {
+                Err(Error::eof(*offset, expected()).at_token(self.position.index))
+            }
             Entry::Error { error, .. } => Err(error.clone().into()),
         }
     }
 
     /// Report a custom error at the current byte offset.
     pub fn error(&self) -> Error {
-        Error::new(Span::empty(self.offset()))
+        Error::new(Span::empty(self.offset())).at_token(self.position.index)
+    }
+
+    #[doc(hidden)]
+    pub fn describe_rule(
+        &self,
+        start: Checkpoint,
+        label: &'static str,
+        mut failure: Failure,
+    ) -> Failure {
+        if let Failure::Mismatch(error) = &mut failure {
+            error.label_at(start.token_index(), label);
+        }
+        failure
+    }
+
+    #[doc(hidden)]
+    pub fn reject_predicate(&self, start: Checkpoint) -> Failure {
+        Failure::predicate_at(self.span_since(start), start.token_index())
     }
 
     /// Whether the lexer reached the end of the token stream.
@@ -321,7 +353,6 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     /// # Panics
     /// Panics if the fork belongs to another session or is behind this position.
     pub fn advance_to(&mut self, other: &Self) {
-        let start = self.offset();
         self.advance_to_cursor(other.cursor());
         other.commit_transaction();
         if self.choice == other.choice {
@@ -336,10 +367,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             self.effects.insertion = Some(insertion.clone());
         }
         for error in &other.effects.recovered {
-            if error.skipped().is_some_and(|span| span.end > start)
-                || (matches!(error.repair(), Some(Repair::Insert { .. }))
-                    && !self.effects.recovered.contains(error))
-            {
+            if !self.effects.recovered.contains(error) {
                 self.effects.recovered.push(error.clone());
             }
         }
@@ -527,9 +555,9 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     pub fn end(&self) -> Result<(), Failure> {
         match self.input.borrow_mut().at(self.position.index.0) {
             Entry::End(_) => Ok(()),
-            Entry::Token { span, .. } => {
-                Err(Error::unexpected(*span, Some(Expected::EndOfInput)).into())
-            }
+            Entry::Token { span, .. } => Err(Error::unexpected(*span, Some(Expected::EndOfInput))
+                .at_token(self.position.index)
+                .into()),
             Entry::Error { error, .. } => Err(error.clone().into()),
         }
     }
@@ -902,8 +930,12 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 let expected = Some(Expected::NegativeLookahead);
                 let mut input = self.input.borrow_mut();
                 match input.at(self.position.index.0) {
-                    Entry::Token { span, .. } => Err(Error::unexpected(*span, expected).into()),
-                    Entry::End(offset) => Err(Error::eof(*offset, expected).into()),
+                    Entry::Token { span, .. } => Err(Error::unexpected(*span, expected)
+                        .at_token(self.position.index)
+                        .into()),
+                    Entry::End(offset) => Err(Error::eof(*offset, expected)
+                        .at_token(self.position.index)
+                        .into()),
                     Entry::Error { error, .. } => Err(error.clone().into()),
                 }
             }
@@ -914,13 +946,53 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     pub fn expect(
         &mut self,
         site: u32,
+        strategy: RepairStrategy,
         expected: impl FnOnce() -> Expected,
-        terminal: impl FnOnce(&mut Self) -> Result<(), Failure>,
+        mut terminal: impl FnMut(&mut Self) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let error = match terminal(self) {
+        let failure = match terminal(self) {
             Ok(()) => return Ok(()),
-            Err(Failure::Mismatch(error)) if self.recovering => error,
+            Err(failure) if self.recovering => failure,
             Err(failure) => return Err(failure),
+        };
+        if strategy != RepairStrategy::Insert {
+            if !matches!(failure, Failure::Mismatch(_))
+                && !failure
+                    .error()
+                    .lexical()
+                    .is_some_and(|error| error.is_recoverable())
+            {
+                return Err(failure);
+            }
+            let mut fork = self.fork();
+            let span = match fork.discard_current() {
+                Ok(span) => span,
+                Err(Failure::Mismatch(_)) => return Err(failure),
+                Err(error) => return Err(error),
+            };
+            let repair = match strategy {
+                RepairStrategy::Delete => {
+                    match terminal(&mut fork) {
+                        Ok(()) => {}
+                        Err(Failure::Mismatch(_)) => return Err(failure),
+                        Err(error) => return Err(error),
+                    }
+                    Repair::Delete { span }
+                }
+                RepairStrategy::Replace => Repair::Replace {
+                    span,
+                    expected: expected(),
+                },
+                RepairStrategy::Insert => unreachable!(),
+            };
+            fork.effects
+                .recovered
+                .push(failure.into_error().with_repair(repair));
+            self.commit_from(fork);
+            return Ok(());
+        }
+        let Failure::Mismatch(error) = failure else {
+            return Err(failure);
         };
         let key = (self.position.index, site);
         let mut entry = self.insertions.as_deref();
@@ -957,6 +1029,54 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 expected: expected(),
             }));
         Ok(())
+    }
+
+    /// Discard one token or one recoverable lexer error at the current position.
+    pub fn discard_current(&mut self) -> Result<Span, Failure> {
+        let mut input = self.input.borrow_mut();
+        let (span, end) = match input.at(self.position.index.0) {
+            Entry::Token { span, .. } => (*span, span.end),
+            Entry::Error {
+                error,
+                resume: Some(end),
+            } => (error.span, *end),
+            Entry::Error {
+                error,
+                resume: None,
+            } => return Err(error.clone().into()),
+            Entry::End(offset) => {
+                return Err(Error::eof(*offset, None)
+                    .at_token(self.position.index)
+                    .into())
+            }
+        };
+        self.position.index.0 += 1;
+        self.position.offset = end;
+        Ok(span)
+    }
+
+    #[doc(hidden)]
+    pub fn recover_with<T>(
+        &mut self,
+        failure: Failure,
+        recover: impl FnOnce(&mut Self, &Error) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let start = self.cursor();
+        let error = failure.into_error();
+        let value = recover(self, &error)?;
+        if start.token_index() == self.cursor().token_index() {
+            return Err(Failure::Fatal(Error::no_progress(Span::empty(
+                self.offset(),
+            ))));
+        }
+        let consumed = Span {
+            start: start.offset(),
+            end: self.offset(),
+        };
+        self.effects
+            .recovered
+            .push(error.with_repair(Repair::Custom { consumed }));
+        Ok(value)
     }
 
     #[doc(hidden)]

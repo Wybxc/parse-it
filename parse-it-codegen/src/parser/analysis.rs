@@ -473,7 +473,7 @@ impl Atom {
             }
             (Self::NonTerminal(a), Self::NonTerminal(b)) => a == b,
             (Self::ValueCall(a, args_a), Self::ValueCall(b, args_b)) => a == b && args_a == args_b,
-            (Self::Expect(a), Self::Expect(b)) => a == b,
+            (Self::Expect(a, sa), Self::Expect(b, sb)) => a == b && sa == sb,
             (Self::PatTerminal(a), Self::PatTerminal(b)) => a == b,
             (Self::TypePterminal(a), Self::TypePterminal(b)) => a == b,
             (Self::Sub(a), Self::Sub(b)) | (Self::SpanCapture(a, ..), Self::SpanCapture(b, ..)) => {

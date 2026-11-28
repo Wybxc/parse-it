@@ -320,6 +320,7 @@ pub struct Parser {
     pub ty: syn::Type,
     pub rules: Vec<Rule>,
     pub recovery: Option<Recovery>,
+    pub label: Option<syn::LitStr>,
 }
 
 type Signatures = HashMap<syn::Ident, CallSyntax>;
@@ -391,17 +392,31 @@ struct RawParser {
 impl RawParser {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut recovery = None;
+        let mut label = None;
         for attr in input.call(Attribute::parse_outer)? {
-            if !attr.path().is_ident("recover") {
+            if attr.path().is_ident("recover") {
+                if recovery.is_some() {
+                    return Err(syn::Error::new_spanned(attr, "duplicate recover attribute"));
+                }
+                recovery = Some(Recovery::parse(attr)?);
+            } else if attr.path().is_ident("label") {
+                if label.is_some() {
+                    return Err(syn::Error::new_spanned(attr, "duplicate label attribute"));
+                }
+                let description = attr.parse_args::<syn::LitStr>()?;
+                if description.value().is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        description,
+                        "rule labels cannot be empty",
+                    ));
+                }
+                label = Some(description);
+            } else {
                 return Err(syn::Error::new_spanned(
                     attr,
-                    "expected a recover attribute",
+                    "expected a recover or label attribute",
                 ));
             }
-            if recovery.is_some() {
-                return Err(syn::Error::new_spanned(attr, "duplicate recover attribute"));
-            }
-            recovery = Some(Recovery::parse(attr)?);
         }
         let vis = input.parse::<syn::Visibility>()?;
         let name = input.parse::<syn::Ident>()?;
@@ -442,6 +457,7 @@ impl RawParser {
                 ty,
                 rules: Vec::new(),
                 recovery,
+                label,
             },
             body: content.parse()?,
         })
@@ -461,11 +477,14 @@ impl RawParser {
 }
 
 #[derive(Debug, Clone)]
-pub struct Recovery {
-    pub until: Vec<syn::LitStr>,
-    pub before: Vec<syn::LitStr>,
-    pub balanced: Vec<(syn::LitStr, syn::LitStr)>,
-    pub fallback: syn::Expr,
+pub enum Recovery {
+    Synchronize {
+        until: Vec<syn::LitStr>,
+        before: Vec<syn::LitStr>,
+        balanced: Vec<(syn::LitStr, syn::LitStr)>,
+        fallback: Box<syn::Expr>,
+    },
+    Custom(syn::Path),
 }
 
 impl Recovery {
@@ -474,7 +493,15 @@ impl Recovery {
         let mut before = None;
         let mut fallback = None;
         let mut balanced = Vec::new();
+        let mut custom = None;
         attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("using") {
+                if custom.is_some() {
+                    return Err(meta.error("duplicate custom recovery expression"));
+                }
+                custom = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
             if meta.path.is_ident("balanced") {
                 let content;
                 syn::parenthesized!(content in meta.input);
@@ -505,7 +532,7 @@ impl Recovery {
                 return Ok(());
             } else {
                 return Err(meta.error(
-                    "expected until(...), before(...), balanced(...), or with = expression",
+                    "expected until(...), before(...), balanced(...), with = expression, or using = path",
                 ));
             };
             if target.is_some() {
@@ -526,18 +553,29 @@ impl Recovery {
             );
             Ok(())
         })?;
+        if let Some(custom) = custom {
+            if until.is_some() || before.is_some() || !balanced.is_empty() || fallback.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &attr,
+                    "using = path defines the entire recovery",
+                ));
+            }
+            return Ok(Self::Custom(custom));
+        }
         if until.is_none() && before.is_none() {
             return Err(syn::Error::new_spanned(
                 &attr,
                 "expected until(...) or before(...)",
             ));
         }
-        Ok(Self {
+        Ok(Self::Synchronize {
             until: until.unwrap_or_default(),
             before: before.unwrap_or_default(),
             balanced,
-            fallback: fallback
-                .ok_or_else(|| syn::Error::new_spanned(&attr, "missing with = expression"))?,
+            fallback: Box::new(
+                fallback
+                    .ok_or_else(|| syn::Error::new_spanned(&attr, "missing with = expression"))?,
+            ),
         })
     }
 }
@@ -777,7 +815,7 @@ pub enum Atom {
     Empty(proc_macro2::Span),
     End(proc_macro2::Span),
     Cut(proc_macro2::Span),
-    Expect(syn::Lit),
+    Expect(syn::Lit, RepairStrategy),
     Library(Library, Vec<Production>, proc_macro2::Span),
     SpanCapture(Box<Production>, bool, proc_macro2::Span),
     Bounded(Box<Atom>, Box<syn::Expr>, Option<Box<syn::Expr>>),
@@ -794,6 +832,28 @@ pub enum Atom {
     Optional(Box<Atom>),
     LookAhead(Box<Atom>),
     LookAheadNot(Box<Atom>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairStrategy {
+    Insert,
+    Delete,
+    Replace,
+}
+
+impl syn::parse::Parse for RepairStrategy {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let name = input.parse::<syn::Ident>()?;
+        match name.to_string().as_str() {
+            "insert" => Ok(Self::Insert),
+            "delete" => Ok(Self::Delete),
+            "replace" => Ok(Self::Replace),
+            _ => Err(syn::Error::new(
+                name.span(),
+                "expected insert, delete, or replace",
+            )),
+        }
+    }
 }
 
 impl Atom {
@@ -874,8 +934,13 @@ impl Atom {
                 input.advance_to(&peek);
                 input.parse::<Token![<]>()?;
                 let literal = input.parse()?;
+                let strategy = if input.parse::<Option<Token![,]>>()?.is_some() {
+                    input.parse()?
+                } else {
+                    RepairStrategy::Insert
+                };
                 input.parse::<Token![>]>()?;
-                return Ok(Atom::Expect(literal));
+                return Ok(Atom::Expect(literal, strategy));
             }
             if (ident == "Spanned" || ident == "Lexeme") && peek.peek(Token![<]) {
                 input.advance_to(&peek);
