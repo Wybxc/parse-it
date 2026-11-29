@@ -112,7 +112,7 @@ The differential tests exercise the generated implementation and help find count
 
 ## Typed judgments and machine-checked laws
 
-A resolved expression has a judgment `Γ; Σ ⊢ p : C ! ε`. `Γ`
+A resolved expression has a judgment `Γ; Σ ⊢ p : C ! ε ▷ D`. `Γ`
 contains lexical rule names and grammar parameters. `Σ` describes runtime
 arguments and available context. `C` is the ordered capture shape and
 `ε` keeps the effects for value and recognition execution. Sequence
@@ -124,11 +124,20 @@ in the scope where the argument's Rust code was defined.
 The compiler uses these distinctions when it specializes templates, lowers a
 literal choice, erases unused construction work, and decides whether a rule
 can be memoized, deferred, or replayed after an edit. Opaque Rust code
-contributes a conservative effect.
+contributes a conservative effect. `D` classifies a capture's demand at a
+construction boundary. A rule argument, bound or predicate can require an
+immediate value, while construction can use a typed plan. See
+[Demand and selected derivations](derivation.md) for the compiler's current
+rules and fallback conditions.
 
-The [Rocq model](https://github.com/Wybxc/parse-it/blob/081eeff/proofs/Grammar.v)
-machine-checks the capture monoid, capture erasure, typed instantiation,
-pure prefix distribution, dispatch on distinct literal heads, valid memo
-replay, and skipping a failed longest-match continuation. The model is
-small enough to state its conditions directly. Rust differential tests
-check the corresponding generated execution paths.
+The chapters on [recognition](recognition.md), [capture shapes](capture.md),
+[derivations](derivation.md), [memoization](memoization.md), and
+[lexer selection](lexer.md#an-endpoint-law) contain the definitions and
+Rocq proofs they discuss. The model states each theorem's assumptions.
+Rust differential tests check the corresponding generated execution paths.
+
+For an optional local proof check, run `python3 docs/check-semantics.py`
+from the repository root with Rocq or Coq installed. The command assembles
+the code blocks in a temporary directory. This uses the Markdown as the
+source of the model, following the literate approach explored by
+[Alectryon](https://pit-claudel.fr/clement/papers/alectryon-SLE20.pdf).

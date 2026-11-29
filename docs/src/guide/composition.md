@@ -89,6 +89,26 @@ mod grammar {
 
 The include paths are relative to the consuming crate root. The compiler analyzes included rules as part of the same grammar, and Cargo tracks the files. The current implementation cannot give every Rust type error inside a fragment a native source span; grammar-specific diagnostics can identify the fragment and declaration.
 
+To give a file its own grammar namespace, declare a file module.
+
+```rust,ignore
+#[parser]
+mod grammar {
+    type Lexer = super::lex::Tokens;
+
+    #[path = "grammar/expressions.pit"]
+    pub mod expressions;
+    use expressions::Expr;
+
+    pub Program { Expr end => self, }
+}
+```
+
+The fragment can have its own `use` declarations. A bare `mod expressions;`
+at an inline parser root searches `src/expressions.pit` and
+`src/expressions/mod.pit`. The [Lua example](validation.md#lua-54-source-syntax)
+uses file modules for its mutually dependent expressions and statements.
+
 ## Give rules a namespace
 
 A file split alone does not prevent two files from defining the same name. Grammar namespaces address that problem. Use nested `mod` blocks and `use` declarations inside the parser module.
@@ -155,6 +175,49 @@ fn main() {
 
 The handwritten function works over the same input session. Its unsuccessful match is speculative, so an alternative can try from the original position. `#[consumes_input]` is a contract: a successful external rule must advance the token stream, and the runtime checks it. Do not use the annotation for a parser that may return successfully without consuming an event.
 
-A compiled external rule can also delegate to a compatible parser in another crate. To share grammar source across crates, a library may export a `macro_rules!` wrapper that passes the combined DSL to `parse_it!`.
+A compiled external rule can also delegate to a compatible parser in another crate. To specialize shared grammar source in the consuming crate, have an exported macro pass grammar tokens to a callback. The callback puts the rules in its grammar before `parse_it!` sees them.
+
+```rust
+use parse_it::{parse_it, ParseIt};
+
+// A grammar library can export this macro from its crate root.
+#[macro_export]
+macro_rules! list_grammar {
+    ($consumer:ident) => {
+        $consumer! {
+            pub CommaList<Item> -> Vec<Item::Output> {
+                first:Item rest:(',' Item)* => {
+                    let mut items = vec![first];
+                    items.extend(rest);
+                    items
+                },
+            }
+        }
+    };
+}
+
+macro_rules! language {
+    ($($shared:tt)*) => {
+        parse_it! {
+            #[parser]
+            mod grammar {
+                type Lexer = parse_it::CharLexer;
+                mod shared { $($shared)* }
+                use shared::CommaList;
+                Word { @['a' | 'b'] => self, }
+                pub Words { CommaList<Word> => self, }
+            }
+        }
+    };
+}
+
+list_grammar!(language);
+
+fn main() {
+    assert_eq!(grammar::Words::default().parse("a,b").unwrap(), ['a', 'b']);
+}
+```
+
+A separate package can invoke `grammar_library::list_grammar!(language);` through its Cargo dependency. The template specializes to the consumer's `Word` rule, and the combined expansion participates in the same effect and recursion analysis. The predefined patterns additionally preserve silent capture shapes. The list primitives also use the runtime's recovery-aware progress handling.
 
 Next: [Context, parameters, and state](context-state.md).

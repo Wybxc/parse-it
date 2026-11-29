@@ -29,7 +29,13 @@
 # Under the hood
 
 - [Parser and capture semantics](semantics/parser.md)
+- [Ordered recognition](semantics/recognition.md)
+- [Capture shapes and typed arguments](semantics/capture.md)
+- [Demand and selected derivations](semantics/derivation.md)
 - [Effects and execution modes](semantics/effects.md)
+- [Greedy repetition and recursive seed growth](semantics/recursion.md)
+- [What can a cache replay?](semantics/memoization.md)
+- [Which reads survive a source edit?](semantics/incremental.md)
 - [Lexer selection and effects](semantics/lexer.md)
 
 # Essays

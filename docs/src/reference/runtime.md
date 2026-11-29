@@ -56,7 +56,7 @@ assert!(rule.check_input(&input, (2,)).is_err());
 assert_eq!(input.offset(), 0);
 ```
 
-See [entry.rs](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/src/entry.rs) for the full trait.
+See [entry.rs](https://github.com/Wybxc/parse-it/blob/defa024/parse-it/src/entry.rs) for the full trait.
 
 ## Input positions and handwritten parsers
 
@@ -81,6 +81,11 @@ See [entry.rs](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/src/entry
 A failed terminal match does not advance the original parser cursor. Checkpoints must not be used across sessions or to move a parser backwards. A speculative branch shares buffered input; it does not clone and rerun the lexer. Use nested transactions in last-in, first-out order. Arbitrary global Rust side effects are not rolled back by forking.
 
 `ResourceLimits` bounds active rule invocations, consecutive virtual tokens, consecutive empty bounded-repeat successes, and committed zero-width repairs. Limit errors are not ordinary backtracking failures.
+
+`parser.with_limits(limits)` wraps a generated ordinary entry in
+`parse_it::parser::Configured<P>`. Its source-based methods and syntax
+sessions use those limits through `ParseEntry`. When calling `parse_stream`
+on an existing `ParserState`, configure that state at construction.
 
 ## Output and diagnostic types
 
@@ -128,4 +133,4 @@ The consumed range covers accepted events. The inspected range can extend farthe
 
 `replaced` is a half-open UTF-8 byte range in the old source. An invalid edit returns `SyntaxEditError::InvalidEdit` and leaves session history intact. A `reparse_with` callback returning a tree for a different source produces `SyntaxEditError::SourceMismatch`.
 
-Rule replay requires a replayable lexer and a successful strict recognition result from an eligible nonrecursive rule without parameters. Generated rules with effectful recognition or a runtime environment, and parser modules with debugging enabled or optimization disabled, use normal rule evaluation. Parameterized and managed entries can use `reparse_with` with a closure. See [Updating a syntax tree after an edit](../guide/syntax-edits.md).
+Rule replay requires a replayable lexer and a successful strict recognition result from an eligible nonrecursive rule without parameters. With `CharLexer`, a rule that started in the unchanged suffix can also reuse its result with relocated bytes, event ranges and diagnostics. Generated lexers retain prefix reuse. Generated rules with effectful recognition or a runtime environment, and parser modules with debugging enabled or optimization disabled, use normal rule evaluation. Parameterized and managed entries can use `reparse_with` with a closure. See [Updating a syntax tree after an edit](../guide/syntax-edits.md).

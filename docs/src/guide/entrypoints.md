@@ -39,6 +39,20 @@ assert!(session.is_empty());
 
 A lexer event position is distinct from a byte offset. For example, a virtual indentation token may consume no bytes but still advance the stream. Complete parsing checks the token stream, accepting trailing trivia skipped by the lexer.
 
+A generated ordinary entry can use custom budgets for all source-based
+modes. Apply `with_limits` once, then use the same parser methods.
+
+```rust,ignore
+let parser = grammar::Word::default().with_limits(parse_it::ResourceLimits {
+    max_rule_depth: 256,
+    ..parse_it::ResourceLimits::default()
+});
+assert_eq!(parser.parse("a").unwrap(), 'a');
+```
+
+`SyntaxSession` also uses the configured budgets. A session already supplied
+to `parse_stream` keeps its own limits.
+
 ## Parameters and environments
 
 A public parameterized rule accepts its arguments after the source or stream, as in `parser.parse(source, count)`. A managed rule uses the method suffix corresponding to its environment. Use `parse_with_context`, `parse_with_state`, `parse_with_recognition`, or `parse_with` for combinations. Environment arguments come before rule arguments, in the order context, construction state, recognition state. Prefix, stream, check, recovery, and syntax methods follow the same convention. Generic Rust code can use [`ParseEntry`](../reference/runtime.md#parseentry-for-generic-libraries) to call any of the generated entries through a common trait.

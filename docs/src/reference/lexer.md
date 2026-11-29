@@ -33,7 +33,7 @@ The default selector chooses the greatest matched byte length and, among ties, t
 
 A lexer can declare parameters for sublexer use. The named-inclusion form and the explicit call form are different: inclusion contributes rules to the selecting lexer; a call starts a nested invocation after a rule has matched. Included lexers cannot require arguments. Recursive inclusion is rejected. A nested lexer has its own selector and uses the caller's source cursor; an unfinished nested token can report an EOF error. When composing lexers, keep the distinction between the current matched text and the full returned token span.
 
-For a tested example of a quoted string and nested lexer, consult [lexing.rs](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/examples/lexing.rs).
+For a tested example of a quoted string and nested lexer, consult [lexing.rs](https://github.com/Wybxc/parse-it/blob/defa024/parse-it/examples/lexing.rs).
 
 ## The `LexIt` interface
 
@@ -77,6 +77,8 @@ The embedded image is limited to 64 KiB per byte order. A pattern using a Unicod
 
 ## Replay across source edits
 
-For generated lexers, `#[parse_it(replay_lexer = true)]` opts into reuse of anchored selections by `SyntaxSession`. With lexer debugging enabled the generated lexer leaves replay disabled. `CharLexer` already sets `LexIt::REPLAYABLE` to `true`. Handwritten lexers default to `false` and can set the constant to `true` if rescanning the same prefix in a fresh lexer reproduces its events and effects.
+Generated lexers enable anchored selection replay when all expanded actions use repeatable forms, such as literal or tuple values, the matched lexeme, or plain skip and stop actions. An opaque or fallible action requires an explicit `#[parse_it(replay_lexer = true)]` promise that rescanning the same prefix reproduces the same events and effects. Set `replay_lexer = false` to disable inference. Debugging also disables replay.
+
+`CharLexer` already sets `LexIt::REPLAYABLE` to `true`. Handwritten lexers default to `false` and can opt in under the same prefix contract.
 
 Read source through the input API so edits can invalidate dependent entries. `LexerInput::source()` records a dependency on the whole source, including EOF. The ordered selector also records this dependency conservatively. Replay saves match selection work. The lexer still runs actions to produce values for the new token buffer. See the [syntax session example](../guide/syntax-edits.md#reuse-lexer-selections-and-strict-rule-results).

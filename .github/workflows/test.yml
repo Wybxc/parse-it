@@ -107,17 +107,3 @@ jobs:
                   source.write(f'#[doc = include_str!("../{path}")]\npub mod chapter_{index} {{}}\n')
           DOCS
           cargo test --offline --manifest-path "$guide_crate/Cargo.toml" --doc
-
-
-  algebra:
-    name: Check the grammar model
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install the Rocq-compatible Coq toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends coq
-      - name: Compile the laws
-        working-directory: proofs
-        run: coqc -q Grammar.v

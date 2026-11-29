@@ -88,7 +88,7 @@ The code generator propagates separate effect sets for value and recognition mod
 
 Within an invocation, ordinary value mode can reuse safe strict mismatches. Recognition mode can reuse successful end positions with diagnostic hints, inspected extents and syntax events when tracing. A mutable environment disables automatic rule memoization.
 
-`SyntaxSession` keeps a separate cache across revisions. It can replay a successful strict rule result in the unchanged prefix if the rule's recognition effects qualify and all events it depended on are still valid. The dependency includes speculative reads and any farther reads by the lexer. See [syntax sessions](../guide/syntax-edits.md#reuse-lexer-selections-and-strict-rule-results).
+`SyntaxSession` keeps a separate cache across revisions. It can replay a successful strict rule result if the rule's recognition effects qualify and all events it depended on are still valid. The dependency includes speculative reads and any farther reads by the lexer. The [incremental chapter](incremental.md) describes prefix reuse and suffix relocation for character events.
 
 ## 7. Recursive growth and repair
 
@@ -98,10 +98,10 @@ Recovery makes the choice of candidate particularly important. A strict probe du
 
 Eager seed growth uses cloneable outputs, and general seed growth rejects mutable environments. For common direct left-recursive expression forms, loop lowering moves the accumulating AST. In the opt-in derivation fragment, the cache keeps a shared construction plan and the value phase executes selected plans via an explicit stack.
 
-Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler checks that a rule and all its dependencies use the [supported grammar operations](../reference/grammar.md#left-recursion). A module with a runtime environment or debugging enabled keeps eager construction. When a predicate in another rule needs a deferred value, the emitter builds it before evaluating the predicate.
+Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler follows [capture demand](derivation.md) to keep dependencies available for recognition. A module with a mutable environment or debugging enabled keeps eager construction. A read-only context may still guide a predicate, and a predicate that needs a deferred operand materializes it immediately.
 
 ## 8. Evidence and limits
 
 Tests cover rollback through both kinds of lookahead, failed complete entries, nested transaction policies, committed recovery in recursive components, memo transparency under depth limits, and syntax tracing across overlapping forks. The independent recognition model covers a smaller fragment; the Rust integration tests exercise richer behavior.
 
-The [Rocq model](parser.md#typed-judgments-and-machine-checked-laws) proves memo transparency when a cached observation equals the result on the same input. Transactional state, recovery and Rust actions are covered by the operational contracts and integration tests above. See [Examples and validation](../guide/validation.md) for reproduction commands.
+The [memoization chapter](memoization.md) proves transparency for a pure model when a cached observation equals the result on the same input. Transactional state, recovery and Rust actions are covered by the operational contracts and integration tests above. See [Examples and validation](../guide/validation.md) for reproduction commands.

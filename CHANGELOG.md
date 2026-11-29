@@ -25,11 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Language examples, independent reference and generated-code differential tests, and parsing benchmarks.
 - A shared parser entry protocol and prefix, stream, recovery, and syntax APIs for parameterized and managed rules.
 - Native grammar modules and imports, `Item::Output` for templates, and output inference for forwarding rules.
+- File modules with `mod name;` and crate-relative `#[path]`, and a shared `with_limits` adapter for generated ordinary entries.
 - Edit-aware syntax trees with stable source-token identities and green node sharing.
 - RFC 8259 JSON and CommonMark fenced-block conformance tests.
 - Dense and embedded DFA backends with a Thompson fallback.
 - Prefix computation replay for edited syntax sessions and opt-in deferred AST construction.
+- Demand-driven construction through structured captures, value arguments and named predicates. Eligible character-stream syntax rules can be relocated beyond an edit.
+- Automatic lexer replay for repeatable actions and one priority lookup per selected dense DFA match.
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
+- CommonMark ATX heading checks and optional Rocq checking from the semantics chapters.
 
 ### Fixed
 

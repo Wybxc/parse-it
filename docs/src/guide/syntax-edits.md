@@ -60,14 +60,13 @@ For this reason the tree tracks both **consumed** and **inspected** event ranges
 
 ## Reuse lexer selections and strict rule results
 
-`SyntaxTree::reparse_with` builds a fresh tree through its callback and then shares eligible syntax nodes. For repeated edits with an ordinary `ParseIt` entry, `SyntaxSession` can also skip matcher transitions and reuse successful strict rule results in the unchanged prefix.
+`SyntaxTree::reparse_with` builds a fresh tree through its callback and then shares eligible syntax nodes. For repeated edits with an ordinary `ParseIt` entry, `SyntaxSession` can also skip matcher transitions and reuse successful strict rule results in unchanged regions.
 
 ```rust
 use parse_it::{parse_it, ParseIt, Span, SyntaxSession};
 
 parse_it! {
     #[lexer]
-    #[parse_it(replay_lexer = true)]
     mod lex {
         pub Tokens -> () {
             r"\s+" => continue,
@@ -101,8 +100,15 @@ fn main() {
 
 Start a history with `session.parse(source)`, then pass each returned tree to the next `reparse` call. A tree from another history starts fresh evaluation. `reuse()` reports lexer selections and rule evaluations saved during the latest update. These counts are separate from token IDs and shared green nodes.
 
-The compiler selects rules whose strict recognition results can be replayed. `CharLexer` supports replay by default. For a generated lexer, the opt-in attribute is a promise that its actions and sublexers reproduce the same events and effects on the same prefix. Lexer actions run again when the buffer needs their token values. See the [lexer reference](../reference/lexer.md#replay-across-source-edits) for the contract.
+The compiler selects rules whose strict recognition results can be replayed. `CharLexer` supports replay by default. The generated lexer above qualifies automatically because it only skips trivia and emits unit tokens. More general actions may opt in when they reproduce the same events and effects on the same prefix. Lexer actions run again when the buffer needs their token values. See the [lexer reference](../reference/lexer.md#replay-across-source-edits) for the contract.
 
-An edit invalidates computations whose inspected ranges cross the edit, even when their consumed text is unchanged. Recovery and rules that depend on opaque recognition effects are evaluated normally. The changed suffix is evaluated again, and matching suffix leaves can still retain their token IDs through the tree edit API.
+An edit invalidates computations that started before the edit and read
+into or across it, even when their consumed text is unchanged. With
+`CharLexer`, each Unicode scalar forms one event. The session can relocate
+certified rules that began after the old edit range, shifting both byte
+positions and event indices. Regex and handwritten lexers retain the
+prefix policy because an earlier edit can change their suffix boundaries.
+Recovery uses the ordinary evaluation path. Matching suffix leaves can
+retain their token IDs independently of computation reuse.
 
 For the underlying ideas, see [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf) and [Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).

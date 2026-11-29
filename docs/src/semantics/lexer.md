@@ -65,3 +65,34 @@ Dense DFA, its embedded form, and Thompson NFA select the same rule ID and endpo
 Tests compare endpoints and source spans, enumerate prefix matches, isolate matcher identities, and bound the work on the adversarial input. Match observations record the farthest byte read, including lookahead and EOF. An observation is reusable across a source edit only when its dependency ends at or before the first replaced byte. The ordered regex selector conservatively depends on the whole source. Lexer actions produce the token values again when the new buffer requests them.
 
 The implementation relies on `regex-automata` for automaton construction; the selection loop and failure table implement the grammar's lexer policy. The present evidence is a scoped complexity argument plus differential tests, not a formal verification of the entire regex dependency. See [Examples and validation](../guide/validation.md) for measured data and [Lexer grammar reference](../reference/lexer.md) for the user-facing API.
+
+## An endpoint law
+
+Suppose the matched rule at each endpoint is already the earliest accepting
+declaration, with `None` for endpoints that accept nothing. A tail with no
+accepting endpoint can be ignored without changing the selected rule.
+
+```coq
+Fixpoint longest {Rule} (candidates : list (option Rule)) : option Rule :=
+  match candidates with
+  | [] => None
+  | candidate :: rest =>
+      match longest rest with Some rule => Some rule | None => candidate end
+  end.
+
+Lemma longest_append {Rule} (prefix suffix : list (option Rule)) :
+  longest (prefix ++ suffix) =
+  match longest suffix with Some rule => Some rule | None => longest prefix end.
+Proof.
+  induction prefix as [|head rest IH]; simpl.
+  - destruct (longest suffix); reflexivity.
+  - rewrite IH. destruct (longest suffix); reflexivity.
+Qed.
+
+Theorem skip_failed_continuation {Rule} (prefix tail : list (option Rule)) :
+  longest tail = None -> longest (prefix ++ tail) = longest prefix.
+Proof. intros Failed; now rewrite longest_append, Failed. Qed.
+```
+
+This law is about a list of observations. The matcher tests check that its
+failed-configuration table supplies the required premise on real inputs.

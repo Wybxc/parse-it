@@ -18,12 +18,12 @@ cargo run -p parse-it --example calc
 | `json` | A full data format, borrowed values and modular grammar |
 | `lua` | Lua 5.4 expressions, statements, a borrowing AST and editor syntax trees |
 | `toml` | A structured-data subset and line recovery |
-| `markdown` | Top-level fenced code blocks and dynamic delimiters |
+| `markdown` | Top-level fenced code blocks, ATX headings and dynamic delimiters |
 | `python` | A language subset with indentation and virtual tokens |
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/081eeff/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/defa024/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -69,7 +69,7 @@ See [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html) and the [pinned corp
 
 ### CommonMark fenced code blocks
 
-The Markdown example is not a complete CommonMark parser. It recognizes top-level fenced code blocks, with the opening determining the closing marker and minimum width. It handles indentation, backtick and tilde fences, line endings, and a fence ending at EOF. Other lines remain raw text; the language field comes from the first raw word of the info string.
+The Markdown example recognizes top-level fenced code blocks and ATX headings. For a fence, the opening determines the closing marker and minimum width. The lexer and rules account for indentation, line endings and an open fence ending at EOF. The language field comes from the first raw word of the info string. Other blocks remain raw lines.
 
 CI uses 28 cases from section 4.5 of CommonMark 0.31.2, excluding the block-quote case outside the top-level grammar. The workflow verifies the downloaded corpus checksum.
 
@@ -80,12 +80,27 @@ PARSE_IT_COMMONMARK_SPEC=/path/to/spec.json \
 
 See the [specification section](https://spec.commonmark.org/0.31.2/#fenced-code-blocks).
 
+### CommonMark ATX headings
+
+The example extracts the heading level and a borrowed slice of raw inline
+content. Grammar tests cover trailing markers, escaping, CRLF and EOF.
+The corpus check compares heading presence and levels for all 18 examples
+in section 4.2 of CommonMark 0.31.2. Inline formatting stays in the slice.
+
+```sh
+PARSE_IT_COMMONMARK_SPEC=/path/to/spec.json \
+  cargo test --locked -p parse-it --example markdown published_commonmark_atx_headings
+```
+
+See the [heading specification](https://spec.commonmark.org/0.31.2/#atx-headings).
+
 ### Lua 5.4 source syntax
 
 The Lua example parses the full statement and expression grammar on UTF-8
 sources. Its handwritten lexer handles long brackets, escapes and numeric
-lexemes. Nested native grammar modules separate statements and expression
-precedence, and a template supplies left-associative levels. Source
+lexemes. Grammar file modules separate statements and expression precedence,
+and a template supplies left-associative levels. The entry uses
+`ParseIt::with_limits` for its precedence layers. Source
 literals retain their raw spelling. Compilation and static scope checking
 are separate from this syntax front end. [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/manual.html#9)
 
@@ -138,39 +153,70 @@ When comparing other libraries, match their work: use the same input, equivalent
 cargo run --release --locked --manifest-path benchmarks/lexer/Cargo.toml
 ```
 
-The benchmark compares each token and byte span before timing four
-executors. The hot workload includes keywords, identifiers, numbers,
-operators and whitespace so every executor returns the same observations.
-One optimized Apple Silicon run produced the following results.
+The benchmark verifies tokens and byte spans before timing the hot
+workload of keywords, identifiers, numbers, operators and whitespace.
+Each runtime stage computes the same checksum. An optimized Apple Silicon
+run with Rust 1.95 produced these measurements.
 
 | Executor | Warm throughput | Cold first token |
 | --- | ---: | ---: |
-| Thompson NFA | 30.7 MiB/s | 16.19 µs |
-| Dense DFA | 102.4 MiB/s | 32.25 µs |
-| Embedded Dense DFA | 101.8 MiB/s | 1.04 µs |
-| Logos 0.16.1 | 1,050 MiB/s | — |
+| Thompson NFA | 31.4 MiB/s | 13.4 µs |
+| Dense DFA | 104.0 MiB/s | 32.1 µs |
+| Embedded Dense DFA | 115.8 MiB/s | 1.0 µs |
+| Logos 0.16.1 | 1,062.0 MiB/s | — |
+| Dense selector with lexer state and spans | 136.3 MiB/s | — |
+| Parse It lexer and token buffer | 62.4 MiB/s | — |
+| Logos adapter and Parse It token buffer | 95.3 MiB/s | — |
 
 The cold measurements time a fresh thread's first selector invocation
 after launching the thread. The NFA used 2,176 bytes and the dense
 automaton 3,172 bytes by the library's heap-size estimate. One endian
-image contains 3,836 bytes. The embedded module took about 134 µs to
+image contains 3,836 bytes. The embedded module took about 137 µs to
 expand and rendered about 20 KB of macro output, compared with 54 µs
 and 2.3 KB for the default module. Its output includes both endian images
 and rustc compiles the selected one. The size is the printed expansion.
-The embedded backend is an explicit cold-start option. [Logos Handbook](https://logos.maciej.codes/)
+The benchmark includes a working `LexIt` adapter for these stateless
+Logos rules. Applications can choose the adapter when the lexer already
+defines their tokenization contract. [Logos Handbook](https://logos.maciej.codes/)
+
+For profiling, set `PARSE_IT_LEX_PROFILE` to `selector`, `dense`, `buffer`
+or `logos` and raise `PARSE_IT_LEX_CASES`. A 1 ms sampling run of the
+original dense stage found its largest hot spot in `DenseMatcher::search`.
+The buffered stage also spent time in token-buffer lookup and span
+construction. After moving the priority lookup to the final accepting
+endpoint, the median generated dense throughput went from 81.4 to
+92.5 MiB/s across three alternating 270-scan trials. The dense selector
+went from 86.2 to 97.2 MiB/s, and the buffered stage from 54.3 to
+58.9 MiB/s. The [lexer semantics chapter](../semantics/lexer.md) gives the
+selection and failed-continuation contracts preserved by the change.
 
 ### Derivations and source edits
 
-The mutual-recursion benchmark in `benches/parsing.rs` gives both
-strategies the same 301-node output. With 16 iterations on Apple Silicon,
-eager growth took 1.374 ms with about 46,371 allocations per operation.
-Deferred construction took 0.088 ms and about 1,844 allocations. Peak
-allocation increased from 57,230 to 84,400 bytes.
+The parser benchmark compares equal outputs for a 301-node mutual
+recursion, a dependent list of 1,024 spanned strings, and an editor
+alternating insertion and deletion at the start of a 4,096-character
+document. In one 20-iteration Apple Silicon run, it measured the
+following time, allocation count and additional peak bytes.
 
-The editor tests compare 600 successive UTF-8 edits against fresh syntax
-trees, checking node structure, diagnostics and completion. A separate case
-checks invalidation when the lexer inspects beyond a token's matched span.
-Replay statistics count reused computations separately from tree sharing.
+| Workload | Mode | ms/op | Allocations/op | Peak bytes |
+| --- | --- | ---: | ---: | ---: |
+| Mutual recursion | Eager | 1.373 | 46,371 | 57,230 |
+| Mutual recursion | Deferred | 0.086 | 1,844 | 84,400 |
+| Dependent list | Eager | 0.259 | 2,078 | 241,844 |
+| Dependent list | Deferred | 0.478 | 13,397 | 590,536 |
+| Character-stream edit | Fresh pass with tree sharing | 2.033 | 28,758 | 2,589,536 |
+| Character-stream edit | Suffix replay with tree sharing | 2.885 | 20,583 | 3,277,856 |
+
+Plan allocation can dominate inexpensive dependent-list actions, so
+deferred construction remains opt-in. Character-stream replay saved
+allocations in this edit workload, while cache relocation and syntax
+trace work increased elapsed time and peak memory.
+
+The editor tests compare 900 successive UTF-8 edits across generated and
+character lexers with fresh syntax passes. They check structure,
+diagnostics and completion. Additional cases exercise lookahead and
+lexer reads beyond consumed text. Replay statistics track reused
+computations separately from tree sharing.
 
 ```sh
 cargo test --locked -p parse-it --test lex_backends --test incremental --test derivation
@@ -178,6 +224,7 @@ cargo test --locked -p parse-it --test lex_backends --test incremental --test de
 
 ### Machine-checked grammar model
 
-From a copy of `proofs/Grammar.v`, run `rocq compile -q Grammar.v`
-or `coqc -q Grammar.v`. The model and the generated-code differential
-tests exercise different observations. See [Parser and capture semantics](../semantics/parser.md).
+The semantics chapters contain the Rocq model in Markdown. For an optional
+proof check with Rocq or Coq installed, run `python3 docs/check-semantics.py`.
+The abstract model and generated-code differential tests exercise different
+observations. See [Parser and capture semantics](../semantics/parser.md).
