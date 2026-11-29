@@ -1,0 +1,21 @@
+
+fn verify<P, Q>(case: usize, plain: &P, optimized: &Q, expected: &[Option<usize>])
+where
+    P: for<'src> ParseIt<Output<'src> = usize>,
+    Q: for<'src> ParseIt<Output<'src> = usize>,
+{
+    for (source, expected) in INPUTS.iter().zip(expected) {
+        let baseline = plain.parse_prefix(source);
+        let accelerated = optimized.parse_prefix(source);
+        assert_eq!(baseline, accelerated, "optimization case {case}: {source:?}");
+        let observed = baseline.ok().map(|prefix| {
+            assert_eq!(prefix.output, prefix.consumed.end);
+            prefix.consumed.end
+        });
+        assert_eq!(observed, *expected, "model case {case}: {source:?}");
+        let complete = expected.is_some_and(|end| end == source.len());
+        assert_eq!(plain.parse(source).is_ok(), complete, "parse case {case}: {source:?}");
+        assert_eq!(plain.check(source).is_ok(), complete, "plain check case {case}: {source:?}");
+        assert_eq!(optimized.check(source).is_ok(), complete, "optimized check case {case}: {source:?}");
+    }
+}

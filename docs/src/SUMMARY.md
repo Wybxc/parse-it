@@ -14,6 +14,8 @@
 
 # Semantics
 
+- [Parser and capture semantics](./semantics/parser.md)
+- [Effects and execution modes](./semantics/effects.md)
 - [Lexer selection and effects](./semantics/lexer.md)
 
 # Blog
