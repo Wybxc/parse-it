@@ -46,8 +46,25 @@ jobs:
           sha256sum --check <<'CHECKSUM'
           d431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20  target/commonmark-spec.json
           CHECKSUM
+      - name: Build the Lua 5.4.9 reference compiler and fetch its corpus
+        run: |
+          mkdir -p target/lua54
+          cd target/lua54
+          curl --fail --retry 3 --silent --show-error \
+            https://www.lua.org/ftp/lua-5.4.9.tar.gz -o lua-5.4.9.tar.gz
+          curl --fail --retry 3 --silent --show-error \
+            https://www.lua.org/tests/lua-5.4.9-tests.tar.gz -o lua-5.4.9-tests.tar.gz
+          sha256sum --check <<'CHECKSUM'
+          2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6  lua-5.4.9.tar.gz
+          7d971845f545ffc09fbb3128a86b2c6524161c70d0fdf0154a16e8c00c343fca  lua-5.4.9-tests.tar.gz
+          CHECKSUM
+          tar -xzf lua-5.4.9.tar.gz
+          tar -xzf lua-5.4.9-tests.tar.gz
+          make -C lua-5.4.9 -j 2 generic
       - name: Run tests and examples
         env:
+          PARSE_IT_LUA_TEST_SUITE: ${{ github.workspace }}/target/lua54/lua-5.4.9-tests
+          PARSE_IT_LUAC: ${{ github.workspace }}/target/lua54/lua-5.4.9/src/luac
           PARSE_IT_COMMONMARK_SPEC: ${{ github.workspace }}/target/commonmark-spec.json
           PARSE_IT_JSON_TEST_SUITE: ${{ github.workspace }}/target/json-testsuite
         run: cargo test --locked --workspace --all-features --all-targets
@@ -82,3 +99,17 @@ jobs:
           #![doc = include_str!("../syntax-edits.md")]
           DOCS
           cargo test --offline --manifest-path "$guide_crate/Cargo.toml" --doc
+
+
+  algebra:
+    name: Check the grammar model
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rocq-compatible Coq toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends coq
+      - name: Compile the laws
+        working-directory: proofs
+        run: coqc -q Grammar.v
