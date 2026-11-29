@@ -66,8 +66,19 @@ jobs:
       - name: Test the guide snippets
         if: matrix.toolchain == 'stable'
         run: |
-          cargo build --locked -p parse-it --lib
-          for guide in development-migration syntax-edits; do
-            rustdoc --edition=2021 --test "docs/src/guide/$guide.md" \
-              --extern parse_it=target/debug/libparse_it.rlib -L dependency=target/debug/deps
-          done
+          guide_crate="$(mktemp -d)"
+          mkdir "$guide_crate/src"
+          cp Cargo.lock docs/src/guide/{development-migration,syntax-edits}.md "$guide_crate/"
+          cat > "$guide_crate/Cargo.toml" <<MANIFEST
+          [package]
+          name = "parse-it-guide-tests"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          parse-it = { path = "$GITHUB_WORKSPACE/parse-it" }
+          MANIFEST
+          cat > "$guide_crate/src/lib.rs" <<'DOCS'
+          #![doc = include_str!("../development-migration.md")]
+          #![doc = include_str!("../syntax-edits.md")]
+          DOCS
+          cargo test --offline --manifest-path "$guide_crate/Cargo.toml" --doc
