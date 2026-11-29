@@ -36,7 +36,7 @@ pub trait ParseEntry<'src, L: LexIt, E: Environment = (), A = ()> {
 }
 ```
 
-The `parse_rule` and `recognize_rule` methods evaluate within the caller's speculative transaction. Higher-level helpers (`parse_input`, `parse_prefix_input`, `parse_complete_input`, `check_input`, `recover_input`, `syntax_input`, `syntax_once_input`) manage the corresponding entry boundary. Retry helpers receive an argument-producing closure. Ordinary users need not use this trait. See [entry.rs](https://github.com/Wybxc/parse-it/blob/7f06543/parse-it/src/entry.rs) for the complete definition.
+The `parse_rule` and `recognize_rule` methods evaluate within the caller's speculative transaction. Higher-level helpers (`parse_input`, `parse_prefix_input`, `parse_complete_input`, `check_input`, `recover_input`, `syntax_input`, `syntax_once_input`) manage the corresponding entry boundary. Retry helpers receive an argument-producing closure. Ordinary users need not use this trait. See [entry.rs](https://github.com/Wybxc/parse-it/blob/117a662/parse-it/src/entry.rs) for the complete definition.
 
 ## Input positions and handwritten parsers
 
@@ -96,4 +96,4 @@ Full parsing commits only after its end check. `check` and syntax entries roll b
 
 `SyntaxTree` retains the source, root green node, diagnostics, completion status and dependency ranges. `GreenNode::children()` yields `SyntaxElement` values (node, token, error); `kind()` identifies a rule, including a qualified grammar name for namespaced rules. Leaf spans and token kinds describe matched, virtual, skipped or synthetic source structure. Concatenating the leaves' original source slices reconstructs the source; inserted leaves contribute no bytes.
 
-The consumed range covers accepted events. The inspected range can extend farther, including probes and failed branches. `token_id(&SyntaxToken)` gives an identity only for eligible nonempty matched leaves belonging to that tree. `reparse_with(new_source, old_replaced_span, parser)` validates the edit, reparses, preserves matching source-token IDs and shares qualifying prefix green nodes. Invalid edits or a callback returning a different source produce `SyntaxEditError`. It does not yet implement incremental evaluation. For a runnable example, see [Updating a syntax tree after an edit](../guide/syntax-edits.md).
+The consumed range covers accepted events. The inspected range can extend farther, including probes and failed branches. `token_id(&SyntaxToken)` gives an identity only for eligible nonempty matched leaves belonging to that tree. `reparse_with(new_source, old_replaced_span, parser)` validates the edit, reparses, preserves matching source-token IDs and shares qualifying prefix green nodes. Invalid edits or a callback returning a different source produce `SyntaxEditError`. `SyntaxSession` can also reuse validated, effect-free computations before the edit. For runnable examples, see [Updating a syntax tree after an edit](../guide/syntax-edits.md).

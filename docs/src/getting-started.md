@@ -16,7 +16,7 @@ cd parse-it-demo
 For this development edition of the book, add the following dependency to the existing `[dependencies]` section of `Cargo.toml`:
 
 ```toml
-parse-it = { git = "https://github.com/Wybxc/parse-it.git", rev = "7f065439d8e022355d2be37c9a9dbd13dfdf0c82" }
+parse-it = { git = "https://github.com/Wybxc/parse-it.git", rev = "117a66292251a51fef2e7f2732b4510926c6a57a" }
 ```
 
 The hyphen in the package name becomes an underscore in Rust imports: `parse_it`. The pinned revision keeps the examples aligned with the documentation even as the development branch changes.

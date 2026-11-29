@@ -85,7 +85,8 @@ jobs:
         run: |
           guide_crate="$(mktemp -d)"
           mkdir "$guide_crate/src"
-          cp Cargo.lock docs/src/guide/{development-migration,syntax-edits}.md "$guide_crate/"
+          cp Cargo.lock "$guide_crate/"
+          cp -R docs/src "$guide_crate/book"
           cat > "$guide_crate/Cargo.toml" <<MANIFEST
           [package]
           name = "parse-it-guide-tests"
@@ -94,9 +95,16 @@ jobs:
           [dependencies]
           parse-it = { path = "$GITHUB_WORKSPACE/parse-it" }
           MANIFEST
-          cat > "$guide_crate/src/lib.rs" <<'DOCS'
-          #![doc = include_str!("../development-migration.md")]
-          #![doc = include_str!("../syntax-edits.md")]
+          python3 - "$guide_crate" <<'DOCS'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          chapters = sorted((root / "book").rglob("*.md"))
+          with (root / "src/lib.rs").open("w") as source:
+              for index, chapter in enumerate(chapters):
+                  path = chapter.relative_to(root).as_posix()
+                  source.write(f'#[doc = include_str!("../{path}")]\npub mod chapter_{index} {{}}\n')
           DOCS
           cargo test --offline --manifest-path "$guide_crate/Cargo.toml" --doc
 

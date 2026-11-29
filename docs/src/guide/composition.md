@@ -37,7 +37,7 @@ parse_it! {
     mod grammar {
         type Lexer = parse_it::CharLexer;
 
-        CommaItems<Item> -> Vec<Output<Item>> {
+        CommaItems<Item> -> Vec<Item::Output> {
             head:Item tail:(',' Item)* => {
                 let mut result = vec![head];
                 result.extend(tail);
@@ -53,7 +53,7 @@ parse_it! {
 assert_eq!(grammar::Letters::default().parse("a,b").unwrap(), vec!['a', 'b']);
 ```
 
-`Item` is a grammar parameter. `Output<Item>` is a compile-time projection: it denotes the Rust type produced by the supplied grammar expression according to its capture shape. In this call it denotes `char`. The compiler instantiates the template before analyzing the resulting grammar.
+`Item` is a grammar parameter. `Item::Output` is a compile-time projection: it denotes the Rust type produced by the supplied grammar expression according to its capture shape. In this call it denotes `char`. The compiler instantiates the template before analyzing the resulting grammar.
 
 If the output is more complicated, you can declare an explicit Rust type parameter:
 
@@ -91,7 +91,7 @@ The include paths are relative to the consuming crate root. The compiler analyze
 
 ## Give rules a namespace
 
-A file split alone does not prevent two files from defining the same name. Grammar namespaces address that problem. In this development version they use `grammar` and `import` inside the Rust parser module.
+A file split alone does not prevent two files from defining the same name. Grammar namespaces address that problem. Use nested `mod` blocks and `use` declarations inside the parser module.
 
 ```rust
 use parse_it::{parse_it, ParseIt};
@@ -100,23 +100,28 @@ parse_it! {
     #[parser]
     mod grammar {
         type Lexer = parse_it::CharLexer;
-        grammar left {
-            pub Value -> char { Hidden => self, }
-            Hidden -> char { @'a' => self, }
+        pub mod left {
+            pub Value { Hidden => self, }
+            Hidden { @'a' => self, }
         }
-        grammar right {
-            pub Value -> char { Hidden => self, }
-            Hidden -> char { @'b' => self, }
+        mod right {
+            pub Value { Hidden => self, }
+            Hidden { @'b' => self, }
         }
-        import left::Value as Left;
-        import right::Value as Right;
+        use left::Value as Left;
+        use right::Value as Right;
         pub Pair -> (char, char) { Left Right => self, }
     }
 }
-assert_eq!(grammar::Pair::default().parse("ab").unwrap(), ('a', 'b'));
+fn main() {
+    assert_eq!(grammar::Pair::default().parse("ab").unwrap(), ('a', 'b'));
+    assert_eq!(grammar::left::Value::default().parse("a").unwrap(), 'a');
+}
 ```
 
-The two `Hidden` rules are private to their namespaces. `pub` makes a rule importable. Qualified imports start at the grammar root; `self::` and `super::` address the current and enclosing grammar scopes. Nested namespaces and templates can participate in cross-namespace recursion. The public rules in the outermost scope are the generated Rust entry types. Keep ordinary Rust type and function imports in the enclosing parser module.
+The two `Hidden` rules are private to their namespaces. The parser generator resolves rule imports, and rustc resolves Rust type and function imports in their lexical modules. `self::` and `super::` address the current and enclosing scope. Mark a rule and its containing module public to call it through a nested Rust path. All resolved rules participate in the same recursion analysis.
+
+These rules infer their outputs because each action forwards `self` and the capture type is known. Give rules with arbitrary actions, unknown captures, or recursive output inference an explicit result type.
 
 ## Call a handwritten parser
 
@@ -141,7 +146,9 @@ parse_it! {
         pub Wrapped -> char { Pair => self, '(' @'x' ')' => self, }
     }
 }
-assert_eq!(grammar::Wrapped::default().parse("(x)").unwrap(), 'x');
+fn main() {
+    assert_eq!(grammar::Wrapped::default().parse("(x)").unwrap(), 'x');
+}
 ```
 
 The handwritten function works over the same input session. Its unsuccessful match is speculative, so an alternative can try from the original position. `#[consumes_input]` is a contract: a successful external rule must advance the token stream, and the runtime checks it. Do not use the annotation for a parser that may return successfully without consuming an event.

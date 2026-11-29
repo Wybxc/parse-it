@@ -173,7 +173,7 @@ Notice that `self` in the first rule is an `Expr`, in the second a `char`, and i
 
 ## 8. What a generator can do with algebra
 
-Capture shapes are not only ergonomic. A template such as `CommaItems<Item> -> Vec<Output<Item>>` can project an inferable grammar argument's result type. A silent repeated match need not allocate a vector. A check-only entry can omit construction of values that are not used for recognition. A direct dispatch can skip impossible alternatives when their required heads are provably disjoint.
+Capture shapes are not only ergonomic. A template such as `CommaItems<Item> -> Vec<Item::Output>` can project an inferable grammar argument's result type. A silent repeated match need not allocate a vector. A check-only entry can omit construction of values that are not used for recognition. A direct dispatch can skip impossible alternatives when their required heads are provably disjoint.
 
 But the distinction between *erasing a visible value* and *erasing its computation* is important. If a value determines a repetition count, it must still be computed in recognition mode. If a conversion can fail, eliminating it can change acceptance. If an action mutates state, rewriting a parser can alter the effect even if the same tokens match. This is why a usable grammar algebra must eventually account for context, state, diagnostics and failure control too.
 

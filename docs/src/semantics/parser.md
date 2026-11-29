@@ -85,7 +85,7 @@ This makes punctuation disappear from a capture without removing its recognition
 
 Capture erasure `~p` has no visible slots and is idempotent. It is not necessarily computational erasure: an operand's predicate or fallible action may still affect recognition. Repetition of a nonempty shape `C` yields `[Vec<M(C)>]`; optional yields `[Option<M(C)>]`. Repetition and optional of a silent expression remain silent. The capture rules therefore explain both output inference and why silent repeats need no result-vector allocation.
 
-The template projection `Output<Item>` denotes the materialized type of an inferable grammar argument. It is resolved by the grammar compiler, with concrete Rust type checking delegated to rustc.
+The template projection `Item::Output` denotes the materialized type of an inferable grammar argument. It is resolved by the grammar compiler, with concrete Rust type checking delegated to rustc.
 
 ## 6. Beyond the pure fragment
 
@@ -109,3 +109,27 @@ Left recursion is outside the simple structural evaluation above. General recurs
 The codegen tests include a Core Grammar value interpreter and an independent recognition model. Sampled DSL grammars are compiled as Rust in a downstream crate, then compared with the model and with the unoptimized implementation. The tests exercise sequences, choice, finite and unbounded repeats, lookahead and cuts. There are also tests for specific mutual-recursion derivations.
 
 These tests support the algebraic claims in their respective fragments and help find counterexamples. They are not a machine-checked proof of the complete generator. A useful next step for a proposed law is to state its observational equivalence precisely, prove it in the chosen model, and add a corresponding differential test for the generated implementation.
+
+
+## Typed judgments and machine-checked laws
+
+A resolved expression has a judgment `Γ; Σ ⊢ p : C ! ε`. `Γ`
+contains lexical rule names and grammar parameters. `Σ` describes runtime
+arguments and available context. `C` is the ordered capture shape and
+`ε` keeps the effects for value and recognition execution. Sequence
+concatenates capture shapes and joins effects. Binding packs a sequence into
+one slot. Erasure drops visible captures and retains dependencies needed for
+recognition. A grammar argument supplies its associated output and remains
+in the scope where the argument's Rust code was defined.
+
+The compiler uses these distinctions when it specializes templates, lowers a
+literal choice, erases unused construction work, and decides whether a rule
+can be memoized, deferred, or replayed after an edit. Opaque Rust code
+contributes a conservative effect.
+
+The [Rocq model](https://github.com/Wybxc/parse-it/blob/117a662/proofs/Grammar.v)
+machine-checks the capture monoid, capture erasure, typed instantiation,
+pure prefix distribution, dispatch on distinct literal heads, valid memo
+replay, and skipping a failed longest-match continuation. The model is
+small enough to state its conditions directly. Rust differential tests
+check the corresponding generated execution paths.

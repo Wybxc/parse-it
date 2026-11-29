@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Edit-aware syntax trees with stable source-token identities and green node sharing.
 - RFC 8259 JSON and CommonMark fenced-block conformance tests.
 
+- Native grammar modules and imports, `Item::Output`, and inferred outputs for forwarding rules.
+- Dense and embedded DFA backends with a Thompson fallback.
+- Prefix computation replay for edited syntax sessions and opt-in deferred AST construction.
+- A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
+
 ### Fixed
 
 - Strict choices and bounded repair compose during recursive seed growth.

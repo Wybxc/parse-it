@@ -15,7 +15,7 @@ mod grammar {
 }
 ```
 
-A rule has a name, a Rust output type, and one or more productions. `pub` on an outermost rule exposes a generated Rust entry type. Rule names in the grammar namespace are distinct from names used as Rust output types. A production consists of a nonempty grammar expression, an optional predicate, and a Rust action (`=>` or `=>?`). Use `empty` to match an empty expression.
+A rule has a name, an output type, and one or more productions. `pub` exposes a generated Rust entry type for concrete rules along accessible module paths. Rule names in the grammar namespace are distinct from names used as Rust output types. A production consists of a nonempty grammar expression, an optional predicate, and a Rust action (`=>` or `=>?`). Use `empty` to match an empty expression.
 
 Rule declarations can also have value parameters or template parameters. See the sections below.
 
@@ -90,10 +90,10 @@ A template abstracts over grammar expressions at compile time:
 
 ```rust,ignore
 List<T; Item: T, Sep: _> -> Vec<T> { /* productions */ }
-CommaItems<Item> -> Vec<Output<Item>> { /* productions */ }
+CommaItems<Item> -> Vec<Item::Output> { /* productions */ }
 ```
 
-The semicolon separates explicit Rust type parameters from grammar parameters; `_` accepts any capture shape. `List<Word, ','>` infers `T` from the argument where possible. `List<MyWord; Word, ','>` supplies it explicitly. `Output<Item>` projects the materialized capture type of the actual grammar argument. Inference covers declared rule outputs and supported capture structures, not arbitrary Rust pattern or action types. Give unknown outputs a named rule with an explicit Rust type.
+The semicolon separates explicit Rust type parameters from grammar parameters; `_` accepts any capture shape. `List<Word, ','>` infers `T` from the argument where possible. `List<MyWord; Word, ','>` supplies it explicitly. `Item::Output` projects the materialized capture type of the actual grammar argument. A template or ordinary rule can omit its result type when every production forwards `self` and the inferred capture shapes agree. Use an explicit type for opaque Rust actions, unknown capture types, or recursive output inference. Wrap Rust code supplied to a cross-module template in a named rule to preserve its lexical scope.
 
 Equivalent instantiations are reused before analysis, including recursive references to the same instance. Recursion that keeps expanding template arguments is rejected at the instantiation limit.
 
@@ -101,7 +101,9 @@ Equivalent instantiations are reused before analysis, including recursive refere
 
 `include!("grammar/expressions.pit");` splices a fragment relative to the consuming crate root. Included declarations participate in the same analysis; generated `include_str!` tracks file changes. Grammar diagnostics may include fragment location and enclosing rule, while Rust type errors still use expansion sites.
 
-`grammar name { ... }` creates a DSL namespace. `pub` makes contained rules importable. `import expressions::{Expr, Atom as Primary};` brings names into scope. Imports can reference nested namespaces, templates and parameterized rules. Qualified imports begin at the grammar root; `self::` and `super::` denote the current and enclosing grammar scope. Rust items belong in the enclosing Rust parser module. Only public outermost rules expose Rust entry types. All resolved rules participate in recursion analysis.
+`mod name { ... }` scopes both grammar and Rust declarations. Use `use expressions::{Expr, Atom as Primary};` to import grammar names. `self::` and `super::` address the current or enclosing scope. A path with an accessible rule and an accessible Rust binding of the same name is ambiguous. Use explicit `import` for the rule or a Rust-qualified path for the Rust binding. Public rules in public nested modules have Rust entry paths such as `grammar::expression::Expr`. A rule named `Expr` can return a Rust type named `Expr` imported privately within its defining module.
+
+Legacy `grammar` scopes and `import` paths keep their original grammar-root-relative resolution. Native grammar imports use named bindings. All resolved rules participate in the same recursion analysis.
 
 Use `extern parser Name -> Value = path::function;` for a handwritten parser accepting `&mut ParseInput<'src, Lexer>` and returning `Result<Value, Failure>`. Its unsuccessful speculative match rolls back input with the branch. `#[consumes_input]` asserts progress and is checked at runtime. External functions may delegate to compatible compiled parsers in another crate. Source-level sharing can use a `macro_rules!` wrapper around the combined DSL; there is no separate package linker yet.
 
@@ -109,7 +111,7 @@ Use `extern parser Name -> Value = path::function;` for a handwritten parser acc
 
 Direct and mutual left recursion are supported, including after nullable prefixes. Left-recursive cycles through lookahead are rejected. A simple direct prefix followed by a required terminal suffix can be lowered to a loop when the recursive alternatives precede seeds and other restrictions are met (ordinary construction actions, no recursive suffix call to the rule, no incompatible run-time dependencies). This permits move-only ASTs for typical expression chains.
 
-General left-recursive components use typed seed growth. At an entry position the component reevaluates requested members in declaration order. The first success becomes a seed, including an empty success. A strictly longer match replaces it; equal-width matches keep the earlier result. Commitment or hard failure can end growth. Intermediate seeds belong to the active invocation; completed cache entries distinguish relevant conditions, including depth. During recovery, strict probes may extend an active recovery seed without additional repairs. General seed-growing rules require cloneable outputs and reject mutable parser environments. Keep actions side-effect-free: they can execute repeatedly.
+General left-recursive components use typed seed growth. At an entry position the component reevaluates requested members in declaration order. The first success becomes a seed, including an empty success. A strictly longer match replaces it; equal-width matches keep the earlier result. Commitment or hard failure can end growth. Intermediate seeds belong to the active invocation; completed cache entries distinguish relevant conditions, including depth. During recovery, strict probes may extend an active recovery seed without additional repairs. Eager seed growing uses cloneable outputs and can execute actions repeatedly. `#[parse_it(defer_actions = true)]` selects derivation construction for a closed fragment of literal sequences and ordinary rule calls. It permits move-only outputs and builds one value per selected occurrence. Declared runtime arguments, predicates, fallible actions, external parsers, and mutable environments use the existing execution path.
 
 Mixing left and right recursion can be surprising. The first maximal derivation determines the result (e.g. `Expr '^' Expr` with a base `'a'` groups `a^a^a` as `a^(a^a)` for this style of grammar). Prefer explicit precedence levels. See [recursive expressions](../guide/expressions.md) and [parser semantics](../semantics/parser.md).
 

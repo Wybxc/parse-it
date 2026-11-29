@@ -16,13 +16,14 @@ cargo run -p parse-it --example calc
 | `calc` | Direct left recursion and operator precedence |
 | `lexing` | Lexer rules, rule inclusion and a nested lexer |
 | `json` | A full data format, borrowed values and modular grammar |
+| `lua` | Lua 5.4 expressions, statements, a borrowing AST and editor syntax trees |
 | `toml` | A structured-data subset and line recovery |
 | `markdown` | Top-level fenced code blocks and dynamic delimiters |
 | `python` | A language subset with indentation and virtual tokens |
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/7f06543/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format; most other examples intentionally cover subsets, not a complete language implementation.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/117a662/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -79,6 +80,28 @@ PARSE_IT_COMMONMARK_SPEC=/path/to/spec.json \
 
 See the [specification section](https://spec.commonmark.org/0.31.2/#fenced-code-blocks).
 
+### Lua 5.4 source syntax
+
+The Lua example parses the full statement and expression grammar on UTF-8
+sources. Its handwritten lexer handles long brackets, escapes and numeric
+lexemes. Nested native grammar modules separate statements and expression
+precedence, and a template supplies left-associative levels. Source
+literals retain their raw spelling. Compilation and static scope checking
+are separate from this syntax front end. [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/manual.html#9)
+
+The tests compare the example with `luac -p` from Lua 5.4.9. They cover
+32 official UTF-8 chunks, the 55 valid and invalid combinations generated
+from small specimens, and recovery on damaged source. One official source
+contains non-UTF-8 bytes. The test adapter records it outside the `&str`
+coverage. The fixtures are parsed without running their programs.
+[Official Lua test suites](https://www.lua.org/tests/)
+
+```sh
+PARSE_IT_LUA_TEST_SUITE=/path/to/lua-5.4.9-tests \
+PARSE_IT_LUAC=/path/to/lua-5.4.9/src/luac \
+  cargo test --locked -p parse-it --example lua
+```
+
 ## Measure performance responsibly
 
 Use the benchmark to study several different costs rather than drawing a conclusion from one small file:
@@ -101,3 +124,50 @@ One lexer case deliberately uses `a*b` before `a` on all-`a` input. Both scanner
 The table used about 139 KB additional peak allocation at 4,096 bytes. These are a specific adversarial benchmark's historical measurements, not a general throughput claim or a cross-machine guarantee. The regression test compares expanded automaton configurations rather than timing. See [Lexer selection and effects](../semantics/lexer.md) for the scoped complexity argument.
 
 When comparing other libraries, match their work: use the same input, equivalent grammar, tokenization, output representation, and error-handling requirements. Separate cold initialization from repeated parsing, and report toolchain, hardware and corpus.
+
+
+### Lexer backend comparison
+
+```sh
+cargo run --release --locked --manifest-path benchmarks/lexer/Cargo.toml
+```
+
+The benchmark compares each token and byte span before timing four
+executors. The hot workload includes keywords, identifiers, numbers,
+operators and whitespace so every executor returns the same observations.
+One optimized Apple Silicon run produced the following results.
+
+| Executor | Warm throughput | Cold first token |
+| --- | ---: | ---: |
+| Thompson NFA | 30.7 MiB/s | 16.19 µs |
+| Dense DFA | 102.4 MiB/s | 32.25 µs |
+| Embedded Dense DFA | 101.8 MiB/s | 1.04 µs |
+| Logos 0.16.1 | 1,050 MiB/s | — |
+
+The cold measurements time a fresh thread's first selector invocation
+after launching the thread. The NFA used 2,176 bytes and the dense
+automaton 3,172 bytes by the library's heap-size estimate. One endian
+image contains 3,836 bytes. The embedded module took about 134 µs to
+expand and rendered about 20 KB of macro output, compared with 54 µs
+and 2.3 KB for the default module. Its output includes both endian images
+and rustc compiles the selected one. The size is the printed expansion.
+The embedded backend is an explicit cold-start option. [Logos Handbook](https://logos.maciej.codes/)
+
+### Derivations and source edits
+
+The mutual-recursion benchmark in `benches/parsing.rs` gives both
+strategies the same 301-node output. With 16 iterations on Apple Silicon,
+eager growth took 1.374 ms with about 46,371 allocations per operation.
+Deferred construction took 0.088 ms and about 1,844 allocations. Peak
+allocation increased from 57,230 to 84,400 bytes.
+
+The editor tests compare 600 successive UTF-8 edits against fresh syntax
+trees. They compare node structure, diagnostics, completion, and a case
+where one lexer decision needs a character beyond the token's span.
+Replay statistics count reused computations separately from tree sharing.
+
+### Machine-checked grammar model
+
+From a copy of `proofs/Grammar.v`, run `rocq compile -q Grammar.v`
+or `coqc -q Grammar.v`. The model and the generated-code differential
+tests exercise different observations. See [Parser and capture semantics](../semantics/parser.md).

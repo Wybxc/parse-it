@@ -68,6 +68,4 @@ Do not depend on an ordinary AST action running just because a syntax entry was 
 
 ## Organize large grammars when it helps
 
-Existing file fragments do not have to change. If private helper names collide, put the fragments in separate grammar namespaces, mark shared rules or templates `pub`, and import them where needed. See [Reusable and modular grammars](composition.md). Template authors can use `Output<Item>` to project a supplied grammar parameter's result type.
-
-The examples in this guide use the grammar namespace and projection syntax actually implemented by revision `7f06543`.
+Existing fragments can move into nested `mod` blocks. Mark shared rules or templates `pub` and import them with `use`. The legacy `grammar` and `import` forms remain available. Use `Item::Output` in new templates and omit the result type of a simple forwarding rule when its capture type is known. See [Reusable and modular grammars](composition.md).

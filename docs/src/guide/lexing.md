@@ -41,8 +41,10 @@ parse_it! {
     }
 }
 
-let values = grammar::Numbers::default().parse("12, 3, 405").unwrap();
-assert_eq!(values, vec![12, 3, 405]);
+fn main() {
+    let values = grammar::Numbers::default().parse("12, 3, 405").unwrap();
+    assert_eq!(values, vec![12, 3, 405]);
+}
 ```
 
 A `#[lexer]` rule associates a regular expression with a Rust action. `self` on the right of a lexer rule is the matched source slice. `continue` means “skip this match and scan the next token.” Whitespace therefore disappears from the parser's token stream, though it remains in the original source.
@@ -99,6 +101,6 @@ This is often useful for identifiers and raw literals. The original string must 
 
 A lexer rule can include another named lexer or call a sublexer through `lex!(Rule)` or `lex_one!(Rule)`. This is useful for a quoted string, where the rules inside the quotes differ from those outside. A handwritten lexer can implement `LexIt` directly, maintain a mode stack, or emit virtual tokens for indentation. The parser buffers its input events so a speculative alternative does not run the lexer again for the same event.
 
-For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/7f06543/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
+For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/117a662/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
 
 Next: [Recursive grammars and expression trees](expressions.md).

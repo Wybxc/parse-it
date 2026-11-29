@@ -94,7 +94,9 @@ A general left-recursive group cannot commit each intermediate result as if it w
 
 Recovery makes the choice of candidate particularly important. A strict probe during a recovery growth round may use an active recovery seed without performing another repair. Without this distinction, a repair in an earlier alternative could replace a perfectly valid derivation because some unrelated later token was damaged. The interaction tests cover that case and nullable seed growth through a committed insertion.
 
-General seed growth requires cloneable outputs and rejects mutable environments. These restrictions are preferable to an unsound promise of arbitrary effect replay. For common direct left-recursive expression forms, a loop lowering avoids cloning the accumulating AST.
+Eager seed growth uses cloneable outputs, and general seed growth rejects mutable environments. For common direct left-recursive expression forms, loop lowering moves the accumulating AST. In the opt-in derivation fragment, the cache keeps a shared construction plan and the value phase executes selected plans via an explicit stack.
+
+Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler checks that a rule and all its dependencies use supported grammar operations. Opaque recognition, dependent arguments, state, and recovery prevent this lowering in the affected rules. If a predicate elsewhere needs a deferred value, the emitter builds the value for that dependency before evaluating the predicate.
 
 ## 8. Evidence and limits
 

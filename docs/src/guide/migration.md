@@ -48,14 +48,16 @@ parse_it! {
         pub Word -> &'src str { word:<&'src str> end => word, }
     }
 }
-let source = String::from("hello");
-let word = grammar::Word::default().parse(&source).unwrap();
-assert_eq!(word, "hello");
+fn main() {
+    let source = String::from("hello");
+    let word = grammar::Word::default().parse(&source).unwrap();
+    assert_eq!(word, "hello");
+}
 ```
 
 For a handwritten `ParseIt` implementation, replace `type Output = T` with `type Output<'src> = T` (or a lifetime-dependent type) and update `parse_stream` accordingly.
 
-The parser now buffers tokens. Terminal patterns extract values from borrowed tokens, so `Copy` fields such as source references work without cloning. For an owned value that needs conversion, implement `parse_it::lexer::TryConvert<T>` on the token and use `<T>` explicitly. Ordinary AST rules no longer have a blanket `Clone` bound; general seed-growing left-recursive rules still do.
+The parser now buffers tokens. Terminal patterns extract values from borrowed tokens, so `Copy` fields such as source references work without cloning. For an owned value that needs conversion, implement `parse_it::lexer::TryConvert<T>` on the token and use `<T>` explicitly. Ordinary AST rules no longer have a blanket `Clone` bound; eager seed-growing left-recursive rules use cloneable outputs. The [effects chapter](../semantics/effects.md) describes the opt-in derivation path for move-only values.
 
 ## 4. Update handwritten lexers
 

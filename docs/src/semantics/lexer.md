@@ -46,7 +46,7 @@ For `n` bytes, the cumulative work can be proportional to `n + (n-1) + ... + 1`,
 
 ## 4. Remember failed continuations
 
-Parse It uses failed-configuration tabulation inspired by Thomas Reps's [Maximal-munch tokenization in linear time](https://research.cs.wisc.edu/wpis/papers/toplas98b.pdf). A configuration in the current implementation is a Thompson automaton state paired with an absolute byte offset. The key is scoped to one immutable source session and one compiled matcher.
+Parse It uses failed-configuration tabulation inspired by Thomas Reps's [Maximal-munch tokenization in linear time](https://research.cs.wisc.edu/wpis/papers/toplas98b.pdf). A configuration is a compiled matcher state paired with an absolute byte offset. A Dense DFA state summarizes the reachable Thompson frontier. The key is scoped to one immutable source session and one compiled matcher.
 
 Suppose a scan has explored all active paths and its last accepting endpoint is `k`. Consider a consuming configuration explored strictly after `k`. It cannot reach a later acceptance on this source. If it could, the exhaustive exploration would have found an accepting endpoint greater than `k`, contradicting the selection.
 
@@ -60,6 +60,8 @@ This is a statement about matcher work under its stated assumptions, not a unive
 
 ## 6. Why keep a reference behavior?
 
-A faster backend (for example, a DFA) must select the same rule ID and endpoint on the same source. It must respect ties, regex assertions, UTF-8 boundaries, skipped text, and the existing control/error contract. Tests compare cached and uncached scans, enumerate prefix matches, isolate matcher identities, and count expanded configurations on the adversarial input. Time measurements are secondary to these behavioral checks.
+Dense DFA, its embedded form, and Thompson NFA select the same rule ID and endpoint. Dense transitions report an endpoint one transition later, so the scan observes the transition on the following byte or the special EOF transition. At a match state it chooses the first accepting declaration. The bounded builder falls back to Thompson for unsupported assertions such as Unicode word boundaries. The embedded image is validated and selected for the target byte order.
+
+Tests compare endpoints and source spans, enumerate prefix matches, isolate matcher identities, and bound the work on the adversarial input. Match observations include their farthest byte read, including lookahead and EOF, so edited syntax sessions can invalidate them before reusing a prefix.
 
 The implementation relies on `regex-automata` for automaton construction; the selection loop and failure table implement the grammar's lexer policy. The present evidence is a scoped complexity argument plus differential tests, not a formal verification of the entire regex dependency. See [Examples and validation](../guide/validation.md) for measured data and [Lexer grammar reference](../reference/lexer.md) for the user-facing API.

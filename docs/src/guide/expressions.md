@@ -48,9 +48,11 @@ parse_it! {
     }
 }
 
-let tree = grammar::Expression::default().parse("1 + 2 * 3").unwrap();
-assert_eq!(tree, Expr::Add(Box::new(Expr::Number(1)),
-    Box::new(Expr::Mul(Box::new(Expr::Number(2)), Box::new(Expr::Number(3))))));
+fn main() {
+    let tree = grammar::Expression::default().parse("1 + 2 * 3").unwrap();
+    assert_eq!(tree, Expr::Add(Box::new(Expr::Number(1)),
+        Box::new(Expr::Mul(Box::new(Expr::Number(2)), Box::new(Expr::Number(3))))));
+}
 ```
 
 The output represents `1 + (2 * 3)`, not `(1 + 2) * 3`. We do not need a separate operator precedence table: the structure of the grammar already expresses the precedence.
@@ -75,7 +77,7 @@ The first production comes before the base case `Term`. If the base case comes f
 
 Left recursion in this expression style makes `1 + 2 + 3` into `Add(Add(1, 2), 3)`. A right-recursive grammar would put the inner tree on the right. For subtraction, associativity can change the numeric result, not just the tree's shape.
 
-If a grammar mixes left and right recursion in the same rule, the result can be less obvious. Prefer separate precedence rules and explicit associativity. General left recursion, including mutual recursion, uses bounded seed growth. Those general recursive rules require cloneable output and do not support mutable parser environments. The ordinary loop-lowered expression form above does not have that blanket `Clone` requirement.
+If a grammar mixes left and right recursion in the same rule, the result can be less obvious. Prefer separate precedence rules and explicit associativity. General left recursion, including mutual recursion, uses bounded seed growth. General recursion with eager value construction uses cloneable output. The experimental `defer_actions = true` parser option admits move-only outputs for closed, effect-compatible derivations, and the loop-lowered expression form above can move its accumulator directly. See [execution effects](../semantics/effects.md) for the opt-in contract.
 
 ## Build an AST or just recognize the input
 

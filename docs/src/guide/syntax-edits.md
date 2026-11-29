@@ -58,8 +58,32 @@ Imagine a rule `Word -> () { 'a' !'b' => (), }` that accepts `a` only when the f
 
 For this reason the tree tracks both **consumed** and **inspected** event ranges. Failed alternatives, probes, and EOF checks may extend the inspected range. The update may reuse an identical prefix node only when its absolute layout and its consumed and inspected events are stable. A changed probe can prevent reuse of a node whose text did not change.
 
-## What is incremental today?
+## Reuse lexer selections and strict rule results
 
-At revision `7f06543`, the new tree comes from a full syntax pass. The edit API then preserves stable source-token identities and shares qualifying unchanged prefix nodes. This is useful for editor references and structural comparisons. It does **not** yet skip the parser or lexer work for unchanged regions, and it does not promise faster end-to-end parsing than a fresh pass.
+`SyntaxTree::reparse_with` builds a fresh tree through its callback and then shares eligible syntax nodes. For repeated edits, `SyntaxSession` can also skip lexer matcher transitions and successful, effect-free rule evaluations in the unchanged prefix.
 
-True incremental evaluation requires a lexer snapshot and a dependency contract covering lexer lookahead, along with position-independent memo entries and safe replay of relevant semantic effects. For background, see [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf) and [subsequent incremental PEG work](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).
+```rust
+use parse_it::{parse_it, ParseIt, Span, SyntaxSession};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+        pub Document -> () { Item+ => (), }
+        Item -> () { ['a' | 'b'] => (), }
+    }
+}
+
+let parser = grammar::Document::default();
+let mut session = SyntaxSession::new(parser);
+let before = session.parse("aaab");
+let after = session.reparse(&before, "aaaa", Span { start: 3, end: 4 }).unwrap();
+assert_eq!(after.root(), parser.parse_syntax("aaaa").root());
+assert!(session.reuse().parser_rules > 0);
+```
+
+The compiler selects strict recognition rules eligible for replay. The lexer must produce the same events and effects for the same validated prefix. `CharLexer` supports this by default. A generated lexer with repeatable actions may opt in with `#[parse_it(replay_lexer = true)]`. An ordinary handwritten lexer uses full evaluation unless it implements the `LexIt::REPLAYABLE` contract.
+
+Prefix validity covers the farthest byte lexing inspected as well as the parser's speculative event range. Lexer actions run again when the buffer needs their token values. Recovery and opaque rule effects keep their normal evaluation. The tree representation keeps absolute positions, and shifted, source-backed suffix leaves can keep token IDs through the existing edit API.
+
+For the underlying ideas, see [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf) and [Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).

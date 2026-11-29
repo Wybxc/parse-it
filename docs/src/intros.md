@@ -36,8 +36,10 @@ parse_it! {
     }
 }
 
-let route = grammar::Route::default().parse("LRR").unwrap();
-assert_eq!(route, vec![Direction::Left, Direction::Right, Direction::Right]);
+fn main() {
+    let route = grammar::Route::default().parse("LRR").unwrap();
+    assert_eq!(route, vec![Direction::Left, Direction::Right, Direction::Right]);
+}
 ```
 
 Read `Step -> Direction` as “recognize a step and produce a `Direction`.” The part to the left of each `=>` says what to recognize; the part to the right says what to return. The `+` in `Step+` means one or more steps. `self` is the value captured by that expression.
@@ -65,4 +67,4 @@ If you are migrating from a released 0.3 version, start with [Migrating from 0.3
 
 ## Version of this book
 
-This edition describes the 0.4 development API at repository revision `7f06543`. It requires Rust 1.87 or later. The 0.4 development line is not a claim that a corresponding crate has been published. The next chapter shows how to use the pinned Git revision. Code examples use the API at that revision; proposed future syntax is not part of this book.
+This edition describes the 0.4 development API at repository revision `117a662`. It requires Rust 1.87 or later. The 0.4 development line is not a claim that a corresponding crate has been published. The next chapter shows how to use the pinned Git revision. Code examples use the API at that revision.
