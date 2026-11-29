@@ -204,6 +204,7 @@ impl ParserMod {
                     recursion_group,
                     iterative_prefix,
                     memo: memo_policies[id.0],
+                    display_name: rule.display_name(),
                     name: rule.name,
                     body,
                     recovery: rule.recovery,

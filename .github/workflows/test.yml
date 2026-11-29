@@ -22,7 +22,16 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint the workspace
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Check out the JSON conformance corpus
+        uses: actions/checkout@v4
+        with:
+          repository: nst/JSONTestSuite
+          ref: 1ef36fa01286573e846ac449e8683f8833c5b26a
+          path: target/json-testsuite
+          persist-credentials: false
       - name: Run tests and examples
+        env:
+          PARSE_IT_JSON_TEST_SUITE: ${{ github.workspace }}/target/json-testsuite
         run: cargo test --locked --workspace --all-features --all-targets
       - name: Run documentation tests
         run: cargo test --locked --workspace --all-features --doc

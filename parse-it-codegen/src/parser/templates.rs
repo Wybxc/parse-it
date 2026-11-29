@@ -8,7 +8,7 @@ use syn::{parse_quote, visit_mut::VisitMut};
 
 use crate::{
     hash::{HashMap, HashSet},
-    syntax::{Atom, Capture, Parser, ParserMod, Production, Rule, Template},
+    syntax::{Atom, Capture, Library, Parser, ParserMod, Production, Rule, Template},
 };
 
 pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
@@ -200,6 +200,7 @@ impl Engine {
                     label: None,
                     lints: Default::default(),
                     origin: parser.origin.clone(),
+                    display_name: None,
                 });
                 Atom::NonTerminal(helper)
             };
@@ -252,25 +253,99 @@ impl Engine {
         }
         for parameter in &template.types {
             if !resolved.contains_key(parameter) {
-                return Err(syn::Error::new(span, format!("cannot infer type parameter {parameter}; use explicit type arguments before ';'")));
+                let parameter = template.type_parameter_name(parameter);
+                return Err(syn::Error::new(span, format!("cannot infer {parameter}; pass a typed grammar rule or explicit type arguments before ';'")));
             }
         }
         Ok(resolved)
     }
 
     fn output_of(&self, production: &Production) -> Option<syn::Type> {
-        let part = &production.parts.0;
-        if !production.parts.1.is_empty() || matches!(part.capture, Capture::Silent) {
-            return None;
+        let literal = production.parts.1.is_empty()
+            && matches!(production.parts.0.capture, Capture::NotSpecified)
+            && matches!(production.parts.0.part, Atom::Terminal(_));
+        let slots = self.production_types(production, literal)?;
+        Some(packed_type(slots))
+    }
+
+    fn production_types(&self, production: &Production, loud: bool) -> Option<Vec<syn::Type>> {
+        let mut slots = Vec::new();
+        for part in production.parts() {
+            match part.capture {
+                Capture::Silent => {}
+                Capture::Loud => slots.extend(self.atom_types(&part.part, true)?),
+                Capture::NotSpecified => slots.extend(self.atom_types(&part.part, loud)?),
+                Capture::Named(_, explicit) => {
+                    let mut value = self.atom_types(&part.part, loud || explicit)?;
+                    if value.is_empty() && !loud && !explicit {
+                        value = self.atom_types(&part.part, true)?;
+                    }
+                    if value.is_empty() {
+                        return None;
+                    }
+                    slots.push(packed_type(value));
+                }
+            }
         }
-        match &part.part {
-            Atom::Terminal(syn::Lit::Char(_)) => Some(parse_quote!(char)),
-            Atom::Terminal(syn::Lit::Str(_)) => Some(parse_quote!(&'src str)),
-            Atom::TypePterminal(ty) => Some(ty.clone()),
-            Atom::NonTerminal(name) | Atom::ValueCall(name, _) => self.outputs.get(name).cloned(),
-            Atom::Sub(production) => self.output_of(production),
-            _ => None,
-        }
+        Some(slots)
+    }
+
+    fn atom_types(&self, atom: &Atom, loud: bool) -> Option<Vec<syn::Type>> {
+        let scalar = match atom {
+            Atom::Terminal(syn::Lit::Char(_)) if loud => parse_quote!(char),
+            Atom::Terminal(syn::Lit::Str(_)) if loud => parse_quote!(&'src str),
+            Atom::TypePterminal(ty) => ty.clone(),
+            Atom::NonTerminal(name) | Atom::ValueCall(name, _) => self.outputs.get(name)?.clone(),
+            Atom::Sub(production) => return self.production_types(production, loud),
+            Atom::Choice(first, rest) => {
+                let slots = self.production_types(first, loud)?;
+                for branch in rest {
+                    if self.production_types(branch, loud)? != slots {
+                        return None;
+                    }
+                }
+                return Some(slots);
+            }
+            Atom::Repeat(body)
+            | Atom::Repeat1(body)
+            | Atom::Bounded(body, ..)
+            | Atom::Optional(body) => {
+                let item = self.atom_types(body, loud)?;
+                if item.is_empty() {
+                    return Some(item);
+                }
+                let output = packed_type(item);
+                if matches!(atom, Atom::Optional(_)) {
+                    parse_quote!(::std::option::Option<#output>)
+                } else {
+                    parse_quote!(::std::vec::Vec<#output>)
+                }
+            }
+            Atom::Library(library, arguments, _) => {
+                let item = match library {
+                    Library::Delimited => return self.production_types(&arguments[1], loud),
+                    Library::Terminated => return self.production_types(&arguments[0], loud),
+                    Library::Separated { .. } | Library::ManyUntil => {
+                        self.production_types(&arguments[0], loud)?
+                    }
+                };
+                if item.is_empty() {
+                    return Some(item);
+                }
+                let output = packed_type(item);
+                parse_quote!(::std::vec::Vec<#output>)
+            }
+            Atom::SpanCapture(_, true, _) => parse_quote!(&'src str),
+            Atom::Empty(_)
+            | Atom::End(_)
+            | Atom::Cut(_)
+            | Atom::Expect(..)
+            | Atom::LookAhead(_)
+            | Atom::LookAheadNot(_)
+            | Atom::Terminal(_) => return Some(Vec::new()),
+            _ => return None,
+        };
+        Some(vec![scalar])
     }
 
     fn key(&self, production: &Production) -> String {
@@ -351,6 +426,19 @@ fn infer(
     generics: &[syn::Ident],
     resolved: &mut HashMap<syn::Ident, syn::Type>,
 ) {
+    match (expected, actual) {
+        (syn::Type::Tuple(a), syn::Type::Tuple(b)) if a.elems.len() == b.elems.len() => {
+            for (a, b) in a.elems.iter().zip(&b.elems) {
+                infer(a, b, generics, resolved);
+            }
+            return;
+        }
+        (syn::Type::Reference(a), syn::Type::Reference(b)) if a.mutability == b.mutability => {
+            infer(&a.elem, &b.elem, generics, resolved);
+            return;
+        }
+        _ => {}
+    }
     if let syn::Type::Path(syn::TypePath { qself: None, path }) = expected {
         if let Some(name) = path.get_ident().filter(|name| generics.contains(name)) {
             resolved
@@ -388,6 +476,14 @@ fn infer(
 
 fn parts_mut(production: &mut Production) -> impl Iterator<Item = &mut crate::syntax::Part> {
     std::iter::once(&mut production.parts.0).chain(&mut production.parts.1)
+}
+
+fn packed_type(mut slots: Vec<syn::Type>) -> syn::Type {
+    if slots.len() == 1 {
+        slots.pop().unwrap()
+    } else {
+        parse_quote!((#(#slots,)*))
+    }
 }
 
 struct Substitution<'a> {

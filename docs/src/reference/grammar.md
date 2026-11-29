@@ -158,6 +158,21 @@ export a `macro_rules!` wrapper that accepts additional DSL tokens and invokes
 `parse_it!` on the combined grammar. Both sets of rules then participate in
 the same static analysis.
 
+### Grammar namespaces
+
+Inside a parser module, `grammar expressions { ... }` gives DSL declarations
+a namespace. Use `pub` on rules that other grammar namespaces may import.
+For example, `import expressions::{Expr, Atom as Primary};` binds two local
+grammar names. A qualified import starts at the grammar root. `self::` and
+`super::` select the current and enclosing grammar namespaces.
+
+Nested namespaces can include fragments and import rules, templates, and
+value-parameterized rules. A private helper can share its spelling with a
+private helper in another namespace. All resolved rules participate in the
+same recursion analysis. Define Rust items such as the lexer alias and AST
+imports in the enclosing Rust parser module. Public rules in the outermost
+grammar scope are callable as generated Rust parser types.
+
 ### Value parameters
 
 Declare `Elements(n: usize) -> Vec<Value>` to bind a value during a rule
@@ -203,6 +218,12 @@ Template calls instantiate ordinary grammar rules before analysis. Instances
 with the same type and grammar arguments are reused, including recursive
 calls to the same instance. An expanding recursive template is diagnosed
 when it reaches the instantiation limit.
+
+For a template that only needs a rule's output type, write
+`CommaItems<Item> -> Vec<Output<Item>>` and use `Item` like any other grammar
+parameter. The result type projection can infer declared rule outputs and
+capture shapes for sequences, choices and repetitions. Unknown Rust
+patterns can still be wrapped in a small rule with an explicit output type.
 
 ## Context and state
 

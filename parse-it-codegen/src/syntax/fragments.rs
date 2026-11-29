@@ -16,6 +16,7 @@ pub(super) struct Fragments {
 pub(super) struct Chunk {
     pub(super) tokens: TokenStream,
     pub(super) source: Option<Rc<Source>>,
+    pub(super) stack: Vec<PathBuf>,
 }
 
 pub(super) struct Source {
@@ -77,17 +78,29 @@ fn declaration_location(source: &str, name: &str) -> Option<(usize, usize)> {
 
 impl Fragments {
     pub(super) fn load(tokens: TokenStream) -> syn::Result<Self> {
+        Self::nested(tokens, None, Vec::new())
+    }
+
+    pub(super) fn nested(
+        tokens: TokenStream,
+        source: Option<Rc<Source>>,
+        mut stack: Vec<PathBuf>,
+    ) -> syn::Result<Self> {
         let mut fragments = Self {
             chunks: Vec::new(),
             dependencies: Vec::new(),
         };
-        fragments.expand(tokens, None, &mut Vec::new())?;
+        fragments.expand(tokens, source, &mut stack)?;
         Ok(fragments)
     }
 
-    fn push(&mut self, tokens: TokenStream, source: Option<Rc<Source>>) {
+    fn push(&mut self, tokens: TokenStream, source: Option<Rc<Source>>, stack: &[PathBuf]) {
         if !tokens.is_empty() {
-            self.chunks.push(Chunk { tokens, source });
+            self.chunks.push(Chunk {
+                tokens,
+                source,
+                stack: stack.to_vec(),
+            });
         }
     }
 
@@ -159,7 +172,7 @@ impl Fragments {
                     text,
                     site: relative.span(),
                 });
-                self.push(std::mem::take(&mut output), source.clone());
+                self.push(std::mem::take(&mut output), source.clone(), stack);
                 stack.push(path);
                 self.expand(fragment, Some(included), stack)?;
                 stack.pop();
@@ -172,7 +185,7 @@ impl Fragments {
                 output.extend([token]);
             }
         }
-        self.push(output, source);
+        self.push(output, source, stack);
         Ok(())
     }
 }

@@ -1,0 +1,64 @@
+use parse_it::{parse_it, ParseIt, SyntaxElement};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+
+        grammar first {
+            pub Rule -> char { Hidden => self, }
+            Hidden -> char { @'a' => self, }
+
+            grammar list {
+                pub Many<T; Item: T> -> Vec<T> { Item+ => self, }
+            }
+        }
+
+        grammar second {
+            pub Rule -> char { Hidden => self, }
+            Hidden -> char { @'b' => self, }
+
+            pub Count(n: usize) -> usize { 'c'{n} => n, }
+        }
+
+        grammar left {
+            import right::Right;
+            pub Left -> usize { value:Right 'a' => value + 1, 'x' => 1, }
+        }
+        grammar right {
+            import left::Left;
+            pub Right -> usize { value:Left 'b' => value + 1, 'y' => 1, }
+        }
+
+        import first::{Rule as First, list::Many};
+        import second::{Rule as Second, Count};
+        import left::Left;
+
+        pub Pair -> (char, char) { First Second => self, }
+        pub List -> Vec<char> { Many<First> => self, }
+        pub Repeated -> usize { Count(3) => self, }
+        pub Recursive -> usize { Left => self, }
+    }
+}
+
+#[test]
+fn modules_resolve_private_helpers_templates_and_arguments_in_their_scope() {
+    assert_eq!(grammar::Pair::default().parse("ab").unwrap(), ('a', 'b'));
+    assert_eq!(
+        grammar::List::default().parse("aaa").unwrap(),
+        ['a', 'a', 'a']
+    );
+    assert_eq!(grammar::Repeated::default().parse("ccc").unwrap(), 3);
+    let recursive = grammar::Recursive::default();
+    assert_eq!(recursive.parse("xbaba").unwrap(), 5);
+    recursive.check("yaba").unwrap();
+
+    let tree = grammar::Pair::default().parse_syntax("ab");
+    let SyntaxElement::Node(pair) = &tree.root().children()[0] else {
+        panic!("expected the public rule");
+    };
+    let SyntaxElement::Node(first) = &pair.children()[0] else {
+        panic!("expected the imported rule");
+    };
+    assert_eq!(first.kind(), "first::Rule");
+}

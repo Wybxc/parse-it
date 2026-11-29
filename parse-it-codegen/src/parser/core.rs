@@ -61,6 +61,7 @@ pub struct Grammar {
 pub(super) struct Rule {
     pub(super) id: RuleId,
     pub(super) name: syn::Ident,
+    pub(super) display_name: syn::LitStr,
     pub(super) body: Node,
     pub(super) left_recursive: bool,
     pub(super) recursion_group: Option<(usize, usize)>,

@@ -69,6 +69,14 @@ parse_it! {
             empty => Vec::new(),
         }
 
+        pub Projected -> Vec<(char, char)> {
+            ProjectedList<[@('a' 'b') | @('c' 'd')], ','> => self,
+        }
+
+        ProjectedList<Item, Sep> -> Vec<Output<Item>> {
+            Separated<Item, Sep> => self,
+        }
+
         Letter -> char { @['a' | 'b'] => self, }
     }
 
@@ -284,4 +292,15 @@ fn abandoned_and_accepted_branches_drop_owned_captures_exactly_once() {
 
     assert!(parser.parse("aa*").is_err());
     assert_eq!(LIVE_VALUES.with(std::cell::Cell::get), 0);
+}
+
+#[test]
+fn template_projection_infers_the_capture_tuple_of_a_composed_argument() {
+    let parser = templates::Projected::default();
+    assert_eq!(
+        parser.parse("ab,cd,ab").unwrap(),
+        [('a', 'b'), ('c', 'd'), ('a', 'b')]
+    );
+    assert!(parser.check("cd,ab").is_ok());
+    assert!(parser.check("ab,c").is_err());
 }

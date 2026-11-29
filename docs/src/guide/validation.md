@@ -41,6 +41,23 @@ PARSE_IT_FUZZ_SEED=1254 PARSE_IT_FUZZ_CASES=20000 \
 Build this book with `mdbook build docs` using mdBook 0.5. The book loads the
 optional theme and admonition preprocessors when they are installed.
 
+## JSON conformance
+
+The JSON example accepts a complete JSON value and preserves object member
+order, duplicate keys and numeric lexemes. Strings without escapes borrow
+from the source. Escape decoding combines valid surrogate pairs. The
+lexer rejects unpaired surrogates as its Unicode policy. [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html)
+
+CI fetches the fixed JSONTestSuite revision
+`1ef36fa01286573e846ac449e8683f8833c5b26a` and checks its 95 accepting and 188
+rejecting cases. Invalid UTF-8 is rejected by the test adapter before passing
+a source to the Rust `&str` parser. Implementation-defined fixtures remain
+outside these two categories. [JSONTestSuite](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a)
+
+```sh
+PARSE_IT_JSON_TEST_SUITE=/path/to/JSONTestSuite   cargo test --locked -p parse-it --example json published_conformance_corpus
+```
+
 ## Benchmarks
 
 ```sh

@@ -179,7 +179,10 @@ impl ParserMod {
                     level,
                     parser.name.span(),
                     "unused_rule",
-                    &format!("rule `{}` is unreachable from a public parser", parser.name),
+                    &format!(
+                        "rule `{}` is unreachable from a public parser",
+                        parser.display_name().value()
+                    ),
                 );
             }
             let captures = local

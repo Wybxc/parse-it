@@ -459,7 +459,7 @@ impl Rule {
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
         let memos = &context.memos;
-        let name = &self.name;
+        let name = &self.display_name;
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
         let parameters = self.parameter_declarations();
@@ -600,7 +600,7 @@ impl Rule {
         };
         let trace = if context.debug {
             quote! {
-                ::std::eprintln!("{} at byte {}: {}", ::std::stringify!(#name), #state.offset(),
+                ::std::eprintln!("{} at byte {}: {}", #name, #state.offset(),
                     if result.is_ok() { "matched" } else { "failed" });
             }
         } else {
@@ -614,7 +614,7 @@ impl Rule {
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*
             ) -> ::std::result::Result<#output, #runtime::Failure> {
-                let result = #state.syntax_rule(::std::stringify!(#name), |#state| #parse);
+                let result = #state.syntax_rule(#name, |#state| #parse);
                 #trace
                 result
             }

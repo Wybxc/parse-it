@@ -1,4 +1,5 @@
 mod fragments;
+mod modules;
 
 use std::rc::Rc;
 
@@ -264,65 +265,11 @@ impl ParserMod {
     ) -> syn::Result<Self> {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
-        let fragments = fragments::Fragments::load(content.parse()?)?;
-        let mut items = Vec::new();
-        let mut raw_parsers = Vec::new();
-        let mut externals = Vec::new();
-        for chunk in fragments.chunks {
-            let source = chunk.source;
-            let parsed = (|content: syn::parse::ParseStream| {
-                while !content.is_empty() {
-                    let fork = content.fork();
-                    let attrs = fork.call(Attribute::parse_outer)?;
-                    if fork.peek(Token![extern]) && fork.peek2(syn::Ident) {
-                        externals.push(External::parse(content, attrs)?);
-                    } else if fork.parse::<syn::Visibility>().is_ok()
-                        && fork.parse::<syn::Ident>().is_ok()
-                        && (fork.peek(Token![->])
-                            || fork.peek(syn::token::Paren)
-                            || fork.peek(Token![<]))
-                    {
-                        let mut raw = RawParser::parse(content)?;
-                        raw.parser.origin = source
-                            .as_ref()
-                            .map(|source| source.origin(Some(&raw.parser.name)));
-                        raw_parsers.push(raw);
-                    } else {
-                        items.push(content.parse::<syn::Item>()?);
-                    }
-                }
-                Ok(())
-            })
-            .parse2(chunk.tokens);
-            parsed.map_err(|error| match &source {
-                Some(source) => source.origin(None).annotate(error),
-                None => error,
-            })?;
-        }
-        let signatures = raw_parsers
-            .iter()
-            .filter_map(|raw| {
-                let parser = &raw.parser;
-                if let Some(template) = &parser.template {
-                    Some((
-                        parser.name.clone(),
-                        CallSyntax::Template(template.arguments.len()),
-                    ))
-                } else if !parser.parameters.is_empty() {
-                    Some((
-                        parser.name.clone(),
-                        CallSyntax::Value(parser.parameters.len()),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect::<Signatures>();
-        let parsers = raw_parsers
-            .into_iter()
-            .map(|raw| raw.finish(&signatures))
-            .collect::<syn::Result<_>>()?;
-        items.extend(fragments.dependencies);
+        let modules::GrammarItems {
+            items,
+            parsers,
+            externals,
+        } = modules::read(content.parse()?)?;
         Ok(Self {
             attrs: common_attrs,
             items,
@@ -397,9 +344,26 @@ pub struct Parser {
     pub label: Option<syn::LitStr>,
     pub lints: LintOverrides,
     pub(crate) origin: Option<fragments::Origin>,
+    pub(crate) display_name: Option<syn::LitStr>,
 }
 
 impl Parser {
+    fn callable(&self) -> Option<CallSyntax> {
+        if let Some(template) = &self.template {
+            Some(CallSyntax::Template(template.arguments.len()))
+        } else if !self.parameters.is_empty() {
+            Some(CallSyntax::Value(self.parameters.len()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn display_name(&self) -> syn::LitStr {
+        self.display_name
+            .clone()
+            .unwrap_or_else(|| syn::LitStr::new(&self.name.to_string(), self.name.span()))
+    }
+
     pub(crate) fn contextualize(&self, error: syn::Error) -> syn::Error {
         match &self.origin {
             Some(origin) => origin.annotate(error),
@@ -424,24 +388,37 @@ enum CallSyntax {
 pub struct Template {
     pub types: Vec<syn::Ident>,
     pub arguments: Vec<Parameter>,
+    projected: bool,
 }
 
 impl Template {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         input.parse::<Token![<]>()?;
         let mut types = Vec::new();
-        if !input.peek2(Token![:]) {
-            types.push(input.parse()?);
-            while input.parse::<Option<Token![,]>>()?.is_some() {
-                types.push(input.parse()?);
-            }
-            input.parse::<Token![;]>()?;
-        }
         let mut arguments = Vec::new();
-        while !input.peek(Token![>]) {
-            arguments.push(input.parse::<Parameter>()?);
-            if !input.peek(Token![>]) {
-                input.parse::<Token![,]>()?;
+        let mut projected = false;
+        if !input.peek2(Token![:]) {
+            let mut names = vec![input.parse::<syn::Ident>()?];
+            while input.parse::<Option<Token![,]>>()?.is_some() && !input.peek(Token![>]) {
+                names.push(input.parse()?);
+            }
+            if input.peek(Token![>]) {
+                projected = true;
+                arguments.extend(names.into_iter().map(|name| Parameter {
+                    name,
+                    ty: syn::parse_quote!(_),
+                }));
+            } else {
+                input.parse::<Token![;]>()?;
+                types = names;
+            }
+        }
+        if !projected {
+            while !input.peek(Token![>]) {
+                arguments.push(input.parse::<Parameter>()?);
+                if !input.peek(Token![>]) {
+                    input.parse::<Token![,]>()?;
+                }
             }
         }
         input.parse::<Token![>]>()?;
@@ -454,7 +431,97 @@ impl Template {
                 return Err(syn::Error::new(name.span(), "duplicate template parameter"));
             }
         }
-        Ok(Self { types, arguments })
+        Ok(Self {
+            types,
+            arguments,
+            projected,
+        })
+    }
+
+    pub(crate) fn type_parameter_name(&self, parameter: &syn::Ident) -> String {
+        if self.projected {
+            for argument in &self.arguments {
+                if matches!(&argument.ty, syn::Type::Path(path) if path.path.is_ident(parameter)) {
+                    return format!("Output<{}>", argument.name);
+                }
+            }
+        }
+        parameter.to_string()
+    }
+
+    fn project_output(&mut self, output: &mut syn::Type) -> syn::Result<()> {
+        if !self.projected {
+            return Ok(());
+        }
+        use syn::visit_mut::VisitMut;
+
+        struct Projections<'a> {
+            args: &'a mut [Parameter],
+            error: Option<syn::Error>,
+        }
+
+        impl VisitMut for Projections<'_> {
+            fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+                let syn::Type::Path(path) = ty else {
+                    syn::visit_mut::visit_type_mut(self, ty);
+                    return;
+                };
+                if path.qself.is_some()
+                    || path.path.leading_colon.is_some()
+                    || path.path.segments.len() != 1
+                    || path.path.segments[0].ident != "Output"
+                {
+                    syn::visit_mut::visit_type_mut(self, ty);
+                    return;
+                }
+                let name = match &path.path.segments[0].arguments {
+                    syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
+                        match &args.args[0] {
+                            syn::GenericArgument::Type(syn::Type::Path(parameter))
+                                if parameter.qself.is_none() =>
+                            {
+                                parameter.path.get_ident()
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((index, parameter)) = name.and_then(|name| {
+                    self.args
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, param)| &param.name == name)
+                }) else {
+                    self.error = Some(syn::Error::new_spanned(
+                        path,
+                        "Output<Rule> needs a declared grammar parameter",
+                    ));
+                    return;
+                };
+                let rust_name =
+                    quote::format_ident!("__ParseItOutput{}", index, span = parameter.name.span());
+                parameter.ty = syn::parse_quote!(#rust_name);
+                *ty = parameter.ty.clone();
+            }
+        }
+
+        let mut projections = Projections {
+            args: &mut self.arguments,
+            error: None,
+        };
+        projections.visit_type_mut(output);
+        if let Some(error) = projections.error {
+            return Err(error);
+        }
+        self.types.extend(self.arguments.iter().filter_map(|arg| {
+            if let syn::Type::Path(path) = &arg.ty {
+                path.path.get_ident().cloned()
+            } else {
+                None
+            }
+        }));
+        Ok(())
     }
 }
 
@@ -510,7 +577,7 @@ impl RawParser {
         }
         let vis = input.parse::<syn::Visibility>()?;
         let name = input.parse::<syn::Ident>()?;
-        let template = input
+        let mut template = input
             .peek(Token![<])
             .then(|| Template::parse(input))
             .transpose()?;
@@ -533,7 +600,10 @@ impl RawParser {
             ));
         }
         input.parse::<Token![->]>()?;
-        let ty = input.parse::<syn::Type>()?;
+        let mut ty = input.parse::<syn::Type>()?;
+        if let Some(template) = &mut template {
+            template.project_output(&mut ty)?;
+        }
 
         let content;
         syn::braced!(content in input);
@@ -550,6 +620,7 @@ impl RawParser {
                 label,
                 lints,
                 origin: None,
+                display_name: None,
             },
             body: content.parse()?,
         })
