@@ -98,7 +98,7 @@ Recovery makes the choice of candidate particularly important. A strict probe du
 
 Eager seed growth uses cloneable outputs, and general seed growth rejects mutable environments. For common direct left-recursive expression forms, loop lowering moves the accumulating AST. In the opt-in derivation fragment, the cache keeps a shared construction plan and the value phase executes selected plans via an explicit stack.
 
-Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler follows [capture demand](derivation.md) to keep dependencies available for recognition. A module with a mutable environment or debugging enabled keeps eager construction. A read-only context may still guide a predicate, and a predicate that needs a deferred operand materializes it immediately.
+Use `#[parse_it(defer_actions = true)]` or `#[parse_it(defer_actions = "auto")]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler follows [capture demand](derivation.md) to keep dependencies available for recognition. A module with a mutable environment or debugging enabled keeps eager construction. A read-only context may still guide a predicate, and a predicate that needs a deferred operand materializes it immediately.
 
 ## 8. Evidence and limits
 

@@ -8,7 +8,7 @@ An editor rarely receives a complete, valid source file only once. Users insert 
 
 An AST may represent `(1 + 2)` simply as an addition. A CST keeps enough information to reconstruct parentheses and spaces as well. Inserted repair tokens have empty source spans; they must not be confused with original characters.
 
-The runtime uses immutable, shareable green nodes. This permits an old tree and a new tree to refer to the same node when its information is unchanged. The current representation still includes absolute byte spans and token indices.
+Nodes are immutable. Each tree exposes the byte spans and token indices of its own source. A `CharLexer` syntax session can share the relative structure of an unchanged rule even when its position moves.
 
 ## Why identity is different from position
 
@@ -104,11 +104,15 @@ The compiler selects rules whose strict recognition results can be replayed. `Ch
 
 An edit invalidates computations that started before the edit and read
 into or across it, even when their consumed text is unchanged. With
-`CharLexer`, each Unicode scalar forms one event. The session can relocate
-certified rules that began after the old edit range, shifting both byte
-positions and event indices. Regex and handwritten lexers retain the
-prefix policy because an earlier edit can change their suffix boundaries.
-Recovery uses the ordinary evaluation path. Matching suffix leaves can
-retain their token IDs independently of computation reuse.
+`CharLexer`, each Unicode scalar forms one event. A certified rule in the
+unchanged suffix can keep its relative tree and acquire a new position.
+`GreenNode::shares_structure_with` detects shared storage even when the
+public positions differ. Reading `children()` exposes spans and event
+indices in the current source. Matching suffix leaves can retain their
+token IDs independently of computation reuse.
+
+Generated regex lexers and ordinary handwritten lexers use prefix replay
+because an earlier edit can change their suffix boundaries. Recovery
+uses the ordinary evaluation path.
 
 For the underlying ideas, see [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf) and [Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).

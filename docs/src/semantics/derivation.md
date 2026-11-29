@@ -45,6 +45,21 @@ environments also keep their ordinary execution paths.
 [Modular Semantic Actions](https://ohmjs.org/pubs/dls2016/modular-semantic-actions.pdf),
 [Fast, Flexible, and Declarative Construction of Abstract Syntax Trees with PEGs](https://www.jstage.jst.go.jp/article/ipsjjip/24/1/24_123/_pdf).
 
+Eligibility is computed from the recognition and output dependencies of
+each rule. `defer_actions = "auto"` then applies a cost policy. General
+left-recursive seeds with potentially expensive outputs can retain plans.
+Their output-producing dependencies use the same representation. Eager
+parsing handles independent deterministic rules, and eligible left-
+associative expressions keep their direct loops. Both deferral settings
+are opt-in because speculative executions of ordinary construction
+must be observationally irrelevant.
+
+The typed runtime schedules construction on an explicit stack. Each
+occurrence owns a destination slot that its completion writes directly.
+A forwarding action over one capture can reuse that plan even with
+silent delimiters in the match. This avoids allocating an extra plan
+or completion closure for those cases.
+
 In the pure model, applying a total construction changes the output and
 leaves the recognized suffix intact.
 

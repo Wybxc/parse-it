@@ -4,9 +4,7 @@
 
 The [Parse It book](docs/src/intros.md) starts with a runnable parser and
 covers grammar composition, recovery, and syntax trees. Parse It supports
-Rust 1.87 and later. Use the
-[development migration guide](docs/src/guide/development-migration.md) to
-update a grammar from an earlier 0.4 snapshot.
+Rust 1.87 and later.
 
 ## Example
 

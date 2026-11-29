@@ -81,7 +81,7 @@ If a grammar mixes left and right recursion in the same rule, the result can be 
 
 ## Defer construction in mutually recursive rules
 
-For eligible mutually recursive rules, `#[parse_it(defer_actions = true)]` lets seed growth store how to construct an output. Once parsing selects the final derivation, it runs the actions needed for that output. Here `Count` owns a value and deliberately omits `Clone`.
+For eligible mutually recursive rules, `#[parse_it(defer_actions = "auto")]` lets seed growth store how to construct an owned output. Use either deferral setting when actions used only to construct the output can be delayed until a match is selected. Once parsing selects the final derivation, it runs the actions needed for that output. Here `Count` owns a value and deliberately omits `Clone`.
 
 ```rust
 use parse_it::{parse_it, ParseIt};
@@ -90,7 +90,7 @@ pub struct Count(usize);
 
 parse_it! {
     #[parser]
-    #[parse_it(defer_actions = true)]
+    #[parse_it(defer_actions = "auto")]
     mod grammar {
         use super::Count;
         type Lexer = parse_it::CharLexer;

@@ -17,7 +17,6 @@
 
 - [Updating a syntax tree after an edit](guide/syntax-edits.md)
 - [Migrating from 0.3 to 0.4](guide/migration.md)
-- [Updating an existing 0.4 grammar](guide/development-migration.md)
 - [Examples and validation](guide/validation.md)
 
 # Reference

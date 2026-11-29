@@ -23,7 +23,7 @@ cargo run -p parse-it --example calc
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/6ae6feb/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/dc8f25f/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -40,7 +40,7 @@ The first two commands check style and lints. The third runs unit and integratio
 
 ## Why compare implementations?
 
-A parser optimization is intended to change execution cost, not grammar meaning. The codegen tests therefore include a Core Grammar interpreter and an independent recognition model that generates small DSL programs. They compare generated Rust with reference behavior and compare optimized and unoptimized variants. These tests exercise consumed positions, output, diagnostics, and recognition. They provide evidence for the tested fragment, not a proof for arbitrary Rust actions.
+A parser optimization is intended to change execution cost, not grammar meaning. The codegen tests therefore include a Core Grammar interpreter and an independent recognition model that generates small DSL programs. They compare generated Rust with reference behavior and compare optimized and unoptimized variants. These tests exercise consumed positions, output, diagnostics, and recognition. A second set generates equivalent grammars using sequence associativity, capture erasure, type annotations, and left distribution without cut. Tests compare complete observations where rule and choice boundaries are unchanged. For left distribution they compare recognition, values, and consumed positions. The downstream build also instantiates a template from a separate Cargo crate.
 
 The Rust-like language example mutates valid and invalid UTF-8 source. It compares strict parsing, checking, recovery, syntax trees, reconstructed source, diagnostic spans, and edited trees against fresh parsing. CI includes an additional grammar seed and 20,000 source mutations. To reproduce those checks:
 
@@ -250,6 +250,46 @@ were within one percent. Run the parser benchmark with
 `PARSE_IT_BENCH_CASES=60` to repeat the measurements on another machine.
 The [pre-convergence revision](https://github.com/Wybxc/parse-it/commit/2d99d07)
 is the baseline for this comparison.
+
+### Semantic refinement comparison
+
+The same harness was run against `cdda378` and the refinement on arm64
+macOS with Rust 1.95.0. Each runtime entry is the median of five
+alternating process trials, with 60 operations per trial. Peak bytes are
+additional live heap above the workload's initial allocation level.
+
+| Workload | ms/op | Allocations/op | Peak bytes |
+| --- | ---: | ---: | ---: |
+| Mutual recursion, eager | 1.671 → 1.728 | 46,371 → 46,371 | 57,230 → 32,654 |
+| Mutual recursion, deferred | 0.095 → 0.091 | 1,844 → 1,543 | 84,400 → 63,920 |
+| Dependent list, eager | 0.317 → 0.330 | 2,078 → 2,078 | 241,844 → 143,540 |
+| Dependent list, deferred | 0.683 → 0.592 | 13,397 → 11,339 | 590,536 → 524,824 |
+| Borrowed list output | 4.709 → 3.618 | 4,126 → 4,126 | 12,648,672 → 6,357,216 |
+| Loop-lowered operator chain | 7.855 → 6.627 | 19 → 19 | 25,166,024 → 12,583,112 |
+| JSON parse | 3.986 → 3.630 | 16,419 → 16,419 | 1,737,306 → 1,147,482 |
+| JSON check | 6.419 → 5.490 | 20,532 → 20,532 | 5,294,834 → 4,901,618 |
+| Full syntax construction | 1.760 → 1.849 | 28,735 → 28,735 | 2,589,728 → 2,327,584 |
+| Fresh syntax edit | 2.257 → 2.025 | 28,758 → 28,735 | 2,589,536 → 2,327,360 |
+| Relocated syntax edit | 2.425 → 1.158 | 20,583 → 8,266 | 3,277,856 → 2,654,088 |
+
+The edit workload alternates adding and removing `é` at the beginning of a
+4,096-character document. In the insertion case, the baseline and the
+refinement both reuse 4,096 character-rule evaluations. The refined cache
+shares relative subtrees, so it spends less time and memory replaying
+those results and keeping token identities. The timed edit excludes
+an exhaustive traversal of the returned positioned tree. Full syntax
+construction and the two eager cases in the table took longer in this
+batch while using less peak heap. Runtime varied across batches. The
+earliest comparison measured 1.180 → 0.681 ms for relocated edits and
+recorded the same allocation counts.
+
+Three alternating clean builds of all examples with four jobs had
+medians of 11.551 s and 10.565 s. Individual baseline runs ranged from
+10.261 s to 12.177 s, and refinement runs ranged from 10.050 s to 10.566 s.
+The measurements describe this machine and workload. To repeat the
+runtime comparison, run `PARSE_IT_BENCH_CASES=60 cargo bench --locked
+-p parse-it --bench parsing` in both checkouts.
+[Comparison baseline](https://github.com/Wybxc/parse-it/commit/cdda378).
 
 ### Machine-checked grammar model
 

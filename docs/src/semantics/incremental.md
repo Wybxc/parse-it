@@ -11,18 +11,23 @@ describe the same dependency at its new position. Lexers whose token
 boundaries depend on earlier input also need a validated restart or a
 fresh scan to establish the new boundary.
 
-The incremental packrat papers show how to move memo entries beyond an
-edit. For `CharLexer` the number of Unicode scalars and the number of
-bytes in a replacement give two independent shifts. A rule beginning
-in the unchanged suffix can relocate both its trace and its plain
-mismatch hints. A rule whose dependency crosses the edited region
-is reevaluated. The session retains entries used in the current revision
-to limit the amount of historical trace it keeps.
+`CharLexer` separates byte offsets from event indices. Each Unicode scalar
+advances the event index by one and the byte offset by its UTF-8 width.
+For a certified strict rule with contiguous character events, a green
+subtree stores those widths, relative dependencies, and shared children.
+The cached observation holds the subtree and a position. Relocation moves
+the whole observation by its byte and event shifts. Positioned children
+are built on demand. Plain mismatch hints are shifted separately. The
+session uses ranges of consecutive stable token IDs when a revision keeps
+whole runs of source leaves. [Rust analyzer syntax trees and Rowan](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/syntax.md).
 
-Generated lexers keep prefix replay. Research on broader reuse needs
-to account for lexers with modes, virtual tokens, or context-dependent
-token boundaries. The runtime tests compare node structure, diagnostics
-and dependency ranges with a fresh evaluation after UTF-8 edits.
-[Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf),
-[Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html),
-[Syntax sessions](../guide/syntax-edits.md).
+A dependency crossing an edit invalidates that computation. Generated
+lexers use prefix replay and ordinary recovery keeps positional syntax
+events. The current cache visits its rule keys during invalidation, and
+the token buffer still establishes the edited input's event stream.
+Interval-indexed memo relocation is an approach to reducing that lookup
+work. [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf), [Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).
+
+The runtime tests compare relocated and fresh trees, diagnostics, and
+inspected ranges after UTF-8 edits. Pointer identity tests check that a
+moved occurrence actually shares structure. [Syntax sessions](../guide/syntax-edits.md).

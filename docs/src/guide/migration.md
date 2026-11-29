@@ -97,5 +97,3 @@ describes the shared parser protocol for generated rules.
 `check` can skip AST construction. `parse_syntax` produces a lossless tree. Neither is a substitute for a required semantic side effect. Use predicates, fallible actions, and RecognitionState for decisions that determine acceptance. Use a transactional construction state for managed effects, with the policy that matches your application.
 
 Use `#[parse_it(optimize = false)]` as a diagnostic comparison when you suspect a generated optimization is affecting behavior. It disables automatic literal dispatch and memoization, not every essential parsing algorithm.
-
-If you are updating a grammar written against an earlier **development** snapshot of 0.4, also read [Updating an existing 0.4 grammar](development-migration.md). That guide explains retryable arguments and the newer execution protocol.

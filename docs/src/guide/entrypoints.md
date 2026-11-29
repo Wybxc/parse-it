@@ -59,7 +59,36 @@ A public parameterized rule accepts its arguments after the source or stream, as
 
 A managed stream begins with `session_with_state(source, &mut state)` or the corresponding suffix and borrows the environment until the session is dropped. To advance it, pass the session and any rule arguments to `parse_stream_with_state`. Each accepted stream call commits its effects. A failed call rolls back under a transactional policy. A complete entry additionally checks EOF before committing.
 
-If a recovery or syntax method may need to retry a move-only argument, pass `replay_argument(|| make_value())`. Cloneable arguments can be supplied directly. A single strict `parse_syntax_once` takes its argument without requiring replay. The [development migration guide](development-migration.md) gives a runnable example.
+If a recovery or syntax method may need to retry a move-only argument, pass `replay_argument(|| make_value())`. Cloneable arguments can be supplied directly. A single strict `parse_syntax_once` takes its argument without requiring replay.
+
+The syntax and recovery entries can both accept a move-only value:
+
+```rust
+use parse_it::{parse_it, replay_argument};
+
+#[derive(Debug, PartialEq)]
+pub struct Owned(usize);
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        use super::Owned;
+        type Lexer = parse_it::CharLexer;
+
+        pub Word(value: Owned) -> Owned { 'a' Expect<';'> => value, }
+    }
+}
+
+fn main() {
+    let parser = grammar::Word::default();
+    assert!(parser.parse_syntax_once("a;", Owned(3)).is_complete());
+    assert_eq!(
+        parser.parse_recovering("a", replay_argument(|| Owned(3))).output,
+        Some(Owned(3))
+    );
+}
+```
+
 
 ## AST versus concrete syntax tree
 

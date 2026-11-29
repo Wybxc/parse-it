@@ -73,11 +73,21 @@ rule result is one slot, even if its Rust type is a tuple. A sequence of
 independent captures is flattened before it is packed at a value boundary.
 Rust checks destructuring, ownership and concrete type equality.
 
-A typed argument and its `Item::Output` use the same elaboration. A single
-bare literal is treated as an explicit capture at that boundary. Untyped
-arguments use their ordinary spelling, including literal silence. An
-explicit `~` still removes visible slots. Internally, an erased expression
-can retain a named value long enough to pass it to a later rule or bound.
+A template substitutes a grammar expression. For an expression with shape
+`C`, projection gives `materialize(C)` and substitution contributes `C`
+to a surrounding sequence. A type annotation checks `materialize(C)`
+without introducing a rule call. A named binding or a user-defined rule
+can explicitly pack the whole value into one slot. For example, two
+captured characters in an argument followed by a third capture yield a
+three-element tuple. Binding that parameter first yields a pair whose
+first component is a tuple of two characters.
+
+Names bound inside the expression are local to it. Its Rust code keeps
+its source module when specialized into another module. A generated
+fragment can provide that lexical scope while matching at the current
+cursor and choice boundary. Bare literals contribute no slot until an
+explicit capture marker is written in the argument. An erased expression
+can retain its own values long enough to supply recognition dependencies.
 
 The Rocq model covers the pure capture laws above. The generated Rust tests
-exercise these boundaries directly. [Composition tests](https://github.com/Wybxc/parse-it/blob/6ae6feb/parse-it/tests/composition.rs).
+exercise these boundaries directly. [Composition tests](https://github.com/Wybxc/parse-it/blob/dc8f25f/parse-it/tests/composition.rs).

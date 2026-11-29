@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parse` requires complete input. Use `parse_prefix` to accept a prefix.
 - The lexer and parser use input sessions, fallible lexing, and outputs that can borrow from the source.
 - Sequence captures are flat. Typed terminals capture by default. Lexers default to longest match.
+- Template arguments keep their capture shape and lexical scope. A bare literal stays silent in a typed argument. Use `@` to capture it.
+- Character syntax sessions share relative subtrees and store stable token identities in consecutive runs. Ordinary token buffers store lexical errors out of line.
 - Grammar modules use one scope-aware compiler path. Template inference and all execution modes share typed capture analysis.
 - General direct and mutual left recursion share seed growth. `Delimited`, `Terminated`, and `ManyUntil` lower to ordinary grammar operations.
 - Ordinary parsing and loop-lowered left recursion support move-only outputs. Eager seed growth uses cloneable outputs, and eligible rules can defer construction to return move-only values.
@@ -32,14 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RFC 8259 JSON and CommonMark fenced-block conformance tests.
 - Dense and embedded DFA backends with a Thompson fallback.
 - Prefix computation replay for edited syntax sessions and opt-in deferred AST construction.
+- `defer_actions = "auto"` selects eligible construction plans for general recursive components whose outputs may be expensive to clone.
 - Demand-driven construction through structured captures, value arguments and named predicates. Eligible character-stream syntax rules can be relocated beyond an edit.
 - Automatic lexer replay for repeatable actions and one priority lookup per selected dense DFA match.
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
 - CommonMark ATX heading checks and optional Rocq checking from the semantics chapters.
-
-### Removed
-
-- The development-only DSL spellings `grammar name { ... }`, `import path::Rule`, and `Output<Item>` were replaced by `mod`, `use`, and `Item::Output`.
 
 ### Fixed
 
@@ -50,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overlapping fork commits leave each byte of the original source in a lossless tree once.
 - Longest-match lexing tabulates failed continuations to avoid rescanning a shared nonaccepting tail.
 
-Migration details are in the [0.4 guide](docs/src/guide/migration.md) and the [development update](docs/src/guide/development-migration.md).
+See the [0.3 to 0.4 migration guide](docs/src/guide/migration.md).
 
 ## [0.3.0](https://github.com/Wybxc/parse-it/compare/parse-it-v0.2.0...parse-it-v0.3.0) - 2025-07-18
 

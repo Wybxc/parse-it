@@ -55,7 +55,7 @@ assert_eq!(grammar::Letters::default().parse("a,b").unwrap(), vec!['a', 'b']);
 
 `Item` is a grammar parameter. In a template's result type, `Item::Output` projects the materialized capture type of the supplied grammar expression. Here `Letter` supplies a `char`, so `CommaItems<Letter>` returns `Vec<char>`. `Letters` forwards that value as `self` and inherits its result type. The compiler instantiates the template before analyzing the resulting grammar.
 
-A single bare literal given to a typed parameter also supplies a value. `Echo<'x'>` gives `Item::Output` the type `char` if the template projects `Item::Output`. An untyped forwarding template preserves the ordinary capture rules, so `'x'` is silent there unless written `@'x'`. Write capture markers inside a grouped argument to select its slots.
+A bare literal is silent when passed to any template. `Echo<'x'>` projects `()` if `Echo` returns `Item::Output`, while `Echo<@'x'>` projects `char`. A composite argument such as `(@'x' @'y')` contributes two slots to a sequence. Bind the parameter in the template to receive the tuple as one value.
 
 If the output is more complicated, you can declare an explicit Rust type parameter:
 
@@ -220,6 +220,6 @@ fn main() {
 }
 ```
 
-A separate package can invoke `grammar_library::list_grammar!(language);` through its Cargo dependency. The template specializes to the consumer's `Word` rule, and the combined expansion participates in the same effect and recursion analysis. The predefined patterns additionally preserve silent capture shapes. The list primitives also use the runtime's recovery-aware progress handling.
+A separate package can invoke `grammar_library::list_grammar!(language);` through its Cargo dependency. The template specializes to the consumer's `Word` rule, and the combined expansion participates in the same effect and recursion analysis. The predefined patterns additionally preserve silent capture shapes. The list primitives also use the runtime's recovery-aware progress handling. For example, `Separated1<&'a', ','>` reports no progress on `a` because its first item is a successful zero-width probe. In the template above, a standalone first match followed by repetition has no such first-item guard. Use the built-in list when progress and separator recovery are part of the contract.
 
 Next: [Context, parameters, and state](context-state.md).
