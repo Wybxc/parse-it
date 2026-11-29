@@ -13,8 +13,8 @@ use crate::{
 use super::{
     capture::{bindings_of, CaptureShape, References},
     core::{
-        Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, MemoPolicy, Node, Rule,
-        RuleId, Terminal,
+        Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, MemoPolicy, Node,
+        Predicate, Rule, RuleId, Terminal,
     },
     summary::Analysis,
 };
@@ -99,17 +99,24 @@ impl ParserMod {
                     .production(&alt.production, Demand::Natural)
                     .map_err(|error| rule.compile_error(error))?;
                 let mut action = alt.action.clone();
-                let mut predicate = alt.predicate.clone();
                 let mut rewrite = RewriteSelfVisitor::new(builder.parse_macros.clone());
                 rewrite.visit_expr_mut(&mut action);
-                if let Some(predicate) = &mut predicate {
-                    rewrite.visit_expr_mut(predicate);
-                }
+                let predicate = alt.predicate.clone().map(|mut expression| {
+                    let mut rewrite = RewriteSelfVisitor::new(builder.parse_macros.clone());
+                    rewrite.visit_expr_mut(&mut expression);
+                    let mut used_names = References::default();
+                    used_names.visit_expr(&expression);
+                    Predicate {
+                        expression: Box::new(expression),
+                        uses_aggregate: rewrite.referred_self,
+                        used_names,
+                    }
+                });
                 if environment.state {
                     let mut recognition_uses = References::default();
                     body.runtime_references(&mut recognition_uses);
                     if let Some(predicate) = &predicate {
-                        recognition_uses.visit_expr(predicate);
+                        recognition_uses.visit_expr(&predicate.expression);
                     }
                     if alt.fallible {
                         recognition_uses.visit_expr(&action);
@@ -122,18 +129,25 @@ impl ParserMod {
                 }
                 let mut references = References::default();
                 references.visit_expr(&action);
+                let recognition_action =
+                    environment.recognition && references.contains_name("recognition");
                 if let Some(predicate) = &predicate {
-                    references.visit_expr(predicate);
+                    references.visit_expr(&predicate.expression);
                 }
+                let uses_aggregate = rewrite.referred_self
+                    || predicate
+                        .as_ref()
+                        .is_some_and(|predicate| predicate.uses_aggregate);
 
                 branches.push(Node::new(
                     Kind::Construct(Construction {
                         body: Box::new(body),
-                        predicate: predicate.map(Box::new),
+                        predicate,
                         action: Box::new(action),
                         fallible: alt.fallible,
-                        uses_aggregate: rewrite.referred_self,
+                        uses_aggregate,
                         used_names: references,
+                        recognition_action,
                     }),
                     CaptureShape::value(),
                     alt.action.span(),
@@ -148,7 +162,12 @@ impl ParserMod {
 
         // These diagnostics retain the source-level ordering of the authored grammar.
         let lint_warnings = self.lint_grammar(&rules)?;
-        let analysis = Analysis::new(&rules, &self.externals);
+        let recovery_points: Vec<_> = self
+            .parsers
+            .iter()
+            .map(|rule| rule.recovery.is_some())
+            .collect();
+        let analysis = Analysis::new(&rules, &self.externals, environment, &recovery_points);
         let recursion = self.left_recursive_rules(&analysis)?;
         analysis
             .check_repetitions()
@@ -166,8 +185,8 @@ impl ParserMod {
                     && rule.parameters.is_empty();
                 let effects = analysis.effects(id);
                 MemoPolicy {
-                    emit_failures: eligible && !effects.opaque_emit,
-                    check_results: eligible && !effects.opaque_check,
+                    emit_failures: eligible && effects.emit.strict_memoizable(),
+                    check_results: eligible && effects.check.strict_memoizable(),
                 }
             })
             .collect::<Vec<_>>();

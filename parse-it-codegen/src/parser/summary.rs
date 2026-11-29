@@ -2,10 +2,13 @@
 
 use std::collections::VecDeque;
 
+use syn::visit::Visit;
+
 use crate::syntax::External;
 
 use super::{
-    core::{Bounds, Kind, Node, RuleId, Terminal},
+    capture::References,
+    core::{Bounds, EnvironmentSpec, Kind, Node, RuleId, Terminal},
     frontend::literal_bound,
 };
 
@@ -18,21 +21,73 @@ pub(super) enum Approximation {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Effects {
-    pub(super) opaque_emit: bool,
-    pub(super) opaque_check: bool,
+    pub(super) emit: EffectSet,
+    pub(super) check: EffectSet,
 }
 
 impl Effects {
-    const OPAQUE: Self = Self {
-        opaque_emit: true,
-        opaque_check: true,
-    };
+    const NONE: Self = Self::both(EffectSet(0));
+
+    const fn both(effects: EffectSet) -> Self {
+        Self {
+            emit: effects,
+            check: effects,
+        }
+    }
 
     fn union(self, other: Self) -> Self {
         Self {
-            opaque_emit: self.opaque_emit || other.opaque_emit,
-            opaque_check: self.opaque_check || other.opaque_check,
+            emit: self.emit.union(other.emit),
+            check: self.check.union(other.check),
         }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct EffectSet(u8);
+
+impl EffectSet {
+    const RUST: Self = Self(1 << 0);
+    const CONTEXT: Self = Self(1 << 1);
+    const CONSTRUCTION_STATE: Self = Self(1 << 2);
+    const RECOGNITION_STATE: Self = Self(1 << 3);
+    const USER_FAILURE: Self = Self(1 << 4);
+    const DEPENDENCY: Self = Self(1 << 5);
+    const CUT: Self = Self(1 << 6);
+    const REPAIR: Self = Self(1 << 7);
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(super) fn strict_memoizable(self) -> bool {
+        // Strict mode never applies repairs. Cut is local to rule choices.
+        // A dependent argument without a Rust effect is a literal constant.
+        let replayable = Self::REPAIR.union(Self::CUT).union(Self::DEPENDENCY);
+        self.0 & !replayable.0 == 0
+    }
+
+    fn expression(expr: &syn::Expr, environment: EnvironmentSpec) -> Self {
+        if trivial(expr) {
+            return Self(0);
+        }
+        let mut refs = References::default();
+        refs.visit_expr(expr);
+        let mut effects = Self::RUST;
+        for (active, name, effect) in [
+            (environment.context, "context", Self::CONTEXT),
+            (environment.state, "state", Self::CONSTRUCTION_STATE),
+            (
+                environment.recognition,
+                "recognition",
+                Self::RECOGNITION_STATE,
+            ),
+        ] {
+            if active && refs.contains_name(name) {
+                effects = effects.union(effect);
+            }
+        }
+        effects
     }
 }
 
@@ -47,10 +102,7 @@ impl Possibilities {
     const EMPTY: Self = Self {
         productive: true,
         nullable: true,
-        effects: Effects {
-            opaque_emit: false,
-            opaque_check: false,
-        },
+        effects: Effects::NONE,
     };
     const TOKEN: Self = Self {
         nullable: false,
@@ -84,13 +136,19 @@ enum AtEnd {
 pub(super) struct Analysis<'a> {
     rules: &'a [Node],
     externals: &'a [External],
+    environment: EnvironmentSpec,
     facts: Vec<Possibilities>,
     eof: Vec<Option<AtEnd>>,
     call_counts: Vec<usize>,
 }
 
 impl<'a> Analysis<'a> {
-    pub(super) fn new(rules: &'a [Node], externals: &'a [External]) -> Self {
+    pub(super) fn new(
+        rules: &'a [Node],
+        externals: &'a [External],
+        environment: EnvironmentSpec,
+        recovery_points: &[bool],
+    ) -> Self {
         let mut dependents = vec![Vec::new(); rules.len()];
         let mut call_counts = vec![0; rules.len()];
         for (index, rule) in rules.iter().enumerate() {
@@ -106,6 +164,7 @@ impl<'a> Analysis<'a> {
         let mut analysis = Self {
             rules,
             externals,
+            environment,
             facts: vec![Possibilities::default(); rules.len()],
             eof: vec![None; rules.len()],
             call_counts,
@@ -114,7 +173,10 @@ impl<'a> Analysis<'a> {
         let mut queued = vec![true; rules.len()];
         while let Some(index) = pending.pop_front() {
             queued[index] = false;
-            let facts = analysis.possibilities(&rules[index]);
+            let mut facts = analysis.possibilities(&rules[index]);
+            if recovery_points[index] {
+                facts.effects = facts.effects.union(Effects::both(EffectSet::REPAIR));
+            }
             if analysis.facts[index] == facts {
                 continue;
             }
@@ -188,21 +250,34 @@ impl<'a> Analysis<'a> {
 
     fn possibilities(&self, node: &Node) -> Possibilities {
         match &node.kind {
-            Kind::Empty | Kind::End | Kind::Cut => Possibilities::EMPTY,
+            Kind::Empty | Kind::End => Possibilities::EMPTY,
+            Kind::Cut => Possibilities {
+                effects: Effects::both(EffectSet::CUT),
+                ..Possibilities::EMPTY
+            },
             Kind::Terminal(Terminal::Typed(_)) => Possibilities {
-                effects: Effects::OPAQUE,
+                effects: Effects::both(EffectSet::RUST),
                 ..Possibilities::TOKEN
             },
-            Kind::Terminal(_) | Kind::Expect { .. } => Possibilities::TOKEN,
+            Kind::Terminal(_) => Possibilities::TOKEN,
+            Kind::Expect { .. } => Possibilities {
+                effects: Effects::both(EffectSet::REPAIR),
+                ..Possibilities::TOKEN
+            },
             Kind::External(id) => Possibilities {
-                effects: Effects::OPAQUE,
+                effects: Effects::both(EffectSet::RUST),
                 nullable: !self.externals[id.0].consumes,
                 ..Possibilities::TOKEN
             },
             Kind::Call(id, arguments) => {
                 let mut facts = self.facts[id.0];
                 if !arguments.is_empty() {
-                    facts.effects = Effects::OPAQUE;
+                    let effects = arguments
+                        .iter()
+                        .fold(EffectSet::DEPENDENCY, |effects, expr| {
+                            effects.union(EffectSet::expression(expr, self.environment))
+                        });
+                    facts.effects = facts.effects.union(Effects::both(effects));
                 }
                 facts
             }
@@ -230,7 +305,15 @@ impl<'a> Analysis<'a> {
                         let opaque = literal.is_none()
                             || max.as_ref().is_some_and(|max| literal_bound(max).is_none());
                         let effects = if opaque {
-                            Effects::OPAQUE
+                            let mut effects = EffectSet::DEPENDENCY
+                                .union(EffectSet::expression(min, self.environment));
+                            if let Some(max) = max {
+                                effects =
+                                    effects.union(EffectSet::expression(max, self.environment));
+                            }
+                            // A dynamic bound is still evaluated as Rust code.
+                            body.effects
+                                .union(Effects::both(effects.union(EffectSet::RUST)))
                         } else {
                             body.effects
                         };
@@ -270,11 +353,21 @@ impl<'a> Analysis<'a> {
             Kind::WithSpan { body, .. } | Kind::Bind(body) => self.possibilities(body),
             Kind::Construct(action) => {
                 let mut body = self.possibilities(&action.body);
+                let mut construction = EffectSet::expression(&action.action, self.environment);
+                if action.fallible {
+                    construction = construction.union(EffectSet::USER_FAILURE);
+                }
+                let predicate = action.predicate.as_ref().map_or(EffectSet(0), |predicate| {
+                    EffectSet::expression(&predicate.expression, self.environment)
+                        .union(EffectSet::USER_FAILURE)
+                });
                 body.effects = body.effects.union(Effects {
-                    opaque_emit: action.predicate.is_some()
-                        || action.fallible
-                        || !trivial(&action.action),
-                    opaque_check: action.predicate.is_some() || action.fallible,
+                    emit: predicate.union(construction),
+                    check: if action.fallible || action.recognition_action {
+                        predicate.union(construction)
+                    } else {
+                        predicate
+                    },
                 });
                 body
             }

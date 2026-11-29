@@ -874,7 +874,10 @@ impl Emitter<'_> {
         let runtime = &self.context.crate_name;
         let mut bindings = Vec::with_capacity(parts.len());
         let mut slots = Vec::new();
-        let mut later = References::default();
+        let mut later = action
+            .filter(|_| self.checking && !materialize_values)
+            .cloned()
+            .unwrap_or_default();
         let mut live_after = Vec::with_capacity(parts.len());
         for part in parts.iter().rev() {
             live_after.push(later.clone());
@@ -927,43 +930,36 @@ impl Emitter<'_> {
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
         let runtime = &self.context.crate_name;
         let checking = self.checking;
-        let recognition_action = self.context.environment.recognition
-            && construction.used_names.contains_name("recognition");
-        if checking
-            && construction.predicate.is_none()
-            && !construction.fallible
-            && !recognition_action
-        {
+        let needs_action = !checking || construction.fallible || construction.recognition_action;
+        let (uses_aggregate, used_names) = if needs_action {
+            (construction.uses_aggregate, &construction.used_names)
+        } else if let Some(predicate) = &construction.predicate {
+            (predicate.uses_aggregate, &predicate.used_names)
+        } else {
             return self.node(&construction.body, state, true);
-        }
+        };
         let source_span = self.local("action_start");
         let Kind::Sequence(parts) = &construction.body.kind else {
             unreachable!("an action is attached to a production sequence");
         };
-        self.checking = false;
-        let (bindings, slots) = self.sequence_parts(
-            parts,
-            state,
-            construction.uses_aggregate,
-            Some(&construction.used_names),
-        );
+        self.checking = !needs_action && !uses_aggregate;
+        let (bindings, slots) = self.sequence_parts(parts, state, uses_aggregate, Some(used_names));
         self.checking = checking;
         let action = &construction.action;
         let checkpoint = (construction.predicate.is_some() || construction.fallible)
             .then(|| quote!(let #source_span = #state.cursor();));
-        let bind = construction.uses_aggregate.then(|| {
+        let bind = uses_aggregate.then(|| {
             let matched = self.local("matched");
             let aggregate = materialize(slots);
-            let bind = construction.body.captures.bind_action(
-                &matched,
-                true,
-                &construction.used_names,
-                runtime,
-            );
+            let bind = construction
+                .body
+                .captures
+                .bind_action(&matched, true, used_names, runtime);
             quote!(let #matched = #aggregate; #bind)
         });
         let verify = construction.predicate.as_ref().map(|predicate| {
-            let predicate = self.context.with_effects(state, quote!((|| #predicate)()));
+            let expression = &predicate.expression;
+            let predicate = self.context.with_effects(state, quote!((|| #expression)()));
             quote! {
                 if !(#predicate) {
                     return Err(#state.reject_predicate(#source_span));
@@ -982,7 +978,7 @@ impl Emitter<'_> {
                 value
             }
         } else if self.checking {
-            if recognition_action {
+            if construction.recognition_action {
                 let output = self.rule_output;
                 quote! { let _: #output = #action; Ok::<(), #runtime::Failure>(()) }
             } else {

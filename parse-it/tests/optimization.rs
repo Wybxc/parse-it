@@ -58,5 +58,18 @@ fn dispatch_and_memoization_preserve_outputs_control_and_diagnostics() {
             plain.parse_recovering(source),
             "{source:?}"
         );
+        let optimized_tree = optimized.parse_syntax(source);
+        let plain_tree = plain.parse_syntax(source);
+        assert_eq!(
+            optimized_tree.is_complete(),
+            plain_tree.is_complete(),
+            "{source:?}"
+        );
+        assert_eq!(optimized_tree.root(), plain_tree.root(), "{source:?}");
+        assert_eq!(
+            optimized_tree.diagnostics(),
+            plain_tree.diagnostics(),
+            "{source:?}"
+        );
     });
 }

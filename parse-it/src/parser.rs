@@ -47,6 +47,11 @@ impl LiteralHead {
     }
 }
 
+pub(crate) enum ParsePass {
+    Strict,
+    Recovering,
+}
+
 /// A successful prefix parse and the source bytes it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefix<T> {
@@ -515,13 +520,20 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     #[doc(hidden)]
     pub fn syntax_to_end<T>(
         &self,
-        parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+        mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
+    ) -> SyntaxTree<'src> {
+        self.syntax_with_passes(|fork, _| parser(fork))
+    }
+
+    pub(crate) fn syntax_with_passes<T>(
+        &self,
+        parser: impl FnMut(&mut Self, ParsePass) -> Result<T, Failure>,
     ) -> SyntaxTree<'src> {
         let mut trace = self.fork();
         trace.tracing = true;
         let start = trace.position.index;
         trace.input.borrow_mut().start_inspection(start.0);
-        let report = trace.recover_to_end(parser);
+        let report = trace.recover_with_passes(parser);
         trace.syntax_tree(start, report.errors, report.output.is_some())
     }
 
@@ -621,7 +633,17 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         &mut self,
         mut parser: impl FnMut(&mut Self) -> Result<T, Failure>,
     ) -> ParseReport<T> {
-        match self.parse_to_end(&mut parser) {
+        self.recover_with_passes(|fork, _| parser(fork))
+    }
+
+    fn recover_with_passes<T>(
+        &mut self,
+        mut parser: impl FnMut(&mut Self, ParsePass) -> Result<T, Failure>,
+    ) -> ParseReport<T> {
+        match self.parse_to_end(|fork| {
+            fork.recovering = false;
+            parser(fork, ParsePass::Strict)
+        }) {
             Ok(value) => {
                 return ParseReport {
                     output: Some(value),
@@ -638,7 +660,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         }
         let mut fork = self.fork();
         fork.enable_recovery();
-        let result = parser(&mut fork)
+        let result = parser(&mut fork, ParsePass::Recovering)
             .map_err(Failure::into_error)
             .and_then(|output| fork.require_end().map(|()| output));
         let mut errors = std::mem::take(&mut fork.effects.recovered);
@@ -705,10 +727,22 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         Ok(fork)
     }
 
-    pub(crate) fn take_effects(&mut self) -> ParseEffects {
+    pub(crate) fn inspection_extent(&self) -> usize {
         if self.tracing {
-            self.effects.inspected = self.input.borrow().current_inspection().unwrap_or(0);
+            self.input.borrow().current_inspection().unwrap_or(0)
+        } else {
+            0
         }
+    }
+
+    pub(crate) fn replay_inspection(&self, extent: usize) {
+        if self.tracing {
+            self.input.borrow_mut().extend_inspection(extent);
+        }
+    }
+
+    pub(crate) fn take_effects(&mut self) -> ParseEffects {
+        self.effects.inspected = self.inspection_extent();
         std::mem::take(&mut self.effects)
     }
 
@@ -719,9 +753,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         }
         self.effects.recovered.extend(effects.recovered);
         self.effects.events.extend(effects.events);
-        if self.tracing {
-            self.input.borrow_mut().extend_inspection(effects.inspected);
-        }
+        self.replay_inspection(effects.inspected);
         self.effects.retry_repetition |= effects.retry_repetition;
         if let Some(insertion) = effects.insertion {
             self.insertions = Some(insertion.clone());

@@ -37,6 +37,10 @@ parse_it! {
         pub Conditional -> char {
             <char> if self.is_ascii_digit() => self,
         }
+
+        pub Filter -> Evaluated {
+            Term digit:<char> if digit.is_ascii_digit() => self.0,
+        }
     }
 
     #[lexer]
@@ -82,6 +86,8 @@ fn check_skips_ordinary_construction_and_preserves_recognition() {
     BUILDS.with(|count| count.set(0));
     parser.check("a+(a+a)").unwrap();
     assert_eq!(BUILDS.with(Cell::get), 0);
+    assert!(parser.parse_syntax("a+(a+a)").is_complete());
+    assert_eq!(BUILDS.with(Cell::get), 0);
     parser.parse("a+(a+a)").unwrap();
     assert_eq!(BUILDS.with(Cell::get), 3);
 
@@ -93,6 +99,15 @@ fn check_skips_ordinary_construction_and_preserves_recognition() {
         );
     }
 
+    let filter = grammar::Filter::default();
+    BUILDS.with(|count| count.set(0));
+    filter.check("a2").unwrap();
+    assert_eq!(filter.check("aq").unwrap_err().kind(), ErrorKind::Predicate);
+    assert!(filter.parse_syntax("a2").is_complete());
+    assert_eq!(BUILDS.with(Cell::get), 0);
+    assert_eq!(filter.parse("a2").unwrap(), Evaluated(1));
+    assert_eq!(BUILDS.with(Cell::get), 1);
+
     let parser = grammar::Conditional::default();
     assert!(parser.check("2").is_ok());
     assert_eq!(parser.check("q").unwrap_err().kind(), ErrorKind::Predicate);
@@ -100,6 +115,7 @@ fn check_skips_ordinary_construction_and_preserves_recognition() {
     let parser = checked::Byte::default();
     assert!(parser.check("25").is_ok());
     assert_eq!(parser.check("256").unwrap_err().kind(), ErrorKind::Semantic);
+    assert!(!parser.parse_syntax("256").is_complete());
 }
 
 parse_it! {

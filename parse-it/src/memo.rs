@@ -106,7 +106,7 @@ impl FailureMemo {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct CheckMemo {
-    entries: RefCell<FxHashMap<(Checkpoint, usize), CheckEntry>>,
+    entries: RefCell<FxHashMap<(Checkpoint, usize, bool), CheckEntry>>,
 }
 
 #[derive(Clone)]
@@ -115,7 +115,10 @@ enum CheckEntry {
         end: Checkpoint,
         effects: ParseEffects,
     },
-    Mismatch(Error),
+    Mismatch {
+        error: Error,
+        inspected: usize,
+    },
 }
 
 impl CheckMemo {
@@ -124,17 +127,21 @@ impl CheckMemo {
         state: &mut ParserState<'src, L, E>,
         check: impl FnOnce(&mut ParserState<'src, L, E>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        if E::TRANSACTIONAL || state.is_recovering() || state.is_tracing() {
+        if E::TRANSACTIONAL || state.is_recovering() {
             return check(state);
         }
-        let key = state.memo_position();
+        let (position, depth) = state.memo_position();
+        let key = (position, depth, state.is_tracing());
         if let Some(result) = self.entries.borrow().get(&key).cloned() {
             return match result {
                 CheckEntry::Match { end, effects } => {
                     state.apply(end, effects);
                     Ok(())
                 }
-                CheckEntry::Mismatch(error) => Err(Failure::Mismatch(error)),
+                CheckEntry::Mismatch { error, inspected } => {
+                    state.replay_inspection(inspected);
+                    Err(Failure::Mismatch(error))
+                }
             };
         }
         let mut fork = state.fork();
@@ -154,9 +161,13 @@ impl CheckMemo {
             }
             Err(failure) => {
                 if let Failure::Mismatch(error) = &failure {
-                    self.entries
-                        .borrow_mut()
-                        .insert(key, CheckEntry::Mismatch(error.clone()));
+                    self.entries.borrow_mut().insert(
+                        key,
+                        CheckEntry::Mismatch {
+                            error: error.clone(),
+                            inspected: fork.inspection_extent(),
+                        },
+                    );
                 }
                 Err(failure)
             }
@@ -384,6 +395,58 @@ mod tests {
             second.require_end().unwrap_err()
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn check_memo_replays_syntax_events_and_both_inspection_outcomes() {
+        let success = CheckMemo::default();
+        let mismatch = CheckMemo::default();
+        let matches = Cell::new(0);
+        let mismatches = Cell::new(0);
+        let input = ParserState::<CharLexer>::new("é!");
+        let tree = input.syntax_to_end_once(|state| {
+            let try_match = |state: &mut ParserState<'_, CharLexer>| {
+                state.syntax_rule("Item", |state| {
+                    success.parse(state, |state| {
+                        matches.set(matches.get() + 1);
+                        state.look_ahead(|fork| {
+                            fork.parse_char('é')?;
+                            fork.parse_char('!').map_err(Failure::from)
+                        })?;
+                        state.parse_char('é').map(|_| ()).map_err(Failure::from)
+                    })
+                })
+            };
+            let probe = |state: &mut ParserState<'_, CharLexer>| {
+                state.look_ahead_not(|fork| {
+                    mismatch.parse(fork, |fork| {
+                        mismatches.set(mismatches.get() + 1);
+                        fork.parse_char('é')?;
+                        fork.parse_char('?').map(|_| ()).map_err(Failure::from)
+                    })
+                })
+            };
+            state.look_ahead(try_match)?;
+            state.look_ahead(probe)?;
+            state.syntax_rule("Negative", probe)?;
+            try_match(state)?;
+            state.parse_char('!').map_err(Failure::from)
+        });
+        assert!(tree.is_complete());
+        assert_eq!(matches.get(), 1);
+        assert_eq!(mismatches.get(), 1);
+
+        let [crate::SyntaxElement::Node(negative), crate::SyntaxElement::Node(item), crate::SyntaxElement::Token(_)] =
+            tree.root().children()
+        else {
+            panic!("expected two committed rules and the final token");
+        };
+        assert_eq!(negative.kind(), "Negative");
+        assert_eq!(negative.dependency().inspected.end.get(), 2);
+        assert_eq!(item.kind(), "Item");
+        assert_eq!(item.dependency().consumed.end.get(), 1);
+        assert_eq!(item.dependency().inspected.end.get(), 2);
+        assert!(matches!(item.children(), [crate::SyntaxElement::Token(_)]));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! One execution protocol for ordinary, parameterized, and managed grammar entries.
 
 use crate::{
-    effects::Environment, Error, Failure, LexIt, ParseReport, ParserState, Prefix, SyntaxTree,
+    effects::Environment, parser::ParsePass, Error, Failure, LexIt, ParseReport, ParserState,
+    Prefix, SyntaxTree,
 };
 
 /// A grammar rule that runs over an existing lexer session.
@@ -71,18 +72,22 @@ pub trait ParseEntry<'src, L: LexIt, E: Environment = (), A = ()> {
         input.recover_to_end(|fork| self.parse_rule(fork, arguments()))
     }
 
-    /// Build a tree using a strict pass and, if applicable, a recovery pass.
+    /// Build a tree using recognition for the strict pass and the rule's
+    /// recovery actions for a repair pass when needed.
     fn syntax_input(
         &self,
         input: &ParserState<'src, L, E>,
         mut arguments: impl FnMut() -> A,
     ) -> SyntaxTree<'src> {
-        input.syntax_to_end(|fork| self.parse_rule(fork, arguments()))
+        input.syntax_with_passes(|fork, pass| match pass {
+            ParsePass::Strict => self.recognize_rule(fork, arguments()),
+            ParsePass::Recovering => self.parse_rule(fork, arguments()).map(|_| ()),
+        })
     }
 
     /// Build a tree with a single strict pass using the supplied arguments.
     fn syntax_once_input(&self, input: &ParserState<'src, L, E>, arguments: A) -> SyntaxTree<'src> {
-        input.syntax_to_end_once(|fork| self.parse_rule(fork, arguments))
+        input.syntax_to_end_once(|fork| self.recognize_rule(fork, arguments))
     }
 }
 

@@ -19,17 +19,25 @@ enclosing transaction. Abandoning it restores managed state. A complete
 entry commits only after its end check. Checking and syntax entrypoints
 keep their caller's state unchanged by rolling back the entry transaction.
 
-The compiler propagates the effects it can establish through rule calls.
-Opaque Rust calls or actions are conservatively effectful. Source-level
-names can describe dependencies on declared environment slots. A Rust
-method can still perform an arbitrary side effect even when those names
-are absent.
+The compiler propagates separate value and recognition summaries through
+rule calls. It tracks opaque Rust, declared environment slots, user failure,
+dependent operations, cut and repair. Opaque Rust stays effectful even
+without a reference to an environment slot. A literal value argument is
+constant and can participate in strict memoization if the called rule's
+effects allow it.
+
+Recognition evaluates the capture values used by a predicate, a later
+value argument or a bound. A predicate that refers to `self` demands the
+whole aggregate. Syntax construction traces this recognition pass for
+valid inputs. A repair pass can need value construction to supply a typed
+fallback or a handwritten recovery function.
 
 ## Memoization and left recursion
 
 Ordinary emit mode can reuse an effect-free mismatch. Check mode can
-reuse success with its end position and diagnostic effects. Recovering
-and strict evaluations are distinct, and correctness-sensitive limits
+reuse success with its end position, diagnostic effects and committed
+syntax events if tracing. A cached mismatch carries its inspected extent.
+Recovering and strict evaluations are distinct, and correctness-sensitive limits
 must behave the same with a memo hit and a fresh evaluation. Effect
 summaries govern whether a rule is eligible for automatic caching.
 

@@ -342,7 +342,7 @@ impl<'a> Interpreter<'a> {
 
 fn execute(action: &Construction, values: Vec<Value>) -> ModelResult<Value> {
     if let Some(predicate) = &action.predicate {
-        match &**predicate {
+        match &*predicate.expression {
             syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Bool(value),
                 ..

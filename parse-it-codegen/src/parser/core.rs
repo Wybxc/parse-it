@@ -133,9 +133,9 @@ impl Node {
         let Kind::Choice { branches, .. } = &self.kind else {
             return false;
         };
-        branches.iter().any(|branch| {
-            matches!(&branch.kind, Kind::Construct(action) if action.used_names.contains_name("recognition"))
-        })
+        branches.iter().any(
+            |branch| matches!(&branch.kind, Kind::Construct(action) if action.recognition_action),
+        )
     }
 
     pub(super) fn iterative_prefix(&self, rule: RuleId) -> usize {
@@ -347,9 +347,16 @@ pub(super) enum Kind {
 
 pub(super) struct Construction {
     pub(super) body: Box<Node>,
-    pub(super) predicate: Option<Box<syn::Expr>>,
+    pub(super) predicate: Option<Predicate>,
     pub(super) action: Box<syn::Expr>,
     pub(super) fallible: bool,
+    pub(super) uses_aggregate: bool,
+    pub(super) used_names: References,
+    pub(super) recognition_action: bool,
+}
+
+pub(super) struct Predicate {
+    pub(super) expression: Box<syn::Expr>,
     pub(super) uses_aggregate: bool,
     pub(super) used_names: References,
 }
