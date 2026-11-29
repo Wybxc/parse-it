@@ -1,0 +1,63 @@
+pub Block -> ast::Block<'src> {
+    statements:Statement* returns:Return? => ast::Block { statements, returns },
+}
+
+#[label("Lua statement")]
+Statement -> ast::Statement<'src> {
+    ';' => ast::Statement::Empty,
+    "break" => ast::Statement::Break,
+    "goto" Name => ast::Statement::Goto(self),
+    "::" Name Expect<"::"> => ast::Statement::Label(self),
+    "do" Block Expect<"end"> => ast::Statement::Do(self),
+    "while" test:Expr "do" body:Block Expect<"end"> => ast::Statement::While(test, body),
+    "repeat" body:Block "until" test:Expr => ast::Statement::Repeat(body, test),
+    "if" test:Expr "then" body:Block rest:ElseIf* tail:Else? Expect<"end"> => {
+        let mut arms = vec![(test, body)];
+        arms.extend(rest);
+        ast::Statement::If(arms, tail)
+    },
+    "for" name:Name '=' initial:Expr ',' limit:Expr step:(',' Expr)? "do" body:Block Expect<"end">
+        => ast::Statement::NumericFor { name, initial, limit, step, body },
+    "for" names:Separated1<Name, ','> "in" values:ExpressionList "do" body:Block Expect<"end">
+        => ast::Statement::GenericFor(names, values, body),
+    "function" first:Name rest:('.' Name)* method:(':' Name)? function:FunctionBody => {
+        let mut path = vec![first];
+        path.extend(rest);
+        ast::Statement::Function { path, method, function }
+    },
+    "local" "function" name:Name function:FunctionBody => ast::Statement::LocalFunction(name, function),
+    "local" names:Separated1<LocalName, ','> values:('=' ExpressionList)?
+        => ast::Statement::Local(names, values.unwrap_or_default()),
+    first:Prefix rest:(',' Prefix)* '=' values:ExpressionList
+        if first.is_variable() && rest.iter().all(ast::Expr::is_variable)
+        => {
+            let mut targets = vec![first];
+            targets.extend(rest);
+            ast::Statement::Assign(targets, values)
+        },
+    call:Prefix if call.is_call() => ast::Statement::Call(call),
+}
+
+ElseIf -> ast::Arm<'src> { "elseif" Expr "then" Block => self, }
+Else { "else" Block => self, }
+Return -> Vec<ast::Expr<'src>> {
+    "return" values:ExpressionList? ';'? => values.unwrap_or_default(),
+}
+
+LocalName -> ast::LocalName<'src> {
+    name:Name attribute:('<' Name '>')? if attribute.is_none_or(|name| matches!(name, "const" | "close"))
+        => ast::LocalName { name, attribute },
+}
+
+pub FunctionBody -> ast::Function<'src> {
+    '(' params:Parameters ')' body:Block Expect<"end"> => {
+        let (parameters, variadic) = params;
+        ast::Function { parameters, variadic, body }
+    },
+}
+
+Parameters -> (Vec<&'src str>, bool) {
+    names:Separated1<Name, ','> rest:(',' @"...")? => (names, rest.is_some()),
+    "..." => (Vec::new(), true),
+    empty => (Vec::new(), false),
+}

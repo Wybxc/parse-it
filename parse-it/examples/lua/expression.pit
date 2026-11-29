@@ -1,0 +1,97 @@
+#[label("Lua expression")]
+pub Expr -> ast::Expr<'src> { Left<And, OrOp> => self, }
+And -> ast::Expr<'src> { Left<Compare, AndOp> => self, }
+Compare -> ast::Expr<'src> { Left<BitOr, CompareOp> => self, }
+BitOr -> ast::Expr<'src> { Left<BitXor, BitOrOp> => self, }
+BitXor -> ast::Expr<'src> { Left<BitAnd, BitXorOp> => self, }
+BitAnd -> ast::Expr<'src> { Left<Shift, BitAndOp> => self, }
+Shift -> ast::Expr<'src> { Left<Concat, ShiftOp> => self, }
+Concat -> ast::Expr<'src> {
+    first:Sum rest:(@".." Sum)* => {
+        let mut operands = rest.into_iter().rev();
+        if let Some((mut op, mut right)) = operands.next() {
+            for (previous, left) in operands {
+                right = ast::Expr::Binary(op, Box::new(left), Box::new(right));
+                op = previous;
+            }
+            ast::Expr::Binary(op, Box::new(first), Box::new(right))
+        } else {
+            first
+        }
+    },
+}
+Sum -> ast::Expr<'src> { Left<Product, SumOp> => self, }
+Product -> ast::Expr<'src> { Left<Unary, ProductOp> => self, }
+Unary -> ast::Expr<'src> {
+    op:UnaryOp value:Unary => ast::Expr::Unary(op, Box::new(value)),
+    Power => self,
+}
+Power -> ast::Expr<'src> {
+    left:Atom rest:(@"^" Unary)? => match rest {
+        Some((op, right)) => ast::Expr::Binary(op, Box::new(left), Box::new(right)),
+        None => left,
+    },
+}
+
+Left<Operand, Operator> -> ast::Expr<'src> {
+    first:Operand tail:(Operator Operand)* => tail.into_iter().fold(first, |left, (op, right)| {
+        ast::Expr::Binary(op, Box::new(left), Box::new(right))
+    }),
+}
+
+OrOp { @"or" => self, }
+AndOp { @"and" => self, }
+CompareOp { @["<" | ">" | "<=" | ">=" | "~=" | "=="] => self, }
+BitOrOp { @"|" => self, }
+BitXorOp { @"~" => self, }
+BitAndOp { @"&" => self, }
+ShiftOp { @["<<" | ">>"] => self, }
+SumOp { @["+" | "-"] => self, }
+ProductOp { @["*" | "/" | "//" | "%"] => self, }
+UnaryOp { @["not" | "-" | "#" | "~"] => self, }
+
+Atom -> ast::Expr<'src> {
+    "nil" => ast::Expr::Nil,
+    "false" => ast::Expr::Bool(false),
+    "true" => ast::Expr::Bool(true),
+    Token::Number(value) => ast::Expr::Number(value),
+    StringValue => self,
+    "..." => ast::Expr::Vararg,
+    "function" FunctionBody => ast::Expr::Function(Box::new(self)),
+    Table => self,
+    Prefix => self,
+}
+
+pub Prefix -> ast::Expr<'src> {
+    seed:Primary suffixes:Suffix* => suffixes.into_iter().fold(seed, |base, suffix| suffix.apply(base)),
+}
+
+Primary -> ast::Expr<'src> {
+    name:Name => ast::Expr::Name(name),
+    '(' Expr Expect<')'> => ast::Expr::Group(Box::new(self)),
+}
+
+Suffix -> ast::Suffix<'src> {
+    '[' Expr Expect<']'> => ast::Suffix::Index(self),
+    '.' Name => ast::Suffix::Member(self),
+    ':' name:Name exprs:Arguments => ast::Suffix::Call(Some(name), exprs),
+    Arguments => ast::Suffix::Call(None, self),
+}
+
+Arguments -> Vec<ast::Expr<'src>> {
+    '(' Separated<Expr, ','> Expect<')'> => self,
+    value:Table => vec![value],
+    value:StringValue => vec![value],
+}
+
+StringValue -> ast::Expr<'src> { Token::String(value) => ast::Expr::String(value), }
+Table -> ast::Expr<'src> { '{' SeparatedTrailing<Field, [',' | ';']> Expect<'}'> => ast::Expr::Table(self), }
+Field -> ast::TableField<'src> {
+    '[' key:Expr Expect<']'> '=' value:Expr => ast::TableField::Indexed(key, value),
+    name:Name '=' value:Expr => ast::TableField::Named(name, value),
+    Expr => ast::TableField::Value(self),
+}
+
+pub ExpressionList { Separated1<Expr, ','> => self, }
+#[label("Lua name")]
+pub Name -> &'src str { Token::Name(name) => name, }

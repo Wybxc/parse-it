@@ -40,6 +40,33 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainValue(Option<Box<ChainValue>>);
+
+macro_rules! mutual {
+    ($module:ident, $deferred:literal) => {
+        parse_it! {
+            #[parser]
+            #[parse_it(defer_actions = $deferred)]
+            mod $module {
+                use super::ChainValue;
+                type Lexer = parse_it::CharLexer;
+                pub A -> ChainValue {
+                    prior:B 'a' => ChainValue(Some(Box::new(prior))),
+                    'x' => ChainValue(None),
+                }
+                B -> ChainValue {
+                    prior:A 'b' => ChainValue(Some(Box::new(prior))),
+                    'y' => ChainValue(None),
+                }
+            }
+        }
+    };
+}
+
+mutual!(eager, false);
+mutual!(deferred, true);
+
 parse_it! {
     #[lexer]
     mod adversarial {
@@ -138,6 +165,19 @@ fn main() {
     let nested = "(".repeat(60) + "a" + &")".repeat(60);
     let text = ["aaaaaaaaaaaaaaaa"; 4_096].join(",");
     let damaged = "a=b; a=?;".replace(' ', "").repeat(300);
+    let mutual_source = "x".to_owned() + &"ba".repeat(150);
+    let eager = eager::A::default();
+    let deferred = deferred::A::default();
+    assert_eq!(
+        eager.parse(&mutual_source).unwrap(),
+        deferred.parse(&mutual_source).unwrap()
+    );
+    measure("mutual/eager values", count, || {
+        eager.parse(black_box(&mutual_source)).unwrap()
+    });
+    measure("mutual/deferred tree", count, || {
+        deferred.parse(black_box(&mutual_source)).unwrap()
+    });
 
     measure("json/parse", count, || {
         json.parse(black_box(&document)).unwrap()
