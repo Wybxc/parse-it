@@ -1,39 +1,65 @@
-# Lexer semantics
+# Lexer selection and effects
 
-For an immutable source and a byte offset `i`, a lexer rule of index `j`
-contributes a candidate `(j, k)` when its regex accepts the range `i..k`.
-Both ends are UTF-8 boundaries. Assertions inspect the original source
-around the candidate, including bytes before `i`. The default selector
-maximizes `(k, -j)`. Only the selected rule runs its Rust action.
+A lexer grammar is not just a collection of regular expressions. It also specifies how to choose one match when several rules apply, and what to do with the selected text. The distinction is essential when optimizing a lexer: changing the automaton is harmless only if it preserves the selection and action semantics.
 
-The selector and the action have separate observations. Selection returns
-a lexer rule ID and a byte endpoint. An action may emit a token, skip the
-matched text, stop a sublexer, or return a lexical failure. A lexer mode
-or sublexer selects a compiled rule set before this process starts. The
-child receives the same source cursor and its own rule priority order.
+## 1. Choosing a match
 
-## Reusing failed extensions
+Take a keyword `if` and an identifier pattern `[a-zA-Z_][a-zA-Z_0-9]*`. At the beginning of `ifdef`, both patterns can match a prefix. Choosing the first successful rule would emit `if` followed by `def`, which is usually not the intended tokenization. Longest match instead selects the entire identifier. On exactly `if`, both rules have equal-length matches and the earlier rule wins.
 
-The longest-match implementation visits configurations of the form
-`(automaton state, absolute byte offset)`. After all paths have stopped,
-a consuming configuration explored strictly after the last accepting
-endpoint cannot reach an acceptance. Otherwise that continuation would
-have produced a later endpoint. The scanner can omit this configuration
-on a subsequent token scan. This is a Thompson NFA adaptation of the
-failed-configuration tabulation described by Reps. [Maximal-munch tokenization in linear time](https://research.cs.wisc.edu/wpis/papers/toplas98b.pdf)
+Let `s` be an immutable UTF-8 source, `i` a byte boundary, and `R_j` the regex of rule number `j` (ordered by declaration). Define the candidate set
 
-The table is scoped to one source session and compiled matcher. Its key
-includes the absolute offset because assertions can inspect surrounding
-source text. It stores configurations from long failed tails. Short
-overruns cost a bounded amount per token. For a fixed automaton and a
-forward scan, a long failed continuation is expanded once before its
-entry can suppress later visits. The successful prefixes are disjoint
-apart from token boundaries. This gives expected linear work in source
-length with hash-table lookup and linear worst-case table space for a
-fixed automaton. Rust actions, explicit cursor rewinds and switching
-matchers introduce their own costs.
+```text
+M(s, i) = { (j, k) | R_j accepts the slice s[i..k] at its actual source location }
+```
 
-Cached and uncached scanners are compared on the same patterns and
-sources. Tests compare rule IDs and endpoints and count expanded
-configurations for repeated failed tails. Time and allocation measurements
-appear in the [validation guide](../guide/validation.md).
+The candidate endpoints are UTF-8 boundaries. Assertions inspect the original source around the slice, including text before `i` and after `k`. Among candidates, the default selector maximizes `(k, -j)` lexicographically: the greatest endpoint, then the smallest rule number. If there is no candidate, the lexer reports an error or reaches EOF according to the input and invocation contract.
+
+Generated lexer patterns must consume nonempty text. EOF is represented by the lexer result, not by an unlimited zero-width regex token. Handwritten lexers may emit a bounded run of virtual events.
+
+## 2. Selection is not action execution
+
+After selecting `(j,k)`, the lexer evaluates the action of rule `j` once for that selection. An action may emit a value, skip text, stop a nested invocation, report a lexical error, or delegate to a sublexer. Rule inclusion contributes patterns to the current selector; a sublexer call invokes a separate selector from the current source position. A mode stack selects a rule set rather than changing the meaning of the longest-match operation itself.
+
+Separating selection from action execution prevents speculative regex candidates from producing user-visible side effects. The parser shares a forward token buffer across its forks, so parsing alternatives do not rerun the selected lexer action for an already buffered event. Arbitrary rewinds, stateful actions, and mode transitions have their own costs and contracts.
+
+## 3. A subtle performance problem
+
+A Thompson NFA can represent several active automaton states at once. Starting at the current offset, the matcher explores transitions as it reads bytes. It remembers the last accepting endpoint. If the automaton later becomes unable to continue, it returns that last acceptance rather than the last byte inspected.
+
+That last detail creates a potential quadratic cost even with an efficient per-byte matcher. Suppose the rules are
+
+```text
+0: a*b
+1: a
+```
+
+and the input is `aaaa`, with no `b`. At the first offset, the scanner must look for a possible `b` all the way to EOF before concluding that rule 1 wins. It emits just one `a`. From the second offset the same nonaccepting tail may be explored again.
+
+```text
+start 0: a a a a  -> accept first a
+start 1:   a a a  -> accept first a
+start 2:     a a  -> accept first a
+start 3:       a  -> accept first a
+```
+
+For `n` bytes, the cumulative work can be proportional to `n + (n-1) + ... + 1`, hence quadratic. Replacing the NFA with a faster DFA without changing the scanning strategy does not by itself remove this repeated work.
+
+## 4. Remember failed continuations
+
+Parse It uses failed-configuration tabulation inspired by Thomas Reps's [Maximal-munch tokenization in linear time](https://research.cs.wisc.edu/wpis/papers/toplas98b.pdf). A configuration in the current implementation is a Thompson automaton state paired with an absolute byte offset. The key is scoped to one immutable source session and one compiled matcher.
+
+Suppose a scan has explored all active paths and its last accepting endpoint is `k`. Consider a consuming configuration explored strictly after `k`. It cannot reach a later acceptance on this source. If it could, the exhaustive exploration would have found an accepting endpoint greater than `k`, contradicting the selection.
+
+A later scan reaching the same configuration can therefore omit it without changing the selected rule or endpoint. Absolute offsets matter because a regex assertion can depend on surrounding source characters. Matcher identity matters because a state number from another automaton does not mean the same thing. The implementation records long overrun configurations and avoids creating a table for short bounded tails.
+
+## 5. What complexity is claimed?
+
+For a fixed automaton and a forward tokenization, successful token prefixes are disjoint except for boundaries. A long failed continuation can be expanded before it is recorded, then later visits can be suppressed by the table. Short overruns have bounded work per token. Under expected constant-time hash lookup this gives expected linear scanning work in source length, with linear worst-case table space for a fixed automaton. Constants depend on the automaton.
+
+This is a statement about matcher work under its stated assumptions, not a universal linear-time guarantee for every lexer action or every handwritten lexer. Arbitrary source rewinds, repeated use of different matchers, action execution, sublexer calls and allocation contribute their own cost. An ordered-matching compatibility mode has a different selector.
+
+## 6. Why keep a reference behavior?
+
+A faster backend (for example, a DFA) must select the same rule ID and endpoint on the same source. It must respect ties, regex assertions, UTF-8 boundaries, skipped text, and the existing control/error contract. Tests compare cached and uncached scans, enumerate prefix matches, isolate matcher identities, and count expanded configurations on the adversarial input. Time measurements are secondary to these behavioral checks.
+
+The implementation relies on `regex-automata` for automaton construction; the selection loop and failure table implement the grammar's lexer policy. The present evidence is a scoped complexity argument plus differential tests, not a formal verification of the entire regex dependency. See [Examples and validation](../guide/validation.md) for measured data and [Lexer grammar reference](../reference/lexer.md) for the user-facing API.

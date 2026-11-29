@@ -1,10 +1,15 @@
 # Migrating from 0.3 to 0.4
 
-## Parse a whole document or a prefix
+This guide is for an existing 0.3 project. If you are starting a new project, follow [Your first parser](../getting-started.md) instead. The 0.4 development line changes a few defaults deliberately: complete parsing is safer, captures compose predictably, and values can borrow from the original source.
+
+Before updating, keep a copy of your existing tests. In particular, test valid inputs, valid prefixes with invalid tails, whitespace, Unicode, and malformed inputs that used to be accepted. Update the dependency to the development revision specified in the introduction and use Rust 1.87 or later.
+
+## 1. Decide whether you mean a whole input or a prefix
+
+In 0.3, `parse` could succeed after consuming only a prefix. In 0.4 it checks the complete token stream. `parse_complete` still works as an alias. If you deliberately accept a prefix, migrate that call explicitly.
 
 ```rust
 use parse_it::{parse_it, ParseIt, Span};
-
 parse_it! {
     #[parser]
     mod grammar {
@@ -12,99 +17,78 @@ parse_it! {
         pub Greeting -> () { 'h' 'i' => (), }
     }
 }
-
 let parser = grammar::Greeting::default();
 assert!(parser.parse("hi!").is_err());
 let prefix = parser.parse_prefix("hi!").unwrap();
 assert_eq!(prefix.consumed, Span { start: 0, end: 2 });
 ```
 
-Use `parse_complete` as an alias for `parse`. Use `parse_stream` to invoke a rule
-at an existing parser checkpoint.
+`parse_stream` remains available when your caller controls an existing session. Complete parsing accepts trailing trivia that a lexer skips; it does not accept unrecognized extra tokens.
 
-## Borrow outputs from the source
+## 2. Review capture types
 
-The associated type is now `Output<'src>`. Write `'src` in lexer token and
-parser output types. Replace the former lexer lifetime spelling `'lex`.
+The capture model now uses flat slots. If three called rules return `A`, `B`, and `C`, the aggregate `self` is `(A, B, C)` instead of the older nested `((A, B), C)`. A tuple produced by a single called rule is still one value. Review tuple destructuring in action bodies.
+
+Typed terminals such as `<u64>` now capture their value by default. Literals remain silent. `@` explicitly keeps natural values, and `~` discards captures. If a typed terminal was used only as a matching condition, change it to `~<u64>`. Read [capture conventions](captures.md) for the complete model.
+
+## 3. Update token matching and borrowed output
+
+`LexIt::Token<'src>` and `ParseIt::Output<'src>` can depend on the source lifetime. Replace the former lexer lifetime spelling `'lex` with `'src`. Ordinary owned outputs still work without a lifetime in the DSL.
 
 ```rust
 use parse_it::{parse_it, ParseIt};
-
 parse_it! {
     #[lexer]
     mod lex {
         pub Words -> &'src str { r"[a-z]+" => self, }
     }
-
     #[parser]
     mod grammar {
         type Lexer = super::lex::Words;
         pub Word -> &'src str { word:<&'src str> end => word, }
     }
 }
-
 let source = String::from("hello");
 let word = grammar::Word::default().parse(&source).unwrap();
 assert_eq!(word, "hello");
 ```
 
-Ordinary rule outputs can be move-only. For a buffered token, Rust patterns
-can extract copyable fields, including references to the source. Use
-`TryConvert<T>` on the token to make ownership conversion explicit when a
-field must be cloned or transformed.
+For a handwritten `ParseIt` implementation, replace `type Output = T` with `type Output<'src> = T` (or a lifetime-dependent type) and update `parse_stream` accordingly.
 
-## Implement a handwritten lexer
+The parser now buffers tokens. Terminal patterns extract values from borrowed tokens, so `Copy` fields such as source references work without cloning. For an owned value that needs conversion, implement `parse_it::lexer::TryConvert<T>` on the token and use `<T>` explicitly. Ordinary AST rules no longer have a blanket `Clone` bound; general seed-growing left-recursive rules still do.
 
-Implement `LexIt::try_next` with `&mut self`. The lexer instance is shared
-by the token buffer, which calls it once per input event. Return `Ok(None)`
-at EOF. Pattern lexers must match a nonempty lexeme. Use `end` in a parser
-to check EOF. A handwritten lexer can emit a finite run of virtual tokens
-at one source offset, for example to represent indentation.
+## 4. Update handwritten lexers
 
-Use `LexError::new` to create structured lexical failures. A recoverable
-error may leave the input at the invalid character or advance it past the
-invalid token. Use `unrecoverable()` if scanning cannot resume.
+Implement `LexIt::try_next(&mut self, &mut LexerInput<'src>)` rather than implementing the old infallible `next`. Return `Ok(Some(token))` for a token, `Ok(None)` for end of stream, or `Err(LexError)` for invalid input. The parser no longer needs to clone a lexer to backtrack. One lexer instance feeds a shared buffer.
 
-## Predictable failures and recovery
+Pattern lexers must consume nonempty text. Remove zero-width regex EOF markers such as `r"$"` and use `end` in the parser. A handwritten lexer may emit a finite sequence of virtual tokens at one byte offset using the input's virtual-token support. Progress in the parser is measured in events, not just bytes. See the [lexer reference](../reference/lexer.md) for the error and state contracts.
 
-`^` commits the current choice after a distinguishing prefix. Choices
-inside that branch still backtrack within their own boundaries. Lookahead
-uses strict parsing and never commits an enclosing branch.
+## 5. Review lexer priority
 
-A lexical failure propagates through choices, optional expressions and
-repetition. Recovery annotations can synchronize past recoverable lexical
-events. Recovery chooses a strict alternative first. An explicitly
-recoverable item may extend a repetition inside that selected branch.
+The default changes from ordered regex matching to longest match. If `if` appears before the identifier regex, the input `if` is a keyword while `ifdef` is a single identifier. Among equally long matches the earlier rule wins.
 
-## Use flat captures
+If an old grammar depends on ordered matching, temporarily select it with:
 
-Sequences collect captures in one flat tuple. A called rule still occupies
-one slot when it returns a tuple. Typed terminals such as `<T>` capture
-their values by default. Use `@` to keep literal terminals and `~` to
-discard a value. See the [grammar semantics](../reference/grammar.md) for
-the rules for grouping and repetition.
+```rust,ignore
+#[lexer]
+#[parse_it(lexer_match = "ordered")]
+mod lex {
+    // existing lexer rules
+}
+```
 
-## Longest lexer match
+Review keyword rules, overlapping regexes, and escaped punctuation before switching to the new default. `lex!` reads an optional sublexer value; `lex_one!` requires a value. Use `ModeStack` in a handwritten stateful lexer when it helps model nested modes.
 
-Generated lexers choose the rule matching the most bytes at the current
-position. If multiple rules match that length, the first declared rule
-wins. Place a keyword before the identifier rule to recognize the keyword
-and still accept longer identifiers with the same prefix.
+## 6. Review failure handling and recovery
 
-Use `#[parse_it(lexer_match = "ordered")]` on a lexer module while migrating
-from ordered regex matching. `lex!(Rule)` reads an optional token from a
-sublexer and `lex_one!(Rule)` requires one. Stateful handwritten lexers can
-use `parse_it::lexer::ModeStack` for nested modes.
+Lexical errors are no longer ordinary mismatches that alternatives, optional expressions, or repetition may silently swallow. `=>?` expresses a semantic failure; `if` expresses a condition that permits backtracking. Use `^` only after a distinguishing prefix. Existing `#[recover(...)]` synchronization rules still work; use the explicit `Expect` family for targeted token repairs. Recovery tries to preserve a strict alternative when possible.
 
-## Check syntax or build a tree
+If your grammar produces multiple errors, compare both the output and diagnostic spans after migration. A recovered value is not proof that the source was valid. See [Reporting and recovering from errors](errors.md).
 
-Use `check` for whole-input recognition and `parse_syntax` for a concrete
-syntax tree with trivia and recovery diagnostics. Keep semantic decisions
-in predicates and fallible actions so recognition can omit ordinary AST
-construction. Managed state changes follow the transaction rules in the
-[grammar reference](../reference/grammar.md).
+## 7. Choose the new execution modes deliberately
 
-Memo tables are scoped to an invocation. Ordinary output construction has
-no blanket `Clone` bound. Seed-growing rules still require cloneable outputs
-and compatible effects. Use `#[parse_it(optimize = false)]` to compare literal
-dispatch and automatic memoization with the plain backend.
+`check` can skip AST construction. `parse_syntax` produces a lossless tree. Neither is a substitute for a required semantic side effect. Use predicates, fallible actions, and RecognitionState for decisions that determine acceptance. Use a transactional construction state for managed effects, with the policy that matches your application.
+
+Use `#[parse_it(optimize = false)]` as a diagnostic comparison when you suspect a generated optimization is affecting behavior. It disables automatic literal dispatch and memoization, not every essential parsing algorithm.
+
+If you are updating a grammar written against an earlier **development** snapshot of 0.4, also read [Updating an existing 0.4 grammar](development-migration.md). That guide explains retryable arguments and the newer execution protocol.

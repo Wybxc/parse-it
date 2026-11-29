@@ -1,99 +1,96 @@
 # Examples and validation
 
-The examples exercise features that need more than a single grammar rule.
+The examples are useful both for learning the API and for testing whether the generator solves real grammar problems. This chapter first helps you pick an example. The remaining sections are intended for contributors who want to reproduce correctness and performance checks.
 
-| Example | Features exercised |
-| --- | --- |
-| `brainfuck`, `calc` | Captures, recursion and expression precedence |
-| `json`, `toml` | Structured data, reusable list rules, lexer composition and line recovery |
-| `markdown` | CommonMark top-level fences, context and a closing delimiter derived from the opening |
-| `python` | Stateful indentation, virtual tokens and a grammar fragment |
-| `c_declarations` | Transactional typedef names and left-recursive declarators |
-| `language` | Borrowed AST, bounded recovery, grammar fragments, syntax checking and lossless trees |
+## Choose an example to study
 
-Run an example with `cargo run -p parse-it --example python`. The JSON example
-implements a whole format. For the other examples, each source file describes
-its supported language fragment.
-
-## Correctness checks
+If you have cloned the repository, run an example from the workspace root:
 
 ```sh
-cargo test --locked --workspace --all-features --all-targets
-cargo test --locked --workspace --all-features --doc
-cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo run -p parse-it --example calc
 ```
 
-The codegen test suite interprets character-token Core Grammar and compares
-values and consumed positions with generated Rust. Other differential tests
-compare optimized and unoptimized grammars, including their diagnostics and
-recovery reports. Rust action bodies outside the interpreter's finite model
-are covered by the generated-parser integration tests.
+| Example | Start here if you want to learn... |
+| --- | --- |
+| `brainfuck` | Simple recursive grammar, captures and repetitions |
+| `calc` | Direct left recursion and operator precedence |
+| `lexing` | Lexer rules, rule inclusion and a nested lexer |
+| `json` | A full data format, borrowed values and modular grammar |
+| `toml` | A structured-data subset and line recovery |
+| `markdown` | Top-level fenced code blocks and dynamic delimiters |
+| `python` | A language subset with indentation and virtual tokens |
+| `c_declarations` | A C subset with recognition state and declarators |
+| `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The Rust-like language example has a seeded UTF-8 mutation test. Set
-`PARSE_IT_FUZZ_SEED` to replay a seed and `PARSE_IT_FUZZ_CASES` to change the
-number of cases. It checks strict and recovery agreement, syntax losslessness,
-and diagnostic range validity after Unicode and token edits. It also
-compares the updated CST with a fresh parse after each edit.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/7f06543/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format; most other examples intentionally cover subsets, not a complete language implementation.
+
+## Contributor checks
+
+The workspace uses stable Rust and MSRV 1.87. Run these commands before submitting a change:
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-features --all-targets
+cargo test --locked --workspace --all-features --doc
+```
+
+The first two commands check style and lint regressions. The third runs unit and integration tests and example test targets. The fourth compiles the crate's documentation tests. Book pages are a separate artifact: build them with `mdbook build docs` (mdBook 0.5; optional theme and admonition preprocessors when installed). The existing CI also compiles the development-migration and syntax-edits snippets in a downstream Cargo crate. New tutorial examples should be added to equivalent downstream checks before publication.
+
+## Why compare implementations?
+
+A parser optimization is intended to change execution cost, not grammar meaning. The codegen tests therefore include a Core Grammar interpreter and an independent recognition model that generates small DSL programs. They compare generated Rust with reference behavior and compare optimized and unoptimized variants. These tests exercise consumed positions, output, diagnostics, and recognition. They provide evidence for the tested fragment, not a proof for arbitrary Rust actions.
+
+The Rust-like language example mutates valid and invalid UTF-8 source. It compares strict parsing, checking, recovery, syntax trees, reconstructed source, diagnostic spans, and edited trees against fresh parsing. CI includes an additional grammar seed and 20,000 source mutations. To reproduce those checks:
+
+```sh
+PARSE_IT_GRAMMAR_SEED=8921 cargo test --locked -p parse-it-codegen --lib compile_sampled_grammars
 PARSE_IT_FUZZ_SEED=1254 PARSE_IT_FUZZ_CASES=20000 \
   cargo test --locked -p parse-it --example language fuzz_utf8
 ```
 
-Build this book with `mdbook build docs` using mdBook 0.5. The book loads the
-optional theme and admonition preprocessors when they are installed.
+When debugging a failure, record the seed and minimize both the input and the grammar. A minimized counterexample is often more valuable than another thousand random tests.
 
-## JSON conformance
+## Conformance to external specifications
 
-The JSON example accepts a complete JSON value and preserves object member
-order, duplicate keys and numeric lexemes. Strings without escapes borrow
-from the source. Escape decoding combines valid surrogate pairs. The
-lexer rejects unpaired surrogates as its Unicode policy. [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html)
+### JSON (RFC 8259)
 
-CI fetches the fixed JSONTestSuite revision
-`1ef36fa01286573e846ac449e8683f8833c5b26a` and checks its 95 accepting and 188
-rejecting cases. Invalid UTF-8 is rejected by the test adapter before passing
-a source to the Rust `&str` parser. Implementation-defined fixtures remain
-outside these two categories. [JSONTestSuite](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a)
+The JSON example preserves object member order, duplicate keys, and numeric lexemes. It borrows unescaped strings, decodes escaped strings including valid surrogate pairs, and rejects unpaired surrogates as its Unicode policy. This design avoids imposing a particular numeric range or duplicate-key resolution policy on the parsed representation.
+
+The CI configuration fetches JSONTestSuite revision `1ef36fa01286573e846ac449e8683f8833c5b26a` and checks 95 accepting and 188 rejecting fixtures. The adapter rejects invalid UTF-8 before passing `&str` to the parser. Implementation-defined fixtures are not included in those two categories.
 
 ```sh
 PARSE_IT_JSON_TEST_SUITE=/path/to/JSONTestSuite \
   cargo test --locked -p parse-it --example json published_conformance_corpus
 ```
 
-## CommonMark fenced blocks
+See [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html) and the [pinned corpus](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a).
 
-The Markdown example implements top-level fenced code blocks. The opening
-determines the closing marker and minimum width. The example handles
-indentation, both fence markers, line endings, and fences that end at EOF.
-It preserves other lines as raw text, with the language field taken from the
-first raw word of the info string. CI compares its fenced-code projection
-with 28 cases from section 4.5 of CommonMark 0.31.2. The block quote case is
-outside the top-level grammar. [CommonMark fenced code blocks](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)
+### CommonMark fenced code blocks
+
+The Markdown example is not a complete CommonMark parser. It recognizes top-level fenced code blocks, with the opening determining the closing marker and minimum width. It handles indentation, backtick and tilde fences, line endings, and a fence ending at EOF. Other lines remain raw text; the language field comes from the first raw word of the info string.
+
+CI uses 28 cases from section 4.5 of CommonMark 0.31.2, excluding the block-quote case outside the top-level grammar. The workflow verifies the downloaded corpus checksum.
 
 ```sh
 PARSE_IT_COMMONMARK_SPEC=/path/to/spec.json \
   cargo test --locked -p parse-it --example markdown published_commonmark_fenced_blocks
 ```
 
-## Benchmarks
+See the [specification section](https://spec.commonmark.org/0.31.2/#fenced-code-blocks).
+
+## Measure performance responsibly
+
+Use the benchmark to study several different costs rather than drawing a conclusion from one small file:
 
 ```sh
 PARSE_IT_BENCH_CASES=20 cargo bench --locked -p parse-it --bench parsing
 cargo build --locked --examples --timings
 ```
 
-The benchmark measures AST construction and recognition for the same JSON
-input, a 100,000-term chain, repeated failed alternatives, nested grammar
-calls, borrowed values and damaged input. Output shows elapsed time,
-allocation calls and peak simultaneously allocated bytes above the warm
-baseline. The process-wide allocation counter also adds measurement overhead.
-Use Cargo's timings output to examine the host macro compiler and downstream
-example builds separately from parse throughput.
+The benchmark covers JSON construction and recognition, a 100,000-term chain, repeated failed alternatives, nesting, borrowing, malformed input, and lexer scanning. It reports elapsed time, allocation calls, and peak simultaneously allocated bytes above the warmed baseline. The process-wide allocation counter adds measurement overhead. Cargo timings measure build costs, not parse throughput.
 
-The lexer benchmark also scans `a*b` before `a` on all-`a` inputs. Both
-implementations emit one identical short token per byte. A local optimized
-Apple Silicon build gave these averages over 12 iterations per input size.
+One lexer case deliberately uses `a*b` before `a` on all-`a` input. Both scanners return one short token per byte. The previous implementation repeatedly inspected the same failed tail; the newer one records failed automaton configurations. Historical local measurements recorded in the repository at this revision (optimized Apple Silicon build, 12 iterations per size) were:
 
 | Input bytes | Rescanning | Failed-configuration table |
 | ---: | ---: | ---: |
@@ -101,7 +98,6 @@ Apple Silicon build gave these averages over 12 iterations per input size.
 | 2,048 | 11.416 ms | 0.082 ms |
 | 4,096 | 45.441 ms | 0.160 ms |
 
-The table used about 139 KB of additional peak allocation at 4,096 bytes.
-The reproducible regression test compares automaton work instead of timing.
-See the [lexer semantics](../semantics/lexer.md) for the supported complexity
-claim.
+The table used about 139 KB additional peak allocation at 4,096 bytes. These are a specific adversarial benchmark's historical measurements, not a general throughput claim or a cross-machine guarantee. The regression test compares expanded automaton configurations rather than timing. See [Lexer selection and effects](../semantics/lexer.md) for the scoped complexity argument.
+
+When comparing other libraries, match their work: use the same input, equivalent grammar, tokenization, output representation, and error-handling requirements. Separate cold initialization from repeated parsing, and report toolchain, hardware and corpus.

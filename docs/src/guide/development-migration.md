@@ -1,19 +1,16 @@
 # Updating an existing 0.4 grammar
 
-The workspace's minimum supported Rust version is 1.87. CI tests the
-complete workspace, examples and doctests on 1.87.0 and current stable.
-Breaking changes to released versions follow Semantic Versioning and are
-described in the migration guides. Use the [0.3 migration](migration.md)
-when updating from the 0.3 release line.
+This guide covers changes within the unreleased 0.4 development line. A project coming from a published 0.3 version should first follow [Migrating from 0.3 to 0.4](migration.md).
 
-## Choose how to pass owned arguments
+The workspace's minimum supported Rust version is 1.87. CI is configured to test stable and 1.87.0. The important API changes in this snapshot concern rules with arguments, syntax construction, and modular grammars.
 
-A strict `parse`, `parse_prefix`, `parse_stream`, or
-`parse_syntax_once` takes the argument directly. Recovery and automatic
-syntax repair may evaluate the entry more than once. Pass a cloneable
-argument normally, or use `replay_argument` to make a new argument for each
-attempt. A previous parameterized call to `parse_syntax` with a move-only
-argument can use `parse_syntax_once` to retain its single-pass behavior.
+## Choose how arguments are supplied
+
+A normal entry parses a source once. If its parameter is an owned value, the parser can consume that value. Recovery is different: it first tries a strict parse, then may retry with explicit repair enabled. The first attempt may already have consumed its arguments, even if it failed.
+
+For cloneable arguments, pass the value as usual. For a move-only argument, supply a factory using `replay_argument`. The factory provides one argument per attempted pass. Prefer a factory that produces semantically equivalent inputs; a factory that returns a different language setting on each call can change the parse.
+
+Here is a complete example with a deliberately non-`Clone` type:
 
 ```rust
 use parse_it::{parse_it, replay_argument};
@@ -41,27 +38,36 @@ fn main() {
 }
 ```
 
-A named capture can move into `Rule(value)`, lend a reference with
-`Rule(&value)`, or clone through `Rule(value.clone())`. Rust checks
-later uses. Keep a shared reference or supply separate values when several
-alternatives need the same owned value.
+The first call builds a tree with one strict pass. The second call can repair a missing semicolon and reconstruct the owned argument as needed.
 
-## Use recognition for successful syntax passes
+| Entry | Argument policy |
+| --- | --- |
+| `parse`, `parse_prefix`, `parse_stream`, `check` | Direct argument |
+| `parse_syntax_once` | Direct argument; no recovery retry |
+| `parse_recovering`, `parse_syntax` | Cloneable argument or `replay_argument` factory |
 
-Generated `parse_syntax` and `parse_syntax_once` skip actions that only
-construct results during their strict pass. Place conditions for recognition
-in predicates or fallible actions and use `RecognitionState` when matches
-depend on managed mutations. Recovery still uses typed repair actions.
-Handwritten `ParseIt` implementations can provide their own syntax methods.
+The environment-suffixed versions use the same policy. A managed stream keeps the state borrow until it is dropped. The shared `ParseEntry` protocol is available for generic code that works with a session and a tuple of arguments; you do not have to import it to use the generated convenience methods.
 
-## Use native modules and associated outputs
+## Revisit dependent captures
 
-Move grammar fragments into `mod name { ... }` and import public rules or
-templates with `use name::Rule`. Use `pub mod` when callers outside the
-containing grammar should access the nested generated entries directly.
-Existing `grammar` and `import` scopes still work.
+Previously, a named capture used as a later rule argument generally had to be `Copy`. A simple named capture now owns its value. The following examples use normal Rust ownership:
 
-Write `Item::Output` where a template previously used `Output<Item>`.
-A forwarding rule with a known capture shape can omit its output type.
-See the [grammar reference](../reference/grammar.md) for complete examples
-of visibility, capture shapes, and `ParseIt` entrypoints.
+```rust,ignore
+Consume(value)          // move or copy
+Inspect(&value)         // borrow
+Consume(value.clone())  // explicitly make another value
+```
+
+Prefer borrowed arguments when multiple speculative alternatives need the same value. A rule consuming a move-only argument should have one production. If you destructure a capture early but still consume the full aggregate through `self`, the relevant parts may still need `Copy`.
+
+## Revisit actions used by syntax entries
+
+Generated `parse_syntax` and `parse_syntax_once` now trace recognition during the initial strict pass. This lets the parser build a concrete syntax tree without constructing an unnecessary AST. A repair pass may still need to execute typed actions, including recovery fallbacks.
+
+Do not depend on an ordinary AST action running just because a syntax entry was invoked. Move recognition conditions into predicates, fallible actions, or RecognitionState. Use a managed policy for state changes; handwritten `ParseIt` implementations may define their own syntax methods.
+
+## Organize large grammars when it helps
+
+Existing file fragments do not have to change. If private helper names collide, put the fragments in separate grammar namespaces, mark shared rules or templates `pub`, and import them where needed. See [Reusable and modular grammars](composition.md). Template authors can use `Output<Item>` to project a supplied grammar parameter's result type.
+
+The examples in this guide use the grammar namespace and projection syntax actually implemented by revision `7f06543`.

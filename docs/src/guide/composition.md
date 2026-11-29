@@ -1,0 +1,151 @@
+# Reusable and modular grammars
+
+Most grammars contain the same structural patterns again and again: lists of arguments, lists of parameters, values inside parentheses, and statements followed by a terminator. We should be able to name these patterns once instead of copying the grammar for every use.
+
+## Use the standard patterns first
+
+Recall the number list from the first chapter. The following single rule has the same nonempty-list structure:
+
+```rust,ignore
+Numbers -> Vec<u64> {
+    Separated1<Number, ','> => self,
+}
+```
+
+`Separated1` takes two grammar expressions as arguments: the element and its separator. It returns the elements and discards the separators. That is a *grammar template*, analogous to a generic function that takes parsers instead of ordinary values.
+
+| Pattern | Example | Result |
+| --- | --- | --- |
+| `Separated<Item, Sep>` | `Separated<Number, ','>` | Possibly empty list, no trailing separator |
+| `Separated1<Item, Sep>` | `Separated1<Number, ','>` | Nonempty list |
+| `SeparatedTrailing<Item, Sep>` | `SeparatedTrailing<Number, ','>` | List allowing a trailing separator |
+| `Delimited<Open, P, Close>` | `Delimited<'(', Number, ')'>` | Inner value |
+| `Terminated<P, End>` | `Terminated<Number, ';'>` | Inner value, then match the end |
+| `ManyUntil<P, End>` | `ManyUntil<Number, '!'>` | Repeated items, consuming the end expression |
+
+In all these examples, `Number` is a rule. A grammar argument may also be a composed expression. That lets you use a small reusable structure without declaring a new rule for every pair of parentheses.
+
+## Define your own template
+
+Suppose a language has many nonempty comma-separated collections. You could define this reusable structure:
+
+```rust
+use parse_it::{parse_it, ParseIt};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+
+        CommaItems<Item> -> Vec<Output<Item>> {
+            head:Item tail:(',' Item)* => {
+                let mut result = vec![head];
+                result.extend(tail);
+                result
+            },
+        }
+
+        Letter -> char { @['a' | 'b'] => self, }
+        pub Letters -> Vec<char> { CommaItems<Letter> => self, }
+    }
+}
+
+assert_eq!(grammar::Letters::default().parse("a,b").unwrap(), vec!['a', 'b']);
+```
+
+`Item` is a grammar parameter. `Output<Item>` is a compile-time projection: it denotes the Rust type produced by the supplied grammar expression according to its capture shape. In this call it denotes `char`. The compiler instantiates the template before analyzing the resulting grammar.
+
+If the output is more complicated, you can declare an explicit Rust type parameter:
+
+```rust,ignore
+SeparatedCustom<T; Item: T, Sep: _> -> Vec<T> {
+    head:Item tail:(~Sep Item)* => {
+        let mut result: Vec<T> = vec![head];
+        result.extend(tail);
+        result
+    },
+}
+```
+
+Here `T` is a Rust type parameter and `Item` and `Sep` are grammar parameters. `_` allows any separator capture shape; `~Sep` ensures it is discarded. Call `SeparatedCustom<Letter, ','>` to infer `T`, or `SeparatedCustom<char; Letter, ','>` to supply it explicitly.
+
+The macro can infer many structural capture types but cannot infer the result of arbitrary Rust code or an arbitrary token pattern. Wrap such a pattern in a rule with an explicit output type when inference is insufficient.
+
+Templates are expanded at compile time. Recursive calls to the same template instance can be valid; infinitely expanding template arguments are rejected. Value parameters, introduced in the next chapter, work at run time instead.
+
+## Split a large grammar into files
+
+A small grammar fits in one Rust module. For a language with expressions, statements, and declarations, separate files may be easier to maintain. A fragment contains DSL rules and, where appropriate, Rust items. Include it within the parser module:
+
+```rust,ignore
+#[parser]
+mod grammar {
+    type Lexer = super::lex::Tokens;
+    include!("grammar/expressions.pit");
+    include!("grammar/statements.pit");
+    pub Program -> ProgramAst { Statement* => ProgramAst(self), }
+}
+```
+
+The include paths are relative to the consuming crate root. The compiler analyzes included rules as part of the same grammar, and Cargo tracks the files. The current implementation cannot give every Rust type error inside a fragment a native source span; grammar-specific diagnostics can identify the fragment and declaration.
+
+## Give rules a namespace
+
+A file split alone does not prevent two files from defining the same name. Grammar namespaces address that problem. In this development version they use `grammar` and `import` inside the Rust parser module.
+
+```rust
+use parse_it::{parse_it, ParseIt};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+        grammar left {
+            pub Value -> char { Hidden => self, }
+            Hidden -> char { @'a' => self, }
+        }
+        grammar right {
+            pub Value -> char { Hidden => self, }
+            Hidden -> char { @'b' => self, }
+        }
+        import left::Value as Left;
+        import right::Value as Right;
+        pub Pair -> (char, char) { Left Right => self, }
+    }
+}
+assert_eq!(grammar::Pair::default().parse("ab").unwrap(), ('a', 'b'));
+```
+
+The two `Hidden` rules are private to their namespaces. `pub` makes a rule importable. Qualified imports start at the grammar root; `self::` and `super::` address the current and enclosing grammar scopes. Nested namespaces and templates can participate in cross-namespace recursion. The public rules in the outermost scope are the generated Rust entry types. Keep ordinary Rust type and function imports in the enclosing parser module.
+
+## Call a handwritten parser
+
+Sometimes a format requires an algorithm better expressed in Rust than in a grammar. Declare it as an external rule rather than forcing the grammar to express everything.
+
+```rust
+use parse_it::{parse_it, Failure, ParseInput, ParseIt};
+
+fn pair(input: &mut ParseInput<'_>) -> Result<char, Failure> {
+    input.parse_char('(')?;
+    let ch = input.parse_char('a')?;
+    input.parse_char(')')?;
+    Ok(ch)
+}
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+        #[consumes_input]
+        extern parser Pair -> char = super::pair;
+        pub Wrapped -> char { Pair => self, '(' @'x' ')' => self, }
+    }
+}
+assert_eq!(grammar::Wrapped::default().parse("(x)").unwrap(), 'x');
+```
+
+The handwritten function works over the same input session. Its unsuccessful match is speculative, so an alternative can try from the original position. `#[consumes_input]` is a contract: a successful external rule must advance the token stream, and the runtime checks it. Do not use the annotation for a parser that may return successfully without consuming an event.
+
+A compiled external rule can also delegate to a compatible parser in another crate. To share grammar source across crates, a library may export a `macro_rules!` wrapper that passes the combined DSL to `parse_it!`. There is not yet a separate cross-crate grammar package/linker system.
+
+Next: [Context, parameters, and state](context-state.md).

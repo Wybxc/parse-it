@@ -1,68 +1,111 @@
 # Parser and capture semantics
 
-A pure recognition expression observes an input token sequence and a
-position. It either succeeds at an end position or fails. The grammar's
-ordered choice selects the first successful alternative. Sequence passes
-the successful cursor to the next expression. These are PEG recognition
-rules. [Bryan Ford, Parsing Expression Grammars](https://pdos.csail.mit.edu/~baford/packrat/popl04/)
+The tutorial showed how a few grammar expressions can describe a language. This chapter asks a different question: when may two such expressions be considered equivalent? The answer is important to a parser generator. If we replace one expression by another to make execution cheaper, we must know what behavior the replacement preserves.
 
-The runtime also observes values, failure control, diagnostics, semantic
-effects and syntax events. Two expressions can agree on recognized
-positions while disagreeing on any of the other observations. Every
-optimization must identify the observations it preserves.
+We begin with a deliberately small, pure fragment. Values, failures with different control behavior, and recovery are introduced only after the basic model is clear.
 
-## Recognition laws and counterexamples
+## 1. Recognition as a partial transformation
 
-Let `1` denote an empty match and `0` a soft failure without effects.
-For total, pure recognition without cut or repair:
+Fix a finite token sequence `s` of length `n`. A position `i` is a number from zero through `n`, denoting the next event to read. A terminating pure grammar expression `p` denotes a function
 
-| Transformation | Recognition observation |
+```text
+R[p](s, i) : Success(j) | Mismatch
+```
+
+where a successful `j` satisfies `i <= j <= n`. A mismatch returns no committed cursor. We use a token index rather than a byte offset because virtual tokens can be zero bytes wide. This model leaves out diagnostics, resource limits, lexer errors, semantic values and effects. It is not yet the full runtime.
+
+For a terminal `a`, `R[a](s,i)` succeeds at `i+1` if the next token matches `a`; otherwise it fails. The expression `empty` succeeds at `i`. The expression `end` succeeds at `i` exactly when `i=n`. These primitives allow us to define more complex grammar expressions without talking about generated Rust code.
+
+## 2. Sequence and ordered choice
+
+Write `pq` for sequence. First evaluate `p` at `i`. If it succeeds at `j`, evaluate `q` at `j`; the result is that of `q`. If `p` fails, the sequence fails.
+
+Write `p ⊕ q` for ordered choice. Evaluate `p` at `i`. If it succeeds, use that result. Otherwise evaluate `q` at the *original* position `i`. Unlike nondeterministic union of languages, this choice has a priority order.
+
+For example, let `p` match one `a`, and let `q` match the character sequence `ab`. On input `ab`, `p ⊕ q` succeeds at position 1, not position 2. A later `end` fails. Reversing the alternatives changes the successful end position. A parser therefore denotes more than a set of strings it accepts: its prefix consumption is also observable.
+
+We say two pure expressions are recognition-equivalent if, on every input and starting position, they have the same result (including the end position).
+
+## 3. Algebraic laws and a counterexample
+
+Let `1` denote empty success and `0` denote ordinary failure. For total, deterministic, pure recognition without cut, repair or resource errors, the following equations hold up to recognition equivalence:
+
+| Equation | Reason |
 | --- | --- |
-| `(pq)r = p(qr)` | Sequence has the same intermediate positions |
-| `1p = p1 = p` | Empty recognition preserves the cursor |
-| `(p ⊕ q) ⊕ r = p ⊕ (q ⊕ r)` | The same first-success ordering |
-| `p ⊕ 0 = 0 ⊕ p = p` | Soft failure allows the other alternative |
-| `p ⊕ p = p` | Reevaluation gives the same result |
-| `p(q ⊕ r) = pq ⊕ pr` | Each copy of a pure prefix reaches the same position |
+| `(pq)r = p(qr)` | The same three computations run at the same successive positions. |
+| `1p = p1 = p` | Empty success leaves the position unchanged. |
+| `0p = p0 = 0` | A sequence with a failing component cannot succeed. |
+| `(p ⊕ q) ⊕ r = p ⊕ (q ⊕ r)` | Both select the first successful expression in the same order. |
+| `0 ⊕ p = p ⊕ 0 = p` | An effect-free failure contributes no successful branch. |
+| `p ⊕ p = p` | Repeating a deterministic pure attempt cannot change the result. |
+| `p(q ⊕ r) = pq ⊕ pr` | Repeating the same pure prefix reaches the same position. |
 
-Distribution through a choice on the left can change recognition. With
-`p` matching `a`, `q` matching `ab` and `r` matching end of input,
-`(p ⊕ q)r` rejects `ab`. The left choice already selected `p`.
-`pr ⊕ qr` can match the second branch.
+The last equation is a distribution law, but the opposite direction is generally false. Take `p = 'a'`, `q = ('a' 'b')`, and `r = end`. On input `ab`:
 
-A positive probe can test success at the current position. A negative
-probe tests ordinary failure. Neither moves the cursor. Both run strictly,
-discard transactions and syntax events, and erase local cut commitment.
-Fatal failures still propagate. In the pure fragment, sequential tests
-form conjunction at a single position. An unbounded repeat greedily
-chooses a sequence of advancing matches. An empty success leads to a
-progress error. A finite repeat can accept empty results within its
-configured limit.
+```text
+(p ⊕ q) r                 p r ⊕ q r
+p succeeds at 1           p succeeds at 1
+r fails at 1              r fails at 1
+whole sequence fails       retry q from 0
+                           q succeeds at 2
+                           r succeeds at 2
+```
 
-A cut belongs to the current choice. Once cut commits a branch, a later
-mismatch cannot select a different alternative. This makes choice
-reassociation sensitive to which branch owns the cut.
+Once the inner choice has succeeded, it does not reconsider its result because an expression outside that choice fails. Ordinary regular-language union does not have this behavior. Do not apply familiar regular-expression or CFG rewrites indiscriminately to PEGs.
 
-## Capture operations
+For background, see Bryan Ford's [Parsing Expression Grammars](https://pdos.csail.mit.edu/~baford/packrat/popl04/).
 
-Unbound sequencing concatenates an ordered list of Rust capture types.
-The empty capture list is the identity. Materialization maps zero slots
-to `()`, one slot to its type, and more slots to a flat Rust tuple. A call
-produces one slot containing the called rule's result. Named binding can
-pack multiple slots into a single named value.
+## 4. Tests and repetition
 
-Capture erasure is idempotent and yields an empty list of visible slots.
-Recognition still evaluates anything required by a predicate, a fallible
-action, a bound, or a value argument. An optional capture wraps its packed
-value in `Option`. Repetition wraps the packed value in `Vec`. The type
-projection `Output<Item>` follows these shape rules for inferable grammar
-arguments. Rust checks the inferred result and action types.
+Positive lookahead `&p` succeeds at the original position precisely when `p` succeeds. Negative lookahead `!p` succeeds there precisely when `p` fails ordinarily. In the pure total fragment they behave like predicates on a position. Two sequential positive probes test conjunction. Neither probe consumes input or exposes a captured value.
 
-## Evidence
+Greedy repetition `p*` repeatedly uses successful advancing matches and stops at the first ordinary failure. It does not search all possible repetition counts. This matters for an expression such as `'a'* 'a'`: the repeat may consume every `a`, leaving none for the following terminal.
 
-The codegen tests include a Core Grammar value interpreter and an
-independent recognition model. The independent model samples nested
-choices, sequences, bounds, probes and cuts. It compiles the same DSL
-with plain and optimized codegen and compares cursor, output, error and
-check observations. The law tests preserve the distribution counterexample
-as well as the lawful cases.
+If the body succeeds without advancing, repeating it without a bound would not terminate. Parse It rejects provable cases and reports a runtime progress error in other cases. A finite repetition can count zero-width successes up to its resource limit. These conditions distinguish the runtime repeat operator from the unconstrained Kleene star of a language algebra.
+
+## 5. Values and capture algebra
+
+The recognition model deliberately ignores the returned Rust value. It cannot distinguish the grammar that turns `42` into an integer from one that returns the text `"42"`. To describe construction, give a successful expression an ordered list of typed capture slots.
+
+```text
+C ::= [] | [T] | C ++ C
+```
+
+The concatenation operation `++` on slot lists is associative and has `[]` as its identity. This is the free monoid of ordered typed slots (before materialization). Sequence uses concatenation rather than blindly constructing nested Rust pairs.
+
+Materialization is a separate operation:
+
+```text
+M([])           = ()
+M([A])          = A
+M([A, B, ...])  = (A, B, ...)
+```
+
+This makes punctuation disappear from a capture without removing its recognition requirement. If `Expr` contributes one slot `[E]`, then `'(' Expr ')'` has shape `[] ++ [E] ++ [] = [E]`. A rule call contributes a single slot, even when its Rust output is itself a tuple. Anonymous grouping preserves slot order; a named group can pack multiple slots into one value. Choice requires compatible capture shapes.
+
+Capture erasure `~p` has no visible slots and is idempotent. It is not necessarily computational erasure: an operand's predicate or fallible action may still affect recognition. Repetition of a nonempty shape `C` yields `[Vec<M(C)>]`; optional yields `[Option<M(C)>]`. Repetition and optional of a silent expression remain silent. The capture rules therefore explain both output inference and why silent repeats need no result-vector allocation.
+
+The template projection `Output<Item>` denotes the materialized type of an inferable grammar argument. It is resolved by the grammar compiler, with concrete Rust type checking delegated to rustc.
+
+## 6. Beyond the pure fragment
+
+The full runtime can distinguish at least the following observations:
+
+| Observation | What equivalence must preserve |
+| --- | --- |
+| Recognition | Acceptance and end position |
+| Values | Constructed Rust values, under an appropriate equality |
+| Failure control | Ordinary, committed, and fatal failure behavior |
+| Diagnostics | Expected items, source spans, repairs |
+| Effects | Managed state changes and other observable actions |
+| Syntax trace | Selected rule events, source leaves, and inspected dependencies |
+
+An optimization must specify which observations it preserves and its assumptions. For instance, duplicating a pure prefix may preserve recognition but duplicate a side effect; collapsing a choice may remove diagnostic information. Cut belongs to an active choice, so choice reassociation can change the choice that owns it. Lookahead discards its local transaction and trace and does not commit an enclosing branch; fatal errors can still propagate. See [Effects and execution modes](effects.md) for these additional operations.
+
+Left recursion is outside the simple structural evaluation above. General recursive components use a specified seed-growth strategy: the first successful derivation creates a seed, and strictly longer successes replace it; equal-width candidates retain the earlier result. Ordered alternatives and commitment matter. Do not equate this operational strategy with arbitrary CFG fixed-point semantics. The [grammar reference](../reference/grammar.md) states the supported restrictions and loop-lowering conditions.
+
+## 7. How the model is tested
+
+The codegen tests include a Core Grammar value interpreter and an independent recognition model. Sampled DSL grammars are compiled as Rust in a downstream crate, then compared with the model and with the unoptimized implementation. The tests exercise sequences, choice, finite and unbounded repeats, lookahead and cuts. There are also tests for specific mutual-recursion derivations.
+
+These tests support the algebraic claims in their respective fragments and help find counterexamples. They are not a machine-checked proof of the complete generator. A useful next step for a proposed law is to state its observational equivalence precisely, prove it in the chosen model, and add a corresponding differential test for the generated implementation.
