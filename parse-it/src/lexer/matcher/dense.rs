@@ -106,11 +106,7 @@ impl DenseMatcher {
             };
             inspected = inspected.max(offset + 1);
             if dfa.is_match_state(next) && source.is_char_boundary(offset) {
-                let pattern = (0..dfa.match_len(next))
-                    .map(|index| dfa.match_pattern(next, index))
-                    .min()
-                    .expect("a match state accepts a pattern");
-                best = Some((pattern, offset));
+                best = Some((next, offset));
                 overrun.clear();
             } else if offset - best.map_or(start, |(_, end)| end) >= RECORD_AFTER_BYTES {
                 overrun.push((offset, state));
@@ -123,7 +119,15 @@ impl DenseMatcher {
 
         memo.record(id, overrun, inspected);
         Observation {
-            selected: best,
+            // Earlier endpoints cannot win. Resolve declaration order only
+            // at the final accepting state, including after a cached overrun.
+            selected: best.map(|(state, end)| {
+                let pattern = (0..dfa.match_len(state))
+                    .map(|index| dfa.match_pattern(state, index))
+                    .min()
+                    .expect("a match state accepts a pattern");
+                (pattern, end)
+            }),
             inspected,
         }
     }

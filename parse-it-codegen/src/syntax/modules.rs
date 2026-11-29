@@ -1,5 +1,7 @@
 //! Resolve grammar names before templates and recursion are analyzed.
 
+use std::path::Path;
+
 use proc_macro2::{Span, TokenStream};
 use quote::format_ident;
 use syn::{parse::Parser as _, Attribute, Ident, Item, ItemUse, Token, UseTree, Visibility};
@@ -58,6 +60,10 @@ struct Declaration {
 type Names = HashMap<Ident, Declaration>;
 
 pub(super) fn read(tokens: TokenStream) -> syn::Result<GrammarItems> {
+    read_fragments(Fragments::load(tokens)?, Path::new("src"))
+}
+
+pub(super) fn read_fragments(fragments: Fragments, directory: &Path) -> syn::Result<GrammarItems> {
     let mut modules = Modules {
         modules: vec![RustModule {
             path: Vec::new(),
@@ -67,7 +73,7 @@ pub(super) fn read(tokens: TokenStream) -> syn::Result<GrammarItems> {
         }],
         ..Modules::default()
     };
-    modules.read_scope(Vec::new(), Fragments::load(tokens)?, 0, false)?;
+    modules.read_scope(Vec::new(), fragments, directory, 0, false)?;
     modules.resolve()
 }
 
@@ -76,6 +82,7 @@ impl Modules {
         &mut self,
         path: Vec<Ident>,
         fragments: Fragments,
+        directory: &Path,
         rust_scope: usize,
         legacy: bool,
     ) -> syn::Result<()> {
@@ -115,6 +122,7 @@ impl Modules {
                                 source.clone(),
                                 chunk.stack.clone(),
                             )?,
+                            directory,
                             rust_scope,
                             true,
                         )?;
@@ -136,13 +144,42 @@ impl Modules {
                             let mut external = External::parse(input, attrs)?;
                             external.scope = rust_scope;
                             self.scopes[id].externals.push(external);
-                        } else if !legacy && inline_module(&fork) {
-                            let attrs = input.call(Attribute::parse_outer)?;
+                        } else if !legacy && module_declaration(&fork) {
+                            let mut attrs = input.call(Attribute::parse_outer)?;
                             let vis: Visibility = input.parse()?;
-                            input.parse::<Token![mod]>()?;
+                            let mod_token = input.parse::<Token![mod]>()?;
                             let name: Ident = input.parse()?;
-                            let nested;
-                            syn::braced!(nested in input);
+                            let (fragment, child_directory) = if input.peek(syn::token::Brace) {
+                                let nested;
+                                syn::braced!(nested in input);
+                                let fragment = Fragments::nested(
+                                    nested.parse()?,
+                                    source.clone(),
+                                    chunk.stack.clone(),
+                                )?;
+                                (fragment, directory.join(name.to_string()))
+                            } else {
+                                let semi = input.parse::<Token![;]>()?;
+                                let Some(module) = Fragments::module(
+                                    directory,
+                                    &name,
+                                    &mut attrs,
+                                    chunk.stack.clone(),
+                                )?
+                                else {
+                                    self.modules[rust_scope].items.push(Item::Mod(syn::ItemMod {
+                                        attrs,
+                                        vis,
+                                        unsafety: None,
+                                        mod_token,
+                                        ident: name,
+                                        content: None,
+                                        semi: Some(semi),
+                                    }));
+                                    continue;
+                                };
+                                module
+                            };
                             let mut child = path.clone();
                             child.push(name);
                             let child_id = self.modules.len();
@@ -152,12 +189,7 @@ impl Modules {
                                 attrs,
                                 items: Vec::new(),
                             });
-                            let fragment = Fragments::nested(
-                                nested.parse()?,
-                                source.clone(),
-                                chunk.stack.clone(),
-                            )?;
-                            self.read_scope(child, fragment, child_id, false)?;
+                            self.read_scope(child, fragment, &child_directory, child_id, false)?;
                         } else if !legacy && {
                             let probe = fork.fork();
                             probe.parse::<Visibility>().is_ok() && probe.peek(Token![use])
@@ -499,12 +531,12 @@ impl Modules {
     }
 }
 
-fn inline_module(input: syn::parse::ParseStream) -> bool {
+fn module_declaration(input: syn::parse::ParseStream) -> bool {
     let fork = input.fork();
     fork.parse::<Visibility>().is_ok()
         && fork.parse::<Token![mod]>().is_ok()
         && fork.parse::<Ident>().is_ok()
-        && fork.peek(syn::token::Brace)
+        && (fork.peek(syn::token::Brace) || fork.peek(Token![;]))
 }
 
 fn split_use(

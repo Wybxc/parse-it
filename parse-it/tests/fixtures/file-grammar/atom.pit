@@ -1,0 +1,1 @@
+pub(super) Atom { @['x' | 'y'] => self, }

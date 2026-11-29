@@ -5,10 +5,7 @@ pub mod ast;
 #[path = "lua/lex.rs"]
 mod lex;
 
-use parse_it::{
-    parse_it, parser::ParseEntry, Error, ParseIt, ParseReport, ParserState, Prefix, ResourceLimits,
-    SyntaxTree,
-};
+use parse_it::{parse_it, parser::Configured, ParseIt, ResourceLimits};
 
 parse_it! {
     #[parser]
@@ -17,77 +14,24 @@ parse_it! {
         use lex::Token;
         type Lexer = lex::Lua;
 
-        pub mod expression {
-            use super::{ast, Token};
-            use super::statement::FunctionBody;
-            include!("examples/lua/expression.pit");
-        }
+        #[path = "examples/lua/expression.pit"]
+        pub mod expression;
 
-        mod statement {
-            use super::ast;
-            use super::expression::{Expr, ExpressionList, Name, Prefix};
-            include!("examples/lua/statement.pit");
-        }
-
+        #[path = "examples/lua/statement.pit"]
+        mod statement;
         use statement::Block;
         pub Chunk -> ast::Block<'src> { Block => self, }
     }
 }
 
 /// The complete Lua parser with a depth budget for its precedence layers.
-#[derive(Clone, Copy, Default)]
-pub struct LuaParser;
-
-impl LuaParser {
-    fn input(source: &str) -> ParserState<'_, lex::Lua> {
-        ParserState::with_limits(
-            source,
-            ResourceLimits {
-                max_rule_depth: 512,
-                ..ResourceLimits::default()
-            },
-        )
-    }
-}
-
-impl ParseIt for LuaParser {
-    type Lexer = lex::Lua;
-    type Output<'src> = ast::Block<'src>;
-
-    fn parse_stream<'src>(
-        &self,
-        input: &mut ParserState<'src, Self::Lexer>,
-    ) -> Result<Self::Output<'src>, Error> {
-        grammar::Chunk::default().parse_stream(input)
-    }
-
-    fn parse<'src>(&self, source: &'src str) -> Result<Self::Output<'src>, Error> {
-        ParseEntry::parse_complete_input(&grammar::Chunk::default(), &mut Self::input(source), ())
-    }
-
-    fn check(&self, source: &str) -> Result<(), Error> {
-        ParseEntry::check_input(&grammar::Chunk::default(), &Self::input(source), ())
-    }
-
-    fn parse_prefix<'src>(&self, source: &'src str) -> Result<Prefix<Self::Output<'src>>, Error> {
-        ParseEntry::parse_prefix_input(&grammar::Chunk::default(), &mut Self::input(source), ())
-    }
-
-    fn parse_recovering<'src>(&self, source: &'src str) -> ParseReport<Self::Output<'src>> {
-        ParseEntry::recover_input(&grammar::Chunk::default(), &mut Self::input(source), || ())
-    }
-
-    fn parse_syntax<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
-        ParseEntry::syntax_input(&grammar::Chunk::default(), &Self::input(source), || ())
-    }
-
-    fn parse_syntax_once<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
-        ParseEntry::syntax_once_input(&grammar::Chunk::default(), &Self::input(source), ())
-    }
-}
+pub type LuaParser = Configured<grammar::Chunk>;
 
 pub fn parser() -> LuaParser {
-    LuaParser
+    grammar::Chunk::default().with_limits(ResourceLimits {
+        max_rule_depth: 512,
+        ..ResourceLimits::default()
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

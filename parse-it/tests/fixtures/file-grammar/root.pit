@@ -1,0 +1,3 @@
+type Lexer = parse_it::CharLexer;
+
+pub Word { @'c' => self, }

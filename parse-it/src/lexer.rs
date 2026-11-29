@@ -417,6 +417,7 @@ pub struct CharLexer;
 impl LexIt for CharLexer {
     type Token<'src> = char;
     const REPLAYABLE: bool = true;
+    const RELOCATABLE_CHAR_EVENTS: bool = true;
 
     fn new() -> Self {
         Self

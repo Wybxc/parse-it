@@ -282,8 +282,12 @@ fn compile_sampled_grammars_and_compare_four_observations() {
         .join(",");
     let mut program =
         format!("use parse_it::{{ParseIt, parse_it}};\nconst INPUTS: &[&str] = &[{quotes}];\n");
-    for (module, optimize) in [("plain", false), ("optimized", true)] {
-        writeln!(program, "parse_it! {{ #[parser] #[parse_it(optimize = {optimize}, lints = \"allow\")] mod {module} {{ type Lexer = parse_it::CharLexer; {sources} }} }}").unwrap();
+    for (module, optimize, defer) in [
+        ("plain", false, false),
+        ("optimized", true, false),
+        ("deferred", true, true),
+    ] {
+        writeln!(program, "parse_it! {{ #[parser] #[parse_it(optimize = {optimize}, defer_actions = {defer}, lints = \"allow\")] mod {module} {{ type Lexer = parse_it::CharLexer; {sources} }} }}").unwrap();
     }
     program.push_str(include_str!("verify_sampled.in"));
     program.push_str("fn main() {\n");
@@ -293,7 +297,7 @@ fn compile_sampled_grammars_and_compare_four_observations() {
             .map(|text| format!("{:?}", expression.prefix(text)))
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(program, "verify({index}, &plain::Sample{index}::default(), &optimized::Sample{index}::default(), &[{expected}]);").unwrap();
+        writeln!(program, "verify({index}, &plain::Sample{index}::default(), &optimized::Sample{index}::default(), &deferred::Sample{index}::default(), &[{expected}]);").unwrap();
     }
     program.push_str("}\n");
 

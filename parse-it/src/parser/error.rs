@@ -264,6 +264,22 @@ impl Error {
         self
     }
 
+    pub(super) fn relocate_plain(
+        &mut self,
+        relocate_span: impl FnOnce(Span) -> Option<Span>,
+        relocate_index: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<()> {
+        if self.details.is_some() {
+            return None;
+        }
+        self.span = relocate_span(self.span)?;
+        if let Some(index) = self.token_index {
+            let index = relocate_index(index.get() - 1)?;
+            self.token_index = NonZeroUsize::new(index.checked_add(1)?);
+        }
+        Some(())
+    }
+
     pub(super) fn label_at(&mut self, token: TokenIndex, label: &'static str) {
         if self.token_index.map(NonZeroUsize::get) == Some(token.get().saturating_add(1))
             && matches!(

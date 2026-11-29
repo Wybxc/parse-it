@@ -2,13 +2,23 @@ use parse_it::{parse_it, ParseIt, Span, SyntaxReuse, SyntaxSession};
 
 parse_it! {
     #[lexer]
-    #[parse_it(replay_lexer = true)]
     mod lex {
         pub Tokens -> () {
             r"\s+" => continue,
             r"a*b" => (),
             r"[ax;!]" => (),
         }
+    }
+
+    #[lexer]
+    #[parse_it(replay_lexer = false)]
+    mod disabled {
+        pub Tokens -> () { "a" => (), }
+    }
+
+    #[lexer]
+    mod opaque {
+        pub Tokens -> usize { r"[0-9]+" => self.parse().unwrap(), }
     }
 
     #[parser]
@@ -28,6 +38,30 @@ parse_it! {
             'x' => (),
         }
     }
+
+    #[parser]
+    mod characters {
+        type Lexer = parse_it::CharLexer;
+
+        pub Document -> () { Item* => (), }
+        Item -> () {
+            'a' !'b' => (),
+            ['a' | 'b' | 'é' | '🐈'] Expect<';'> => (),
+            'é' => (),
+            '🐈' => (),
+        }
+    }
+}
+
+#[test]
+fn automatic_lexer_replay_is_conservative_and_can_be_disabled() {
+    fn replayable<L: parse_it::LexIt>(_: L) -> bool {
+        L::REPLAYABLE
+    }
+
+    assert!(replayable(lex::Tokens));
+    assert!(!replayable(disabled::Tokens));
+    assert!(!replayable(opaque::Tokens));
 }
 
 fn same_tree(updated: &parse_it::SyntaxTree<'_>, fresh: &parse_it::SyntaxTree<'_>) {
@@ -128,4 +162,73 @@ fn edited_syntax_matches_a_fresh_pass_of_valid_and_damaged_documents() {
         hits.lexer_matches > 100 && hits.parser_rules > 20,
         "{hits:?}"
     );
+}
+
+#[test]
+fn relocates_unchanged_character_rules_after_a_utf8_edit() {
+    let parser = characters::Document::default();
+    let mut session = SyntaxSession::new(parser);
+    let mut previous = session.parse("b;aaaa🐈aaaa");
+    for (source, span) in [
+        ("éb;aaaa🐈aaaa", Span::empty(0)),
+        ("🐈éb;aaaa🐈aaaa", Span::empty(0)),
+        ("b;aaaa🐈aaaa", Span { start: 0, end: 6 }),
+    ] {
+        let tree = session.reparse(&previous, source, span).unwrap();
+        let fresh = parser.parse_syntax(source);
+        same_tree(&tree, &fresh);
+        assert_eq!(tree.dependency(), fresh.dependency());
+        assert!(
+            session.reuse().parser_rules >= 8,
+            "{source}: {:?}",
+            session.reuse()
+        );
+        previous = tree;
+    }
+}
+
+#[test]
+fn relocated_character_results_match_full_reparsing_through_damaged_edits() {
+    let parser = characters::Document::default();
+    let mut session = SyntaxSession::new(parser);
+    let mut seed = 109314_u64;
+    let mut random = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as usize
+    };
+    let mut versions = vec![("ab;aaaé🐈aaaa".to_string(), Span::empty(0))];
+    for iteration in 0..300 {
+        let old = &versions.last().unwrap().0;
+        let boundaries = old
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([old.len()])
+            .collect::<Vec<_>>();
+        let start = random() % boundaries.len();
+        let end = (start + random() % 3).min(boundaries.len() - 1);
+        let span = Span {
+            start: boundaries[start],
+            end: boundaries[end],
+        };
+        let text = if iteration % 19 == 0 {
+            "aaéab;🐈b;aaaa"
+        } else {
+            ["", "a", "b", "é", "🐈", ";", "!", "ab;"][random() % 8]
+        };
+        let mut updated = old.clone();
+        updated.replace_range(span.start..span.end, text);
+        versions.push((updated, span));
+    }
+
+    let mut previous = session.parse(&versions[0].0);
+    let mut reused = 0;
+    for (source, span) in &versions[1..] {
+        let tree = session.reparse(&previous, source, *span).unwrap();
+        let fresh = parser.parse_syntax(source);
+        same_tree(&tree, &fresh);
+        assert_eq!(tree.dependency(), fresh.dependency(), "{source}");
+        reused += session.reuse().parser_rules;
+        previous = tree;
+    }
+    assert!(reused > 0);
 }

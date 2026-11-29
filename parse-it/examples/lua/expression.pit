@@ -1,3 +1,6 @@
+use super::{ast, Token};
+use super::statement::FunctionBody;
+
 #[label("Lua expression")]
 pub Expr -> ast::Expr<'src> { Left<And, OrOp> => self, }
 And -> ast::Expr<'src> { Left<Compare, AndOp> => self, }

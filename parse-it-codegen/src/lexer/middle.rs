@@ -33,5 +33,5 @@ pub struct Middle {
     pub debug: bool,
     pub longest_match: bool,
     pub backend: crate::syntax::LexerBackend,
-    pub replay_lexer: bool,
+    pub replay_lexer: Option<bool>,
 }

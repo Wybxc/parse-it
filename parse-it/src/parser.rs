@@ -10,7 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use self::buffer::{Entry, TokenBuffer};
 pub use self::incremental::{SyntaxReuse, SyntaxSession};
 
-pub use crate::entry::ParseEntry;
+pub use crate::entry::{Configured, ParseEntry};
 
 pub use self::error::{
     Diagnostic, Error, ErrorKind, Expected, Failure, IntoDiagnostic, Label, Repair, Severity,
@@ -218,10 +218,14 @@ impl<'src, L: LexIt> ParserState<'src, L> {
 }
 
 impl<'src, L: LexIt> ParserState<'src, L> {
-    fn with_syntax_cache(source: &'src str, cache: incremental::SharedCache) -> Self {
+    fn with_syntax_cache(
+        source: &'src str,
+        limits: ResourceLimits,
+        cache: incremental::SharedCache,
+    ) -> Self {
         let mut input = LexerState::new(source);
         input.set_syntax_cache(cache);
-        Self::from_lexer_input(input, ResourceLimits::default(), ())
+        Self::from_lexer_input(input, limits, ())
     }
 }
 
@@ -631,6 +635,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         cache.borrow_mut().record_rule(
             key,
             incremental::RuleValue {
+                start_offset: self.position.offset,
                 end,
                 effects: effects.clone(),
             },

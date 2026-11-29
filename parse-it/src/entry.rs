@@ -1,8 +1,8 @@
 //! One execution protocol for ordinary, parameterized, and managed grammar entries.
 
 use crate::{
-    effects::Environment, parser::ParsePass, Error, Failure, LexIt, ParseReport, ParserState,
-    Prefix, SyntaxTree,
+    effects::Environment, parser::ParsePass, Error, Failure, LexIt, ParseIt, ParseReport,
+    ParserState, Prefix, ResourceLimits, SyntaxTree,
 };
 
 /// A grammar rule that runs over an existing lexer session.
@@ -88,6 +88,94 @@ pub trait ParseEntry<'src, L: LexIt, E: Environment = (), A = ()> {
     /// Build a tree with a single strict pass using the supplied arguments.
     fn syntax_once_input(&self, input: &ParserState<'src, L, E>, arguments: A) -> SyntaxTree<'src> {
         input.syntax_to_end_once(|fork| self.recognize_rule(fork, arguments))
+    }
+}
+
+/// An ordinary parser entry configured with resource limits for source-based calls.
+#[derive(Clone, Copy)]
+pub struct Configured<P> {
+    entry: P,
+    limits: ResourceLimits,
+}
+
+impl<P: ParseIt> Configured<P> {
+    pub(crate) fn new(entry: P, limits: ResourceLimits) -> Self {
+        Self { entry, limits }
+    }
+
+    fn input<'src>(&self, source: &'src str) -> ParserState<'src, P::Lexer> {
+        ParserState::with_limits(source, self.limits)
+    }
+}
+
+impl<'src, P> ParseEntry<'src, P::Lexer> for Configured<P>
+where
+    P: ParseIt + ParseEntry<'src, P::Lexer>,
+{
+    type Output = <P as ParseEntry<'src, P::Lexer>>::Output;
+
+    fn parse_rule(
+        &self,
+        input: &mut ParserState<'src, P::Lexer>,
+        (): (),
+    ) -> Result<Self::Output, Failure> {
+        self.entry.parse_rule(input, ())
+    }
+
+    fn recognize_rule(
+        &self,
+        input: &mut ParserState<'src, P::Lexer>,
+        (): (),
+    ) -> Result<(), Failure> {
+        self.entry.recognize_rule(input, ())
+    }
+}
+
+impl<P> ParseIt for Configured<P>
+where
+    P: ParseIt,
+    for<'src> P: ParseEntry<'src, P::Lexer>,
+{
+    type Lexer = P::Lexer;
+    type Output<'src> = <P as ParseEntry<'src, P::Lexer>>::Output;
+
+    fn resource_limits(&self) -> ResourceLimits {
+        self.limits
+    }
+
+    fn parse_stream<'src>(
+        &self,
+        input: &mut ParserState<'src, Self::Lexer>,
+    ) -> Result<Self::Output<'src>, Error> {
+        self.entry.parse_input(input, ())
+    }
+
+    fn parse<'src>(&self, source: &'src str) -> Result<Self::Output<'src>, Error> {
+        self.entry.parse_complete_input(&mut self.input(source), ())
+    }
+
+    fn check(&self, source: &str) -> Result<(), Error> {
+        self.entry.check_input(&self.input(source), ())
+    }
+
+    fn parse_prefix<'src>(&self, source: &'src str) -> Result<Prefix<Self::Output<'src>>, Error> {
+        self.entry.parse_prefix_input(&mut self.input(source), ())
+    }
+
+    fn parse_recovering<'src>(&self, source: &'src str) -> ParseReport<Self::Output<'src>> {
+        self.entry.recover_input(&mut self.input(source), || ())
+    }
+
+    fn parse_syntax<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
+        self.syntax_in_session(&self.input(source))
+    }
+
+    fn syntax_in_session<'src>(&self, input: &ParserState<'src, Self::Lexer>) -> SyntaxTree<'src> {
+        self.entry.syntax_input(input, || ())
+    }
+
+    fn parse_syntax_once<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
+        self.entry.syntax_once_input(&self.input(source), ())
     }
 }
 

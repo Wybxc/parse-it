@@ -360,6 +360,29 @@ pub(super) struct Construction {
     pub(super) recognition_action: bool,
 }
 
+impl Construction {
+    pub(super) fn capture_reads(&self) -> (bool, References) {
+        let mut names = self.used_names.clone();
+        let mut aggregate = self.uses_aggregate;
+        if let Some(predicate) = &self.predicate {
+            names.extend(&predicate.used_names);
+            aggregate |= predicate.uses_aggregate;
+        }
+        (aggregate, names)
+    }
+}
+
+/// Names read by subsequent grammar operations or by the enclosing predicate.
+pub(super) fn sequence_reads(parts: &[Node], mut later: References) -> Vec<References> {
+    let mut reads = Vec::with_capacity(parts.len());
+    for part in parts.iter().rev() {
+        reads.push(later.clone());
+        part.runtime_references(&mut later);
+    }
+    reads.reverse();
+    reads
+}
+
 pub(super) struct Predicate {
     pub(super) expression: Box<syn::Expr>,
     pub(super) uses_aggregate: bool,

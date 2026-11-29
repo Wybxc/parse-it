@@ -1,7 +1,7 @@
 mod fragments;
 mod modules;
 
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 use crate::hash::HashMap;
 
@@ -24,9 +24,6 @@ impl syn::parse::Parse for ParseIt {
 
             input.parse::<Token![mod]>()?;
             let mod_name = input.parse::<syn::Ident>()?;
-
-            let content;
-            syn::braced!(content in input);
 
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum ModType {
@@ -59,10 +56,32 @@ impl syn::parse::Parse for ParseIt {
             };
             match mod_type {
                 ModType::Parser => {
-                    let parser_mod = ParserMod::parse(attrs, mod_name, &content)?;
+                    let grammar = if input.peek(Token![;]) {
+                        input.parse::<Token![;]>()?;
+                        let (fragments, directory) = fragments::Fragments::module(
+                            Path::new("src"),
+                            &mod_name,
+                            &mut attrs,
+                            Vec::new(),
+                        )?
+                        .ok_or_else(|| {
+                            syn::Error::new(
+                                mod_name.span(),
+                                "could not find a .pit parser module; use a crate-relative #[path]",
+                            )
+                        })?;
+                        modules::read_fragments(fragments, &directory)?
+                    } else {
+                        let content;
+                        syn::braced!(content in input);
+                        modules::read(content.parse()?)?
+                    };
+                    let parser_mod = ParserMod::from_items(attrs, mod_name, grammar)?;
                     mods.push(Mod::Parser(parser_mod));
                 }
                 ModType::Lexer => {
+                    let content;
+                    syn::braced!(content in input);
                     let lexer_mod = LexerMod::parse(attrs, mod_name, &content)?;
                     mods.push(Mod::Lexer(lexer_mod));
                 }
@@ -161,7 +180,7 @@ pub struct ModuleConfig {
     pub lint_overrides: LintOverrides,
     pub longest_match: bool,
     pub lexer_backend: LexerBackend,
-    pub replay_lexer: bool,
+    pub replay_lexer: Option<bool>,
     pub defer_actions: bool,
 }
 
@@ -183,7 +202,7 @@ impl Default for ModuleConfig {
             lint_overrides: LintOverrides::default(),
             longest_match: true,
             lexer_backend: LexerBackend::Auto,
-            replay_lexer: false,
+            replay_lexer: None,
             defer_actions: false,
         }
     }
@@ -226,7 +245,7 @@ impl ModuleConfig {
                     } else if meta.path.is_ident("defer_actions") {
                         config.defer_actions = meta.value()?.parse::<syn::LitBool>()?.value;
                     } else if meta.path.is_ident("replay_lexer") {
-                        config.replay_lexer = meta.value()?.parse::<syn::LitBool>()?.value;
+                        config.replay_lexer = Some(meta.value()?.parse::<syn::LitBool>()?.value);
                     } else if meta.path.is_ident("lexer_backend") {
                         let value = meta.value()?.parse::<syn::LitStr>()?;
                         config.lexer_backend = match value.value().as_str() {
@@ -298,10 +317,10 @@ pub struct ParserMod {
 }
 
 impl ParserMod {
-    fn parse(
+    fn from_items(
         attrs: Vec<Attribute>,
         mod_name: syn::Ident,
-        content: syn::parse::ParseStream,
+        grammar: modules::GrammarItems,
     ) -> syn::Result<Self> {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
@@ -310,7 +329,7 @@ impl ParserMod {
             parsers,
             externals,
             modules,
-        } = modules::read(content.parse()?)?;
+        } = grammar;
         Ok(Self {
             attrs: common_attrs,
             items,

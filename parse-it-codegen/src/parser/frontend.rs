@@ -131,13 +131,6 @@ impl ParserMod {
                 references.visit_expr(&action);
                 let recognition_action =
                     environment.recognition && references.contains_name("recognition");
-                if let Some(predicate) = &predicate {
-                    references.visit_expr(&predicate.expression);
-                }
-                let uses_aggregate = rewrite.referred_self
-                    || predicate
-                        .as_ref()
-                        .is_some_and(|predicate| predicate.uses_aggregate);
 
                 branches.push(Node::new(
                     Kind::Construct(Construction {
@@ -145,7 +138,7 @@ impl ParserMod {
                         predicate,
                         action: Box::new(action),
                         fallible: alt.fallible,
-                        uses_aggregate,
+                        uses_aggregate: rewrite.referred_self,
                         used_names: references,
                         recognition_action,
                     }),
@@ -243,8 +236,8 @@ impl ParserMod {
             })
             .collect();
 
-        if self.config.defer_actions && !environment.active() && !self.config.debug {
-            super::derivation::select(&mut rules);
+        if self.config.defer_actions && !environment.transactional() && !self.config.debug {
+            super::derivation::select(&mut rules, environment);
         }
 
         if environment.transactional() {

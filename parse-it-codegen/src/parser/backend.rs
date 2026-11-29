@@ -8,7 +8,11 @@ use crate::syntax::{Recovery, RepairStrategy};
 
 use super::{
     capture::{generated, materialize, References, SequenceScope},
-    core::{Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId, Terminal},
+    core::{
+        sequence_reads, Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId,
+        Terminal,
+    },
+    derivation::demands,
     summary::disjoint_literal_heads,
 };
 
@@ -582,8 +586,13 @@ impl Rule {
         let mut emitter = Emitter {
             context,
             next_ident: 0,
-            checking,
-            deferred: self.deferred && !checking,
+            mode: if checking {
+                EmitMode::Check
+            } else if self.deferred {
+                EmitMode::Plan
+            } else {
+                EmitMode::Value
+            },
             rule_output: &self.output,
         };
         let parser = if self.iterative_prefix != 0
@@ -776,11 +785,25 @@ impl VisitMut for EntryLifetimes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitMode {
+    Value,
+    Check,
+    Plan,
+    // Suppress output while retaining the normal value path's effects and repair.
+    Discard,
+}
+
+impl EmitMode {
+    fn omits_values(self) -> bool {
+        matches!(self, Self::Check | Self::Discard)
+    }
+}
+
 struct Emitter<'a> {
     context: &'a Context,
     next_ident: usize,
-    checking: bool,
-    deferred: bool,
+    mode: EmitMode,
     rule_output: &'a syn::Type,
 }
 
@@ -791,15 +814,46 @@ impl Emitter<'_> {
         format_ident!("__parse_it_{}_{}", prefix, id, span = Span::mixed_site())
     }
 
+    fn arena(&self) -> TokenStream {
+        let memos = &self.context.memos;
+        quote!(&#memos.__derivation_arena)
+    }
+
+    fn node_in(
+        &mut self,
+        mode: EmitMode,
+        node: &Node,
+        state: &Ident,
+        strict_first: bool,
+    ) -> TokenStream {
+        let previous = std::mem::replace(&mut self.mode, mode);
+        let body = self.node(node, state, strict_first);
+        self.mode = previous;
+        body
+    }
+
     fn node(&mut self, node: &Node, state: &Ident, strict_first: bool) -> TokenStream {
+        if self.mode == EmitMode::Plan && node.captures.is_empty() {
+            return self.node_in(EmitMode::Discard, node, state, strict_first);
+        }
         let runtime = &self.context.crate_name;
         let span = node.span;
-        let silent = self.checking || node.captures.is_empty();
+        let checking = self.mode == EmitMode::Check;
+        let planning = self.mode == EmitMode::Plan;
+        let silent = self.mode.omits_values() || node.captures.is_empty();
         match &node.kind {
             Kind::Empty => quote_spanned! {span=> Ok::<(), #runtime::Failure>(()) },
             Kind::End => quote_spanned! {span=> #state.end() },
             Kind::Cut => quote_spanned! {span=> { #state.cut(); Ok::<(), #runtime::Failure>(()) } },
-            Kind::Terminal(terminal) => terminal.emit(state, runtime, span, silent),
+            Kind::Terminal(terminal) => {
+                let call = terminal.emit(state, runtime, span, silent);
+                if planning {
+                    let arena = self.arena();
+                    quote!(#call.map(|value| #runtime::memo::Derivation::copied(#arena, value)))
+                } else {
+                    call
+                }
+            }
             Kind::Expect {
                 site,
                 terminal,
@@ -822,7 +876,7 @@ impl Emitter<'_> {
                 }
             }
             Kind::Call(rule, arguments) => {
-                let function = rule_function(*rule, self.checking);
+                let function = rule_function(*rule, checking);
                 let memos = &self.context.memos;
                 let values = (0..arguments.len())
                     .map(|_| self.local("arg"))
@@ -831,13 +885,13 @@ impl Emitter<'_> {
                     .iter()
                     .map(|expr| self.context.with_effects(state, quote!(#expr)));
                 let materialize =
-                    (self.context.deferred[rule.0] && !self.checking && !self.deferred && !silent)
+                    (self.context.deferred[rule.0] && self.mode == EmitMode::Value && !silent)
                         .then(|| quote!(.map(|value| value.build())));
                 let call = quote_spanned! {span=> {
                     #(let #values = #args;)*
                     #function(#state, #memos #(, #values)*) #materialize
                 }};
-                discard(call, silent && !self.checking)
+                discard(call, silent && !checking)
             }
             Kind::External(id) => {
                 let external = &self.context.externals[id.0];
@@ -887,7 +941,7 @@ impl Emitter<'_> {
                 } else {
                     generated("repeat")
                 };
-                match bounds {
+                let repeat = match bounds {
                     Bounds::Optional => discard(
                         quote_spanned! {span=> #state.optional(|#fork| #body) },
                         silent,
@@ -917,6 +971,17 @@ impl Emitter<'_> {
                             #state.#method(#count, Some(#count), |#fork| #body)
                         }}
                     }
+                };
+                if planning {
+                    let arena = self.arena();
+                    let build = if matches!(bounds, Bounds::Optional) {
+                        quote!(optional)
+                    } else {
+                        quote!(repeated)
+                    };
+                    quote!(#repeat.map(|children| #runtime::memo::Derivation::#build(#arena, children)))
+                } else {
+                    repeat
                 }
             }
             Kind::Lookahead { body, positive } => {
@@ -944,20 +1009,37 @@ impl Emitter<'_> {
                 } else {
                     generated("separated")
                 };
-                quote_spanned! {span=>
+                let list = quote_spanned! {span=>
                     #state.#method(#required, #trailing, |#item_state| #item, |#separator_state| #separator)
+                };
+                if planning {
+                    let arena = self.arena();
+                    quote!(#list.map(|items| #runtime::memo::Derivation::repeated(#arena, items)))
+                } else {
+                    list
                 }
             }
             Kind::WithSpan { body, lexeme } => {
-                if self.checking {
+                if self.mode.omits_values() {
                     return self.node(body, state, true);
                 }
                 let start = self.local("start");
                 let value = self.local("spanned_value");
                 let range = self.local("range");
+                let has_value = !body.captures.is_empty();
                 let body = self.node(body, state, true);
+                let arena = self.arena();
                 let wrapped = if *lexeme {
-                    quote!(#state.source().get(#range.start..#range.end).expect("valid parser span"))
+                    let slice = quote!(#state.source().get(#range.start..#range.end).expect("valid parser span"));
+                    if planning {
+                        quote!(#runtime::memo::Derivation::copied(#arena, #slice))
+                    } else {
+                        slice
+                    }
+                } else if planning && has_value {
+                    quote!(#value.map(#arena, move |value| #runtime::Spanned { value, span: #range }))
+                } else if planning {
+                    quote!(#runtime::memo::Derivation::copied(#arena, #runtime::Spanned { value: (), span: #range }))
                 } else {
                     quote!(#runtime::Spanned { value: #value, span: #range })
                 };
@@ -974,8 +1056,14 @@ impl Emitter<'_> {
     }
 
     fn sequence(&mut self, parts: &[Node], state: &Ident, span: Span) -> TokenStream {
+        if self.mode == EmitMode::Plan {
+            return match parts {
+                [part] => self.node(part, state, true),
+                _ => self.plan_sequence(parts, state, None),
+            };
+        }
         let runtime = &self.context.crate_name;
-        let (bindings, slots) = self.sequence_parts(parts, state, !self.checking, None);
+        let (bindings, slots) = self.sequence_parts(parts, state, !self.mode.omits_values(), None);
         let output = materialize(slots);
         quote_spanned! {span=> (|| {
             #(#bindings)*
@@ -993,15 +1081,11 @@ impl Emitter<'_> {
         let runtime = &self.context.crate_name;
         let mut bindings = Vec::with_capacity(parts.len());
         let mut slots = Vec::new();
-        let mut later = action
-            .filter(|_| self.checking && !materialize_values)
+        let following = action
+            .filter(|_| self.mode.omits_values() && !materialize_values)
             .cloned()
             .unwrap_or_default();
-        let mut live_after = Vec::with_capacity(parts.len());
-        for part in parts.iter().rev() {
-            live_after.push(later.clone());
-            part.runtime_references(&mut later);
-        }
+        let live_after = sequence_reads(parts, following);
         let mut shadowed = crate::hash::HashSet::default();
         if materialize_values {
             let mut seen = crate::hash::HashSet::default();
@@ -1012,13 +1096,15 @@ impl Emitter<'_> {
             }
         }
 
-        let checking = self.checking;
-        for (part, later) in parts.iter().zip(live_after.iter().rev()) {
+        for (part, later) in parts.iter().zip(&live_after) {
             let need_binding = part.captures.needed_by(later);
-            self.checking = checking && !need_binding;
-            let child = self.node(part, state, true);
-            self.checking = checking;
-            let width = if checking && !need_binding {
+            let mode = if self.mode.omits_values() && need_binding {
+                EmitMode::Value
+            } else {
+                self.mode
+            };
+            let child = self.node_in(mode, part, state, true);
+            let width = if mode.omits_values() {
                 0
             } else {
                 part.captures.len()
@@ -1047,26 +1133,32 @@ impl Emitter<'_> {
     }
 
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
-        if self.deferred {
-            return self.construct_derivation(construction, state);
-        }
         let runtime = &self.context.crate_name;
-        let checking = self.checking;
+        let Kind::Sequence(parts) = &construction.body.kind else {
+            unreachable!("an action is attached to a production sequence");
+        };
+        if self.mode == EmitMode::Plan {
+            return self.plan_sequence(parts, state, Some(construction));
+        }
+        let checking = self.mode == EmitMode::Check;
         let needs_action = !checking || construction.fallible || construction.recognition_action;
         let (uses_aggregate, used_names) = if needs_action {
-            (construction.uses_aggregate, &construction.used_names)
+            construction.capture_reads()
         } else if let Some(predicate) = &construction.predicate {
-            (predicate.uses_aggregate, &predicate.used_names)
+            (predicate.uses_aggregate, predicate.used_names.clone())
         } else {
             return self.node(&construction.body, state, true);
         };
         let source_span = self.local("action_start");
-        let Kind::Sequence(parts) = &construction.body.kind else {
-            unreachable!("an action is attached to a production sequence");
+        let mode = if !needs_action && !uses_aggregate {
+            EmitMode::Check
+        } else {
+            EmitMode::Value
         };
-        self.checking = !needs_action && !uses_aggregate;
-        let (bindings, slots) = self.sequence_parts(parts, state, uses_aggregate, Some(used_names));
-        self.checking = checking;
+        let previous = std::mem::replace(&mut self.mode, mode);
+        let (bindings, slots) =
+            self.sequence_parts(parts, state, uses_aggregate, Some(&used_names));
+        self.mode = previous;
         let action = &construction.action;
         let checkpoint = (construction.predicate.is_some() || construction.fallible)
             .then(|| quote!(let #source_span = #state.cursor();));
@@ -1076,7 +1168,7 @@ impl Emitter<'_> {
             let bind = construction
                 .body
                 .captures
-                .bind_action(&matched, true, used_names, runtime);
+                .bind_action(&matched, true, &used_names, runtime);
             quote!(let #matched = #aggregate; #bind)
         });
         let verify = construction.predicate.as_ref().map(|predicate| {
@@ -1093,13 +1185,13 @@ impl Emitter<'_> {
             let value = quote! {
                 #action.map_err(|error| #runtime::Failure::semantic(#state.span_since(#source_span), error))
             };
-            if self.checking {
+            if checking {
                 let output = self.rule_output;
                 quote! { let _: #output = #value?; Ok::<(), #runtime::Failure>(()) }
             } else {
                 value
             }
-        } else if self.checking {
+        } else if checking {
             if construction.recognition_action {
                 let output = self.rule_output;
                 quote! { let _: #output = #action; Ok::<(), #runtime::Failure>(()) }
@@ -1118,64 +1210,99 @@ impl Emitter<'_> {
         })()}
     }
 
-    fn construct_derivation(&mut self, construction: &Construction, state: &Ident) -> TokenStream {
+    fn plan_sequence(
+        &mut self,
+        parts: &[Node],
+        state: &Ident,
+        construction: Option<&Construction>,
+    ) -> TokenStream {
         let runtime = &self.context.crate_name;
-        let memos = &self.context.memos;
-        let Kind::Sequence(parts) = &construction.body.kind else {
-            unreachable!()
-        };
+        let arena = self.arena();
         let tasks = self.local("tasks");
         let finish = self.local("finish");
-        let matched = self.local("matched");
+        let checkpoint = self.local("predicate_start");
         let mut parse = Vec::new();
         let mut prepare = Vec::new();
+        let mut unpack = Vec::new();
         let mut jobs = Vec::new();
         let mut slots = Vec::new();
-        for part in parts {
-            let child = self.node(part, state, true);
-            if part.captures.is_empty() {
-                parse.push(quote!(#child?;));
-                continue;
-            }
-            let value = self.local("part");
-            parse.push(quote!(let #value = #child?;));
-            match &part.kind {
-                Kind::Call(..) => {
-                    let slot = self.local("slot");
-                    let job = self.local("job");
-                    prepare.push(quote!(let (#slot, #job) = #value.job();));
+        for (part, demand) in parts.iter().zip(demands(parts, construction)) {
+            let width = part.captures.len();
+            if demand.output {
+                let child = self.node(part, state, true);
+                let plan = self.local("part");
+                let slot = self.local("slot");
+                let job = self.local("job");
+                parse.push(quote!(let #plan = #child?;));
+                prepare.push(quote!(let (#slot, #job) = #plan.job();));
+                if width == 1 {
                     slots.push(quote!(#slot.take()));
-                    jobs.push(job);
+                } else {
+                    // Unpack an anonymous group without packing its slots into
+                    // a single capture for the enclosing sequence.
+                    let values = (0..width).map(|_| self.local("field")).collect::<Vec<_>>();
+                    slots.extend(values.iter().map(|value| quote!(#value)));
+                    let pattern = materialize(values.iter().map(|value| quote!(#value)).collect());
+                    unpack.push(quote!(let #pattern = #slot.take();));
                 }
-                Kind::Bind(inner) if matches!(inner.kind, Kind::Call(..)) => {
-                    let slot = self.local("slot");
-                    let job = self.local("job");
-                    prepare.push(quote!(let (#slot, #job) = #value.job();));
-                    slots.push(quote!(#slot.take()));
-                    jobs.push(job);
+                jobs.push(job);
+            } else {
+                if demand.recognition {
+                    let child = self.node_in(EmitMode::Value, part, state, true);
+                    let storage = (0..width).map(|_| self.local("immediate")).collect();
+                    let scope = SequenceScope {
+                        materialize: false,
+                        later: &demand.reads,
+                        action: None,
+                        shadowed: &Default::default(),
+                    };
+                    let binding = part.captures.bind_sequence(storage, &scope, runtime);
+                    let pattern = binding.pattern;
+                    parse.push(quote!(let #pattern = #child?;));
+                } else {
+                    let child = self.node_in(EmitMode::Discard, part, state, true);
+                    parse.push(quote!(#child?;));
                 }
-                _ => slots.push(quote!(#value)),
+                slots.extend((0..width).map(|_| quote!(())));
             }
         }
         jobs.reverse();
         let aggregate = materialize(slots);
-        let bind = construction.body.captures.bind_action(
-            &matched,
-            construction.uses_aggregate,
-            &construction.used_names,
-            runtime,
-        );
-        let action = &construction.action;
+        let action = if let Some(construction) = construction {
+            let matched = self.local("matched");
+            let bind = construction.body.captures.bind_action(
+                &matched,
+                construction.uses_aggregate,
+                &construction.used_names,
+                runtime,
+            );
+            let expression = &construction.action;
+            quote!({ let #matched = #aggregate; #bind (|| #expression)() })
+        } else {
+            aggregate
+        };
+        let predicate = construction.and_then(|construction| construction.predicate.as_ref());
+        let start = predicate.map(|_| quote!(let #checkpoint = #state.cursor();));
+        let verify = predicate.map(|predicate| {
+            let expression = &predicate.expression;
+            let test = self.context.with_effects(state, quote!((|| #expression)()));
+            quote! {
+                if !(#test) {
+                    return Err(#state.reject_predicate(#checkpoint));
+                }
+            }
+        });
         quote! { (|| {
+            #start
             #(#parse)*
+            #verify
             Ok::<_, #runtime::Failure>(#runtime::memo::Derivation::new(
-                &#memos.__derivation_arena,
+                #arena,
                 move |#tasks, #finish| {
                     #(#prepare)*
                     #tasks.finish(move || {
-                        let #matched = #aggregate;
-                        #bind
-                        #finish((|| #action)());
+                        #(#unpack)*
+                        #finish(#action);
                     });
                     #(#tasks.push(#jobs);)*
                 },
@@ -1197,7 +1324,7 @@ impl Emitter<'_> {
         let fork = self.local("extension");
         let mut suffixes = Vec::new();
 
-        if self.checking {
+        if self.mode == EmitMode::Check {
             for branch in &branches[..rule.iterative_prefix] {
                 let (_, suffix) = branch
                     .iterative_suffix(rule.id)

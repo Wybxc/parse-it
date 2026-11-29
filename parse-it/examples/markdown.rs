@@ -1,4 +1,4 @@
-//! Top-level fenced code blocks from CommonMark 0.31.2, with other lines preserved as text.
+//! Top-level CommonMark 0.31.2 fenced blocks and ATX headings, with raw inline text.
 
 use std::borrow::Cow;
 
@@ -11,10 +11,24 @@ pub struct Options {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Block<'src> {
     Text(&'src str),
+    Heading {
+        level: usize,
+        contents: &'src str,
+    },
     Code {
         language: &'src str,
         contents: Cow<'src, str>,
     },
+}
+
+fn heading_contents(tail: &str) -> &str {
+    let content = tail.trim_end_matches([' ', '\t']);
+    let prefix = content.trim_end_matches('#');
+    if prefix.len() < content.len() && prefix.ends_with([' ', '\t']) {
+        prefix.trim_matches([' ', '\t'])
+    } else {
+        content.trim_start_matches([' ', '\t'])
+    }
 }
 
 struct Fence<'src> {
@@ -67,8 +81,9 @@ fn code_contents(source: &str, indent: usize) -> Cow<'_, str> {
 
 parse_it! {
     #[parser]
+    #[parse_it(defer_actions = true)]
     mod grammar {
-        use super::{code_contents, Block, Fence, Options};
+        use super::{code_contents, heading_contents, Block, Fence, Options};
         type Lexer = parse_it::CharLexer;
         type Context = Options;
 
@@ -78,7 +93,14 @@ parse_it! {
             open:OpenFence contents:Lexeme<(!CloseFence(open.marker, open.width) Line)*>
                 [~CloseFence(open.marker, open.width) | end]
                 => Block::Code { language: open.language, contents: code_contents(contents, open.indent) },
+            Heading => self,
             Lexeme<Line> => Block::Text(self),
+        }
+
+        Heading -> Block<'src> {
+            ' '{0,3} marks:Lexeme<'#'{1,6}>
+                contents:Lexeme<([' ' | '\t'] (!Eol ~<char>)*)?> [~Eol | end]
+                => Block::Heading { level: marks.len(), contents: heading_contents(contents) },
         }
 
         OpenFence -> Fence<'src> {
@@ -168,9 +190,105 @@ mod tests {
     }
 
     #[test]
-    fn published_commonmark_fenced_blocks() {
+    fn headings_borrow_raw_inline_text_at_line_endings_and_eof() {
+        let source = "  ##\talpha #  \r\n# beta#\r### \\##\n   #";
+        let parser = grammar::Document::default();
+        let options = Options { fences: true };
+        let blocks = parser.parse_with_context(source, &options).unwrap();
+        assert_eq!(
+            blocks,
+            [
+                Block::Heading {
+                    level: 2,
+                    contents: "alpha"
+                },
+                Block::Heading {
+                    level: 1,
+                    contents: "beta#"
+                },
+                Block::Heading {
+                    level: 3,
+                    contents: "\\##"
+                },
+                Block::Heading {
+                    level: 1,
+                    contents: ""
+                },
+            ]
+        );
+        let tree = parser.parse_syntax_with_context(source, &options);
+        assert!(tree.is_complete() && tree.diagnostics().is_empty());
+        assert_eq!(tree.source(), source);
+    }
+
+    fn conformance_cases(mut verify: impl FnMut(&str, &str, &str, &str)) -> bool {
         use json_fixture::JsonValue;
 
+        let Some(path) = std::env::var_os("PARSE_IT_COMMONMARK_SPEC") else {
+            return false;
+        };
+        let corpus = std::fs::read_to_string(path).expect("read CommonMark conformance corpus");
+        let JsonValue::Array(examples) = json_fixture::parser().parse(&corpus).unwrap() else {
+            panic!("expected the CommonMark spec example array");
+        };
+        for example in examples {
+            let JsonValue::Object(fields) = example else {
+                panic!("expected a CommonMark spec example");
+            };
+            let get = |key: &str| &fields.iter().find(|(name, _)| name == key).unwrap().1;
+            let (
+                JsonValue::String(section),
+                JsonValue::Number(number),
+                JsonValue::String(source),
+                JsonValue::String(html),
+            ) = (get("section"), get("example"), get("markdown"), get("html"))
+            else {
+                panic!("expected a named CommonMark spec example with reference HTML");
+            };
+            verify(section, number, source, html);
+        }
+        true
+    }
+
+    #[test]
+    fn published_commonmark_atx_headings() {
+        let options = Options { fences: true };
+        let parser = grammar::Document::default();
+        let mut tested = 0;
+        if conformance_cases(|section, number, source, html| {
+            if section != "ATX headings" {
+                return;
+            }
+            let blocks = parser.parse_with_context(source, &options).unwrap();
+            let levels: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Heading { level, .. } => Some(*level),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = html
+                .lines()
+                .filter_map(|line| {
+                    let [digit, b'>', ..] = line.strip_prefix("<h")?.as_bytes() else {
+                        return None;
+                    };
+                    (b'1'..=b'6')
+                        .contains(digit)
+                        .then(|| usize::from(digit - b'0'))
+                })
+                .collect();
+            assert_eq!(levels, expected, "case {number} for {source:?}");
+            parser.check_with_context(source, &options).unwrap();
+            tested += 1;
+        }) {
+            assert_eq!(tested, 18);
+            eprintln!("CommonMark passed {tested} ATX heading level cases");
+        }
+    }
+
+    #[test]
+    fn published_commonmark_fenced_blocks() {
         fn escape(text: &str) -> String {
             text.replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -178,35 +296,14 @@ mod tests {
                 .replace('"', "&quot;")
         }
 
-        let Some(path) = std::env::var_os("PARSE_IT_COMMONMARK_SPEC") else {
-            return;
-        };
-        let corpus = std::fs::read_to_string(path).expect("read CommonMark conformance corpus");
-        let JsonValue::Array(examples) = json_fixture::parser().parse(&corpus).unwrap() else {
-            panic!("expected the CommonMark spec example array");
-        };
         let options = Options { fences: true };
         let parser = grammar::Document::default();
         let mut tested = 0;
-        for example in examples {
-            let JsonValue::Object(fields) = example else {
-                panic!("expected a CommonMark spec example");
-            };
-            let get = |key: &str| &fields.iter().find(|(name, _)| name == key).unwrap().1;
-            let (JsonValue::String(section), JsonValue::Number(number)) =
-                (get("section"), get("example"))
-            else {
-                panic!("expected a section name and example number");
-            };
-            if section != "Fenced code blocks" || *number == "128" {
+        if conformance_cases(|section, number, source, html| {
+            if section != "Fenced code blocks" || number == "128" {
                 // Example 128 is a fence in a block quote.
-                continue;
+                return;
             }
-            let (JsonValue::String(source), JsonValue::String(html)) =
-                (get("markdown"), get("html"))
-            else {
-                panic!("expected Markdown and its reference HTML");
-            };
             let blocks = parser.parse_with_context(source, &options).unwrap();
             parser.check_with_context(source, &options).unwrap();
             let tree = parser.parse_syntax_with_context(source, &options);
@@ -234,7 +331,7 @@ mod tests {
             // Example 134 is an indented block, with no fenced block.
             let expected: Vec<_> = html
                 .match_indices("<pre><code")
-                .filter(|_| *number != "134")
+                .filter(|_| number != "134")
                 .map(|(start, _)| {
                     let tail = &html[start..];
                     let close = "</code></pre>";
@@ -244,8 +341,9 @@ mod tests {
                 .collect();
             assert_eq!(fenced, expected, "case {number} for {source:?}");
             tested += 1;
+        }) {
+            assert_eq!(tested, 28);
+            eprintln!("CommonMark passed {tested} top-level fenced-block cases");
         }
-        assert_eq!(tested, 28);
-        eprintln!("CommonMark passed {tested} top-level fenced-block cases");
     }
 }

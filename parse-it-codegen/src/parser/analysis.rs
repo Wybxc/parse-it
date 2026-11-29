@@ -194,10 +194,10 @@ impl ParserMod {
                     let Kind::Construct(action) = &node.kind else {
                         return;
                     };
-                    if action.uses_aggregate {
+                    let (aggregate, mut uses) = action.capture_reads();
+                    if aggregate {
                         return;
                     }
-                    let mut uses = action.used_names.clone();
                     action.body.runtime_references(&mut uses);
                     for name in action.body.captures.names() {
                         if !name.to_string().starts_with('_') && !uses.contains(&name) {

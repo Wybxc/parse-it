@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use parse_it::{parse_it, LexIt, LexerState, ParseIt};
+use parse_it::{parse_it, LexIt, LexerState, ParseIt, Span, SyntaxSession};
 
 #[allow(dead_code)]
 #[path = "../examples/json.rs"]
@@ -59,6 +59,15 @@ macro_rules! mutual {
                     prior:A 'b' => ChainValue(Some(Box::new(prior))),
                     'y' => ChainValue(None),
                 }
+                pub Dependent -> Vec<parse_it::Spanned<String>> {
+                    count:Length ':' values:Batch(count) '!' => values,
+                    count:Length ':' values:Batch(count) '?' => values,
+                }
+                Length -> usize { Lexeme<'1' '0' '2' '4'> => 1024, }
+                Batch(count: usize) -> Vec<parse_it::Spanned<String>> {
+                    Spanned<Word>{count} => self,
+                }
+                Word -> String { 'a' => "word".to_owned(), }
             }
         }
     };
@@ -106,6 +115,9 @@ parse_it! {
         }
 
         pub Damaged -> Vec<bool> { Statement* => self, }
+
+        pub Editor -> () { Character* => (), }
+        Character -> () { ['a' | 'é'] => (), }
 
         #[recover(until(';'), with = false)]
         Statement -> bool { 'a' '=' 'b' ';' => true, }
@@ -178,6 +190,53 @@ fn main() {
     measure("mutual/deferred tree", count, || {
         deferred.parse(black_box(&mutual_source)).unwrap()
     });
+
+    let dependent = "1024:".to_owned() + &"a".repeat(1024) + "?";
+    let eager = eager::Dependent::default();
+    let deferred = deferred::Dependent::default();
+    assert_eq!(
+        eager.parse(&dependent).unwrap(),
+        deferred.parse(&dependent).unwrap()
+    );
+    measure("dependent/eager", count, || {
+        eager.parse(black_box(&dependent)).unwrap()
+    });
+    measure("dependent/deferred", count, || {
+        deferred.parse(black_box(&dependent)).unwrap()
+    });
+
+    let parser = grammars::Editor::default();
+    let before = "a".repeat(4096);
+    let after = "é".to_owned() + &before;
+    let replacement = |current: &str| {
+        if current == before {
+            (after.as_str(), Span::empty(0))
+        } else {
+            (before.as_str(), Span { start: 0, end: 2 })
+        }
+    };
+    let mut session = SyntaxSession::new(parser);
+    let mut relocated = session.parse(&before);
+    let mut fresh = parser.parse_syntax(&before);
+    measure("syntax/full", count, || {
+        parser.parse_syntax(black_box(&after))
+    });
+    measure("syntax/fresh edit", count, || {
+        let (next, replaced) = replacement(fresh.source());
+        fresh = fresh
+            .reparse_with(black_box(next), replaced, |source| {
+                parser.parse_syntax(source)
+            })
+            .unwrap();
+    });
+    measure("syntax/relocated edit", count, || {
+        let (next, replaced) = replacement(relocated.source());
+        relocated = session
+            .reparse(&relocated, black_box(next), replaced)
+            .unwrap();
+        session.reuse()
+    });
+    assert_eq!(relocated.root(), fresh.root());
 
     measure("json/parse", count, || {
         json.parse(black_box(&document)).unwrap()

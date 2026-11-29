@@ -140,3 +140,27 @@ fn native_output_inference_keeps_the_defining_runtime_path() {
     assert_eq!(parsed.value, 'b');
     assert_eq!(parsed.span, parse_it::Span { start: 0, end: 1 });
 }
+
+parse_it! {
+    #[parser]
+    #[path = "tests/fixtures/file-grammar/root.pit"]
+    mod from_file;
+
+    #[parser]
+    mod files {
+        type Lexer = parse_it::CharLexer;
+
+        #[path = "tests/fixtures/file-grammar/mod.pit"]
+        pub mod word;
+        use word::Word;
+
+        pub Pair { Word Word => self, }
+    }
+}
+
+#[test]
+fn grammar_file_modules_keep_nested_imports_and_public_entries() {
+    assert_eq!(from_file::Word::default().parse("c").unwrap(), 'c');
+    assert_eq!(files::word::Word::default().parse("x").unwrap(), 'x');
+    assert_eq!(files::Pair::default().parse("xy").unwrap(), ('x', 'y'));
+}

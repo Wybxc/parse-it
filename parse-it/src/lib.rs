@@ -95,6 +95,11 @@ pub trait LexIt {
     /// the full source records a dependency on its end.
     const REPLAYABLE: bool = false;
 
+    /// Internal contract for stable one-Unicode-scalar event boundaries.
+    /// Every scalar must produce one ordinary token covering only itself.
+    #[doc(hidden)]
+    const RELOCATABLE_CHAR_EVENTS: bool = false;
+
     /// Create a fresh lexer instance.
     fn new() -> Self;
 
@@ -138,6 +143,22 @@ pub trait ParseIt {
     /// println!("{value}");
     /// ```
     type Output<'src>;
+
+    /// Set resource limits for this generated ordinary entry's source-based methods.
+    ///
+    /// A caller supplying an existing stream keeps that stream's own limits.
+    fn with_limits(self, limits: ResourceLimits) -> parser::Configured<Self>
+    where
+        Self: Sized,
+        for<'src> Self: parser::ParseEntry<'src, Self::Lexer>,
+    {
+        parser::Configured::new(self, limits)
+    }
+
+    #[doc(hidden)]
+    fn resource_limits(&self) -> ResourceLimits {
+        ResourceLimits::default()
+    }
 
     /// Parse from an existing input session.
     fn parse_stream<'src>(

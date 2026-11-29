@@ -1,7 +1,8 @@
 use std::cell::Cell;
 
 use parse_it::{
-    parse_it, replay_argument, CharLexer, ParseEntry, ParserState, Span, TruncateState,
+    parse_it, replay_argument, CharLexer, ErrorKind, ParseEntry, ParseIt, ParserState,
+    ResourceLimits, Span, SyntaxSession, TruncateState,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -38,6 +39,43 @@ parse_it! {
             },
         }
     }
+
+    #[parser]
+    mod limits {
+        type Lexer = parse_it::CharLexer;
+        pub Nested -> () { '(' Nested ')' => (), 'a' => (), }
+    }
+}
+
+#[test]
+fn a_configured_entry_applies_limits_to_each_source_mode() {
+    let source = "((a))";
+    let parser = limits::Nested::default().with_limits(ResourceLimits {
+        max_rule_depth: 2,
+        ..ResourceLimits::default()
+    });
+    for error in [
+        parser.parse(source).unwrap_err(),
+        parser.parse_prefix(source).unwrap_err(),
+        parser.check(source).unwrap_err(),
+        parser.parse_recovering(source).errors.remove(0),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    }
+    let mut session = SyntaxSession::new(parser);
+    for tree in [
+        parser.parse_syntax(source),
+        parser.parse_syntax_once(source),
+        session.parse(source),
+    ] {
+        assert!(!tree.is_complete());
+        assert_eq!(tree.diagnostics()[0].code, Some(ErrorKind::ResourceLimit));
+    }
+
+    let mut supplied = ParserState::new(source);
+    assert!(parser.parse_stream(&mut supplied).is_ok());
+    assert!(supplied.is_empty());
+    assert!(ParseEntry::check_input(&parser, &ParserState::new(source), ()).is_ok());
 }
 
 #[test]

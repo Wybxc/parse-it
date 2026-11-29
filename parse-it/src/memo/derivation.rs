@@ -72,6 +72,48 @@ impl<'src, T: 'src> Derivation<'src, T> {
         Self(expand)
     }
 
+    pub fn copied(arena: &DerivationArena<'src>, value: T) -> Self
+    where
+        T: Copy,
+    {
+        Self::new(arena, move |_, finish| finish(value))
+    }
+
+    pub fn map<U: 'src>(
+        self,
+        arena: &DerivationArena<'src>,
+        convert: impl Fn(T) -> U + Copy + 'src,
+    ) -> Derivation<'src, U> {
+        Derivation::new(arena, move |tasks, finish| {
+            let (value, job) = self.job();
+            tasks.finish(move || finish(convert(value.take())));
+            tasks.push(job);
+        })
+    }
+
+    pub fn optional(
+        arena: &DerivationArena<'src>,
+        child: Option<Self>,
+    ) -> Derivation<'src, Option<T>> {
+        match child {
+            Some(child) => child.map(arena, Some),
+            None => Derivation::new(arena, |_, finish| finish(None)),
+        }
+    }
+
+    pub fn repeated(
+        arena: &DerivationArena<'src>,
+        children: Vec<Self>,
+    ) -> Derivation<'src, Vec<T>> {
+        Derivation::new(arena, move |tasks, finish| {
+            let (values, jobs): (Vec<_>, Vec<_>) = children.iter().map(Self::job).unzip();
+            tasks.finish(move || finish(values.into_iter().map(|value| value.take()).collect()));
+            for job in jobs.into_iter().rev() {
+                tasks.push(job);
+            }
+        })
+    }
+
     pub fn job(&self) -> (Value<T>, Job<'src>) {
         let value = Rc::new(RefCell::new(None));
         let result = value.clone();

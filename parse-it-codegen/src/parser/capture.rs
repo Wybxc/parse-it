@@ -214,6 +214,10 @@ pub(super) struct References {
 }
 
 impl References {
+    pub(super) fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
@@ -318,7 +322,11 @@ impl<'ast> Visit<'ast> for References {
         }
     }
 
-    fn visit_item(&mut self, _: &'ast syn::Item) {}
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if let syn::Item::Macro(mac) = item {
+            self.visit_tokens(mac.mac.tokens.clone());
+        }
+    }
 }
 
 pub(super) fn generated(name: &str) -> syn::Ident {

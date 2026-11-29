@@ -14,7 +14,7 @@ pub struct Context {
     debug: bool,
     longest_match: bool,
     backend: LexerBackend,
-    replay_lexer: bool,
+    replay_lexer: Option<bool>,
 }
 
 impl Middle {
@@ -51,7 +51,12 @@ impl Middle {
 
 impl LexerImpl {
     pub fn expand(self, ctx: &Context) -> Result<TokenStream, TokenStream> {
-        let replay_lexer = ctx.replay_lexer && !ctx.debug;
+        let replay_lexer = !ctx.debug
+            && ctx.replay_lexer.unwrap_or_else(|| {
+                self.rules.iter().all(|rule| {
+                    rule.actions.0.replayable() && rule.actions.1.iter().all(Action::replayable)
+                })
+            });
         let name = self.name;
         let vis = self.vis;
         let inputs = self.inputs;
@@ -321,6 +326,23 @@ impl VisitMut for ExpandLexMacroVisitor {
 }
 
 impl Action {
+    fn replayable(&self) -> bool {
+        fn repeatable(expression: &syn::Expr) -> bool {
+            match expression {
+                syn::Expr::Lit(_) => true,
+                syn::Expr::Path(path) => path.path.is_ident(&capture_ident()),
+                syn::Expr::Tuple(tuple) => tuple.elems.iter().all(repeatable),
+                syn::Expr::Group(group) => repeatable(&group.expr),
+                syn::Expr::Paren(paren) => repeatable(&paren.expr),
+                syn::Expr::Continue(value) => value.label.is_none(),
+                syn::Expr::Break(value) => value.label.is_none() && value.expr.is_none(),
+                _ => false,
+            }
+        }
+
+        !self.fallible && repeatable(&self.action)
+    }
+
     pub fn expand(&self, ctx: &Context) -> Result<(TokenStream, TokenStream), TokenStream> {
         let mut action = self.action.clone();
 
