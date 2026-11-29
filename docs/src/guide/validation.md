@@ -31,7 +31,8 @@ are covered by the generated-parser integration tests.
 The Rust-like language example has a seeded UTF-8 mutation test. Set
 `PARSE_IT_FUZZ_SEED` to replay a seed and `PARSE_IT_FUZZ_CASES` to change the
 number of cases. It checks strict and recovery agreement, syntax losslessness,
-and diagnostic range validity after Unicode and token edits.
+and diagnostic range validity after Unicode and token edits. It also
+compares the updated CST with a fresh parse after each edit.
 
 ```sh
 PARSE_IT_FUZZ_SEED=1254 PARSE_IT_FUZZ_CASES=20000 \

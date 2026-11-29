@@ -182,6 +182,25 @@ mod tests {
                 assert!(report.errors.is_empty(), "{source:?}");
             }
             let tree = parser.parse_syntax(&source);
+            let mut boundaries = source.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
+            boundaries.push(source.len());
+            let start = next(&mut seed) % boundaries.len();
+            let end = start + next(&mut seed) % (boundaries.len() - start);
+            let span = Span {
+                start: boundaries[start],
+                end: boundaries[end],
+            };
+            let mut edited = source.clone();
+            let replacement = alphabet[next(&mut seed) % alphabet.len()];
+            edited.replace_range(span.start..span.end, replacement.encode_utf8(&mut [0; 4]));
+            let updated = tree
+                .reparse_with(&edited, span, |source| parser.parse_syntax(source))
+                .unwrap();
+            let fresh = parser.parse_syntax(&edited);
+            assert_eq!(updated.root(), fresh.root(), "{source:?} -> {edited:?}");
+            assert_eq!(updated.diagnostics(), fresh.diagnostics());
+            assert_eq!(updated.is_complete(), fresh.is_complete());
+
             assert_eq!(tree.is_complete(), report.output.is_some(), "{source:?}");
             assert_eq!(
                 tree.diagnostics(),

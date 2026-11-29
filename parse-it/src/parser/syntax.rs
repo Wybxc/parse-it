@@ -1,4 +1,10 @@
+mod edit;
+
+pub use edit::{SyntaxEditError, SyntaxTokenId};
+
 use std::{ops::Range, sync::Arc};
+
+use rustc_hash::FxHashMap;
 
 use crate::{Diagnostic, Expected, Span};
 
@@ -79,6 +85,8 @@ pub struct DependencyRange {
 #[derive(Debug, Clone)]
 pub struct SyntaxTree<'src> {
     source: &'src str,
+    session: usize,
+    token_origins: FxHashMap<TokenIndex, SyntaxTokenId>,
     root: Arc<GreenNode>,
     diagnostics: Vec<Diagnostic>,
     complete: bool,
@@ -112,6 +120,7 @@ impl<'src> SyntaxTree<'src> {
 
     pub(super) fn build(
         source: &'src str,
+        session: usize,
         events: Vec<Event>,
         diagnostics: Vec<Diagnostic>,
         dependency: DependencyRange,
@@ -158,6 +167,8 @@ impl<'src> SyntaxTree<'src> {
         debug_assert!(builder.stack.is_empty());
         Self {
             source,
+            session,
+            token_origins: FxHashMap::default(),
             root,
             diagnostics,
             complete,

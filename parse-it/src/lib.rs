@@ -70,8 +70,8 @@ pub use crate::{
     parser::{
         Checkpoint, DependencyRange, Diagnostic, Error, ErrorKind, Expected, Failure, GreenNode,
         IntoDiagnostic, Label, ParseReport, ParserState, Prefix, Repair, ResourceLimits, Severity,
-        SourceLocation, Spanned, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree,
-        TokenIndex,
+        SourceLocation, Spanned, SyntaxEditError, SyntaxElement, SyntaxToken, SyntaxTokenId,
+        SyntaxTokenKind, SyntaxTree, TokenIndex,
     },
 };
 

@@ -1,4 +1,9 @@
-use parse_it::{parse_it, GreenNode, ParseIt, SyntaxElement, SyntaxToken, SyntaxTokenKind};
+use std::sync::Arc;
+
+use parse_it::{
+    parse_it, GreenNode, ParseIt, Span, SyntaxEditError, SyntaxElement, SyntaxToken,
+    SyntaxTokenKind,
+};
 
 fn overlapping_fork(input: &mut parse_it::ParseInput<'_>) -> Result<(), parse_it::Failure> {
     let mut fork = input.fork();
@@ -46,6 +51,12 @@ parse_it! {
             Item ';' => (),
         }
         pub Probe -> () { &(Item ';' Item) Item => (), }
+        pub Document -> () { Piece* => (), }
+        pub ObservedDocument -> () { Observed ';' Item ';' => (), }
+
+        #[recover(until(';'), with = ())]
+        Piece -> () { Item ';' => (), }
+        Observed -> () { &('x' ';' Item) 'x' => (), }
 
         Item -> () { ['x' | 'y' | 'é'] => (), }
         Lost -> () { Item => (), }
@@ -174,5 +185,97 @@ fn advancing_a_handwritten_parser_over_an_overlapping_fork_keeps_each_byte_once(
             .map(|token| &source[token.span.start..token.span.end])
             .collect::<String>(),
         source
+    );
+}
+
+#[test]
+fn syntax_edit_reuses_prefix_nodes_and_carries_shifted_token_identities() {
+    let parser = grammar::Document::default();
+    let old = parser.parse_syntax("x;é;y;");
+    let source = "x;é;x;y;";
+    let updated = old
+        .reparse_with(source, Span::empty(5), |source| parser.parse_syntax(source))
+        .unwrap();
+    let fresh = parser.parse_syntax(source);
+    assert_eq!(updated.root(), fresh.root());
+    assert_eq!(updated.diagnostics(), fresh.diagnostics());
+    assert_eq!(updated.is_complete(), fresh.is_complete());
+
+    let [SyntaxElement::Node(old_program)] = old.root().children() else {
+        panic!("expected the original document");
+    };
+    let [SyntaxElement::Node(new_program)] = updated.root().children() else {
+        panic!("expected the updated document");
+    };
+    for (old, new) in old_program
+        .children()
+        .iter()
+        .zip(new_program.children())
+        .take(2)
+    {
+        let (SyntaxElement::Node(old), SyntaxElement::Node(new)) = (old, new) else {
+            panic!("expected piece nodes");
+        };
+        assert!(Arc::ptr_eq(old, new));
+    }
+
+    let mut old_tokens = Vec::new();
+    let mut new_tokens = Vec::new();
+    leaves(old.root(), &mut old_tokens, &mut Vec::new(), &mut 0);
+    leaves(updated.root(), &mut new_tokens, &mut Vec::new(), &mut 0);
+    assert_eq!(old.token_id(old_tokens[4]), updated.token_id(new_tokens[6]));
+    assert_ne!(old_tokens[4].index, new_tokens[6].index);
+    assert_ne!(old.token_id(old_tokens[0]), updated.token_id(new_tokens[4]));
+
+    let removed = updated
+        .reparse_with(old.source(), Span { start: 5, end: 7 }, |source| {
+            parser.parse_syntax(source)
+        })
+        .unwrap();
+    let mut restored_tokens = Vec::new();
+    leaves(
+        removed.root(),
+        &mut restored_tokens,
+        &mut Vec::new(),
+        &mut 0,
+    );
+    assert_eq!(
+        old.token_id(old_tokens[4]),
+        removed.token_id(restored_tokens[4])
+    );
+    assert_eq!(old.root(), removed.root());
+}
+
+#[test]
+fn an_edit_invalidates_nodes_that_inspected_the_change_and_checks_utf8() {
+    let parser = grammar::ObservedDocument::default();
+    let old = parser.parse_syntax("x;y;");
+    let replaced = Span { start: 2, end: 3 };
+    let updated = old
+        .reparse_with("x;é;", replaced, |source| parser.parse_syntax(source))
+        .unwrap();
+    let observed = |tree: &parse_it::SyntaxTree<'_>| {
+        let [SyntaxElement::Node(document)] = tree.root().children() else {
+            panic!("expected an observed document");
+        };
+        let SyntaxElement::Node(observed) = &document.children()[0] else {
+            panic!("expected a lookahead rule");
+        };
+        observed.clone()
+    };
+    assert_eq!(observed(&old), observed(&updated));
+    assert!(!Arc::ptr_eq(&observed(&old), &observed(&updated)));
+    assert_eq!(
+        updated
+            .reparse_with("x;y;", Span::empty(3), |_| panic!(
+                "invalid edit must not parse"
+            ))
+            .unwrap_err(),
+        SyntaxEditError::InvalidEdit
+    );
+    assert_eq!(
+        old.reparse_with("x;é;", replaced, |_| parser.parse_syntax("x;y;"))
+            .unwrap_err(),
+        SyntaxEditError::SourceMismatch
     );
 }

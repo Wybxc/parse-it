@@ -14,7 +14,8 @@ pub use self::error::{
 
 use self::syntax::Event;
 pub use self::syntax::{
-    DependencyRange, GreenNode, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree,
+    DependencyRange, GreenNode, SyntaxEditError, SyntaxElement, SyntaxToken, SyntaxTokenId,
+    SyntaxTokenKind, SyntaxTree,
 };
 
 use crate::{
@@ -565,6 +566,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         };
         SyntaxTree::build(
             self.source(),
+            self.position.session,
             std::mem::take(&mut self.effects.events),
             errors.iter().map(Error::diagnostic).collect(),
             dependency,
