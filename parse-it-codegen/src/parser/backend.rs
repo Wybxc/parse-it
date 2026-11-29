@@ -5,7 +5,7 @@ use syn::{visit_mut::VisitMut, Ident};
 use crate::syntax::{Recovery, RepairStrategy};
 
 use super::{
-    capture::{generated, materialize, References},
+    capture::{generated, materialize, References, SequenceScope},
     core::{Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId, Terminal},
     summary::disjoint_literal_heads,
 };
@@ -176,154 +176,212 @@ fn candidate_function(id: RuleId, checking: bool) -> Ident {
 
 impl Rule {
     fn emit(&self, context: &Context) -> TokenStream {
-        let runtime = &context.crate_name;
-        let memo_type = &context.memo_type;
         let name = &self.name;
         let vis = &self.vis;
-        let output = &self.output;
         let emit = self.method(context, false);
         let check = self.method(context, true);
         if matches!(vis, syn::Visibility::Inherited) {
             return quote!(#emit #check);
         }
-        let parse_rule = rule_function(self.id, false);
-        let check_rule = rule_function(self.id, true);
-        if context.environment.active() {
-            let methods = self.managed_methods(context, &parse_rule, &check_rule);
-            return quote! {
-                #emit
-                #check
-                #[derive(Debug, Default, Clone, Copy)]
-                #vis struct #name { _entry: () }
-                impl #name { #methods }
-            };
-        }
-        if !self.parameters.is_empty() {
-            let parameters = self.parameter_declarations();
-            let names = self
-                .parameters
-                .iter()
-                .map(|parameter| &parameter.name)
-                .collect::<Vec<_>>();
-            return quote! {
-                #emit
-                #check
 
-                #[derive(Debug, Default, Clone, Copy)]
-                #vis struct #name { _entry: () }
-
-                impl #name {
-                    #vis fn parse<'src>(&self, source: &'src str, #(#parameters),*)
-                        -> Result<#output, #runtime::Error>
-                    {
-                        let mut input = #runtime::ParserState::new(source);
-                        let memos = #memo_type::default();
-                        let output = #parse_rule(&mut input, &memos #(, #names)*)
-                            .map_err(#runtime::Failure::into_error)?;
-                        input.require_end()?;
-                        Ok(output)
-                    }
-
-                    #vis fn parse_syntax<'src>(&self, source: &'src str, #(#parameters),*)
-                        -> #runtime::SyntaxTree<'src>
-                    {
-                        let input = #runtime::ParserState::new(source);
-                        let memos = #memo_type::default();
-                        input.syntax_to_end_once(|input| #parse_rule(input, &memos #(, #names)*))
-                    }
-
-                    #vis fn check<'src>(&self, source: &'src str, #(#parameters),*)
-                        -> Result<(), #runtime::Error>
-                    {
-                        let mut input = #runtime::ParserState::new(source);
-                        let memos = #memo_type::default();
-                        #check_rule(&mut input, &memos #(, #names)*)
-                            .map_err(#runtime::Failure::into_error)?;
-                        input.require_end()
-                    }
-                }
-            };
-        }
+        let (argument_types, argument_lifetimes) = self.entry_arguments();
+        let entry = self.entry_impl(context, &argument_types, &argument_lifetimes);
+        let convenience = if !context.environment.active() && self.parameters.is_empty() {
+            self.parse_it_impl(context)
+        } else {
+            let methods = self.entry_methods(context, &argument_types, &argument_lifetimes);
+            quote!(impl #name { #methods })
+        };
         quote! {
             #emit
             #check
-
             #[derive(Debug, Default, Clone, Copy)]
             #vis struct #name { _entry: () }
+            #entry
+            #convenience
+        }
+    }
 
-            impl #runtime::ParseIt for #name {
-                type Lexer = Lexer;
-                type Output<'src> = #output;
+    fn entry_arguments(&self) -> (Vec<syn::Type>, Vec<syn::Lifetime>) {
+        let mut types = self
+            .parameters
+            .iter()
+            .map(|param| param.ty.clone())
+            .collect::<Vec<_>>();
+        let mut visitor = EntryLifetimes::default();
+        for ty in &mut types {
+            visitor.visit_type_mut(ty);
+        }
+        (types, visitor.names)
+    }
 
-                fn parse_stream<'src>(
-                    &self,
-                    state: &mut #runtime::ParserState<'src, Lexer>
-                ) -> ::std::result::Result<Self::Output<'src>, #runtime::Error> {
-                    let memos = #memo_type::default();
-                    #parse_rule(state, &memos).map_err(#runtime::Failure::into_error)
+    fn entry_impl(
+        &self,
+        context: &Context,
+        argument_types: &[syn::Type],
+        argument_lifetimes: &[syn::Lifetime],
+    ) -> TokenStream {
+        let runtime = &context.crate_name;
+        let memo_type = &context.memo_type;
+        let name = &self.name;
+        let output = &self.output;
+        let parse_rule = rule_function(self.id, false);
+        let check_rule = rule_function(self.id, true);
+        let (lifetimes, state_type) = context.parser_state();
+        let environment = if context.environment.active() {
+            let name = generated("__ParseItEnvironment");
+            quote!(#name<'env>)
+        } else {
+            quote!(())
+        };
+        let input = generated("__parse_it_input");
+        let memos = &context.memos;
+        let names = self
+            .parameters
+            .iter()
+            .map(|param| &param.name)
+            .collect::<Vec<_>>();
+        let arguments = quote!((#(#argument_types,)*));
+        let pattern = quote!((#(#names,)*));
+        quote! {
+            impl<#lifetimes #(, #argument_lifetimes)*>
+                #runtime::ParseEntry<'src, Lexer, #environment, #arguments> for #name
+            {
+                type Output = #output;
+
+                fn parse_rule(&self, #input: &mut #state_type, #pattern: #arguments)
+                    -> Result<Self::Output, #runtime::Failure>
+                {
+                    let #memos = #memo_type::default();
+                    #parse_rule(#input, &#memos #(, #names)*)
                 }
 
-                fn check(&self, input: &str) -> ::std::result::Result<(), #runtime::Error> {
-                    let mut state = #runtime::ParserState::new(input);
-                    let memos = #memo_type::default();
-                    #check_rule(&mut state, &memos).map_err(#runtime::Failure::into_error)?;
-                    state.require_end()
+                fn recognize_rule(&self, #input: &mut #state_type, #pattern: #arguments)
+                    -> Result<(), #runtime::Failure>
+                {
+                    let #memos = #memo_type::default();
+                    #check_rule(#input, &#memos #(, #names)*)
                 }
             }
         }
     }
 
-    fn managed_methods(
+    fn parse_it_impl(&self, context: &Context) -> TokenStream {
+        let runtime = &context.crate_name;
+        let name = &self.name;
+        let output = &self.output;
+        quote! {
+            impl #runtime::ParseIt for #name {
+                type Lexer = Lexer;
+                type Output<'src> = #output;
+
+                fn parse_stream<'src>(&self, input: &mut #runtime::ParserState<'src, Lexer>)
+                    -> Result<Self::Output<'src>, #runtime::Error>
+                {
+                    #runtime::ParseEntry::parse_input(self, input, ())
+                }
+
+                fn parse<'src>(&self, source: &'src str) -> Result<Self::Output<'src>, #runtime::Error> {
+                    #runtime::ParseEntry::parse_complete_input(self, &mut #runtime::ParserState::new(source), ())
+                }
+
+                fn parse_prefix<'src>(&self, source: &'src str) -> Result<#runtime::Prefix<Self::Output<'src>>, #runtime::Error> {
+                    #runtime::ParseEntry::parse_prefix_input(self, &mut #runtime::ParserState::new(source), ())
+                }
+
+                fn check(&self, source: &str) -> Result<(), #runtime::Error> {
+                    #runtime::ParseEntry::check_input(self, &#runtime::ParserState::new(source), ())
+                }
+
+                fn parse_recovering<'src>(&self, source: &'src str) -> #runtime::ParseReport<Self::Output<'src>> {
+                    #runtime::ParseEntry::recover_input(self, &mut #runtime::ParserState::new(source), || ())
+                }
+
+                fn parse_syntax<'src>(&self, source: &'src str) -> #runtime::SyntaxTree<'src> {
+                    #runtime::ParseEntry::syntax_input(self, &#runtime::ParserState::new(source), || ())
+                }
+
+                fn parse_syntax_once<'src>(&self, source: &'src str) -> #runtime::SyntaxTree<'src> {
+                    #runtime::ParseEntry::syntax_once_input(self, &#runtime::ParserState::new(source), ())
+                }
+            }
+        }
+    }
+
+    fn entry_methods(
         &self,
         context: &Context,
-        parse_rule: &Ident,
-        check_rule: &Ident,
+        argument_types: &[syn::Type],
+        argument_lifetimes: &[syn::Lifetime],
     ) -> TokenStream {
         let runtime = &context.crate_name;
-        let memo_type = &context.memo_type;
-        let env_type = generated("__ParseItEnvironment");
         let vis = &self.vis;
         let output = &self.output;
         let env = context.environment;
-        let suffix = match (env.context, env.state, env.recognition) {
-            (true, false, false) => "_context",
-            (false, true, false) => "_state",
-            (false, false, true) => "_recognition",
-            _ => "",
-        };
-        let parse = format_ident!("parse_with{}", suffix);
-        let check = format_ident!("check_with{}", suffix);
-        let recover = format_ident!("parse_recovering_with{}", suffix);
-        let syntax = format_ident!("parse_syntax_with{}", suffix);
-        let mut bindings = Vec::new();
-        let mut parameters = Vec::new();
-        let mut arguments = Vec::new();
-        for (enabled, key, ty, mutable) in [
-            (env.context, "context", "Context", false),
-            (env.state, "state", "State", true),
-            (env.recognition, "recognition", "RecognitionState", true),
-        ] {
-            let name = generated(key);
-            if enabled {
-                let ty = Ident::new(ty, Span::call_site());
-                parameters.push(if mutable {
-                    quote!(#name: &mut #ty)
-                } else {
-                    quote!(#name: &#ty)
-                });
-                arguments.push(quote!(#name));
-            } else if mutable {
-                bindings.push(quote!(let mut #name = ();));
-                arguments.push(quote!(&mut #name));
-            } else {
-                arguments.push(quote!(&()));
+        let (lifetimes, state_type) = context.parser_state();
+        let method = |name: &str| {
+            if !env.active() {
+                return format_ident!("{name}");
             }
-        }
-        let setup = quote! {
-            #(#bindings)*
-            let environment = #env_type::new(#(#arguments),*);
-            let mut input = #runtime::ParserState::with_environment(source, Default::default(), environment);
-            let memos = #memo_type::default();
+            let suffix = match (env.context, env.state, env.recognition) {
+                (true, false, false) => "_context",
+                (false, true, false) => "_state",
+                (false, false, true) => "_recognition",
+                _ => "",
+            };
+            format_ident!("{name}_with{suffix}")
+        };
+        let parse = method("parse");
+        let prefix = method("parse_prefix");
+        let stream = method("parse_stream");
+        let check = method("check");
+        let recover = method("parse_recovering");
+        let syntax = method("parse_syntax");
+        let syntax_once = method("parse_syntax_once");
+        let session = method("session");
+        let input = generated("__parse_it_input");
+        let source = generated("__parse_it_source");
+        let mut env_params = Vec::new();
+        let mut env_names = Vec::new();
+        let session_method = env.active().then(|| {
+            let env_type = generated("__ParseItEnvironment");
+            let mut slots = Vec::new();
+            for (enabled, key, ty, mutable) in [
+                (env.context, "__parse_it_context", "Context", false),
+                (env.state, "__parse_it_build_state", "State", true),
+                (env.recognition, "__parse_it_recognition_state", "RecognitionState", true),
+            ] {
+                let name = generated(key);
+                let ty = Ident::new(ty, Span::call_site());
+                if enabled {
+                    env_names.push(name.clone());
+                    env_params.push(if mutable {
+                        quote!(#name: &'env mut #ty)
+                    } else {
+                        quote!(#name: &'env #ty)
+                    });
+                }
+                slots.push(match (enabled, mutable) {
+                    (true, false) => quote!(#name),
+                    (true, true) => quote!(#runtime::effects::EffectSlot::Borrowed(#name)),
+                    (false, false) => quote!(&()),
+                    (false, true) => quote!(#runtime::effects::EffectSlot::Owned(())),
+                });
+            }
+            quote! {
+                #vis fn #session<#lifetimes>(&self, #source: &'src str #(, #env_params)*)
+                    -> #state_type
+                {
+                    let environment = #env_type::with_slots(#(#slots),*);
+                    #runtime::ParserState::with_environment(#source, Default::default(), environment)
+                }
+            }
+        });
+
+        let create_input = if env.active() {
+            quote!(self.#session(#source #(, #env_names)*))
+        } else {
+            quote!(#runtime::ParserState::new(#source))
         };
         let args = self.parameter_declarations();
         let names = self
@@ -331,44 +389,58 @@ impl Rule {
             .iter()
             .map(|parameter| &parameter.name)
             .collect::<Vec<_>>();
-        let syntax_driver = if args.is_empty() {
-            quote!(syntax_to_end)
-        } else {
-            quote!(syntax_to_end_once)
-        };
-        let recovery_method = args.is_empty().then(|| {
-            quote! {
-                #vis fn #recover<'src>(&self, source: &'src str #(, #parameters)*)
-                    -> #runtime::ParseReport<#output>
-                {
-                    #setup
-                    input.recover_to_end(|input| #parse_rule(input, &memos))
-                }
-            }
-        });
+        let arguments = quote!((#(#names,)*));
+        let replay = names
+            .iter()
+            .zip(argument_types)
+            .map(|(name, ty)| quote!(mut #name: impl #runtime::ReplayArgument<#ty>))
+            .collect::<Vec<_>>();
+        let replay_arguments = quote!(|| (#(#runtime::ReplayArgument::replay(&mut #names),)*));
+
         quote! {
-            #vis fn #parse<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+            #session_method
+
+            #vis fn #parse<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> Result<#output, #runtime::Error>
             {
-                #setup
-                input.parse_to_end(|input| #parse_rule(input, &memos #(, #names)*))
+                #runtime::ParseEntry::parse_complete_input(self, &mut #create_input, #arguments)
             }
 
-            #vis fn #check<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+            #vis fn #prefix<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
+                -> Result<#runtime::Prefix<#output>, #runtime::Error>
+            {
+                #runtime::ParseEntry::parse_prefix_input(self, &mut #create_input, #arguments)
+            }
+
+            #vis fn #stream<#lifetimes>(&self, #input: &mut #state_type #(, #args)*)
+                -> Result<#output, #runtime::Error>
+            {
+                #runtime::ParseEntry::parse_input(self, #input, #arguments)
+            }
+
+            #vis fn #check<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> Result<(), #runtime::Error>
             {
-                #setup
-                input.check_to_end(|input| #check_rule(input, &memos #(, #names)*))
+                #runtime::ParseEntry::check_input(self, &#create_input, #arguments)
             }
 
-            #vis fn #syntax<'src>(&self, source: &'src str #(, #parameters)* #(, #args)*)
+            #vis fn #recover<#lifetimes #(, #argument_lifetimes)*>(
+                &self, #source: &'src str #(, #env_params)* #(, #replay)*
+            ) -> #runtime::ParseReport<#output> {
+                #runtime::ParseEntry::recover_input(self, &mut #create_input, #replay_arguments)
+            }
+
+            #vis fn #syntax<#lifetimes #(, #argument_lifetimes)*>(
+                &self, #source: &'src str #(, #env_params)* #(, #replay)*
+            ) -> #runtime::SyntaxTree<'src> {
+                #runtime::ParseEntry::syntax_input(self, &#create_input, #replay_arguments)
+            }
+
+            #vis fn #syntax_once<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> #runtime::SyntaxTree<'src>
             {
-                #setup
-                input.#syntax_driver(|input| #parse_rule(input, &memos #(, #names)*))
+                #runtime::ParseEntry::syntax_once_input(self, &#create_input, #arguments)
             }
-
-            #recovery_method
         }
     }
 
@@ -391,6 +463,7 @@ impl Rule {
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
         let parameters = self.parameter_declarations();
+        let allow_unused_parameters = checking.then(|| quote!(#[allow(unused_variables)]));
         let (lifetimes, state_type) = context.parser_state();
         let output = if checking {
             quote!(())
@@ -535,6 +608,7 @@ impl Rule {
         };
         quote! {
             #candidate_declaration
+            #allow_unused_parameters
             fn #method<#lifetimes>(
                 #state: &mut #state_type,
                 #memos: &#memo_type<'src>,
@@ -545,6 +619,45 @@ impl Rule {
                 result
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct EntryLifetimes {
+    names: Vec<syn::Lifetime>,
+}
+
+impl EntryLifetimes {
+    fn insert(&mut self) -> syn::Lifetime {
+        let name = syn::Lifetime::new(
+            &format!("'__parse_it_arg_{}", self.names.len()),
+            Span::mixed_site(),
+        );
+        self.names.push(name.clone());
+        name
+    }
+}
+
+impl VisitMut for EntryLifetimes {
+    fn visit_type_reference_mut(&mut self, ty: &mut syn::TypeReference) {
+        if ty.lifetime.is_none() {
+            ty.lifetime = Some(self.insert());
+        }
+        syn::visit_mut::visit_type_reference_mut(self, ty);
+    }
+
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        if lifetime.ident == "_" {
+            *lifetime = self.insert();
+        }
+    }
+
+    // A function type owns the elided lifetimes in its own signature.
+    fn visit_type_bare_fn_mut(&mut self, _: &mut syn::TypeBareFn) {}
+    fn visit_parenthesized_generic_arguments_mut(
+        &mut self,
+        _: &mut syn::ParenthesizedGenericArguments,
+    ) {
     }
 }
 
@@ -743,6 +856,22 @@ impl Emitter<'_> {
 
     fn sequence(&mut self, parts: &[Node], state: &Ident, span: Span) -> TokenStream {
         let runtime = &self.context.crate_name;
+        let (bindings, slots) = self.sequence_parts(parts, state, !self.checking, None);
+        let output = materialize(slots);
+        quote_spanned! {span=> (|| {
+            #(#bindings)*
+            Ok::<_, #runtime::Failure>(#output)
+        })()}
+    }
+
+    fn sequence_parts(
+        &mut self,
+        parts: &[Node],
+        state: &Ident,
+        materialize_values: bool,
+        action: Option<&References>,
+    ) -> (Vec<TokenStream>, Vec<TokenStream>) {
+        let runtime = &self.context.crate_name;
         let mut bindings = Vec::with_capacity(parts.len());
         let mut slots = Vec::new();
         let mut later = References::default();
@@ -751,10 +880,19 @@ impl Emitter<'_> {
             live_after.push(later.clone());
             part.runtime_references(&mut later);
         }
+        let mut shadowed = crate::hash::HashSet::default();
+        if materialize_values {
+            let mut seen = crate::hash::HashSet::default();
+            for name in parts.iter().flat_map(|part| part.captures.names()) {
+                if !seen.insert(name.clone()) {
+                    shadowed.insert(name);
+                }
+            }
+        }
 
         let checking = self.checking;
-        for (part, references) in parts.iter().zip(live_after.iter().rev()) {
-            let need_binding = part.captures.needed_by(references);
+        for (part, later) in parts.iter().zip(live_after.iter().rev()) {
+            let need_binding = part.captures.needed_by(later);
             self.checking = checking && !need_binding;
             let child = self.node(part, state, true);
             self.checking = checking;
@@ -766,30 +904,24 @@ impl Emitter<'_> {
             if width == 0 {
                 bindings.push(quote!(#child?;));
             } else {
-                let names = (0..width)
-                    .map(|_| {
-                        let name = self.local("value");
-                        quote!(#name)
-                    })
-                    .collect::<Vec<_>>();
-                let pattern = materialize(names.clone());
-                let early = part
-                    .captures
-                    .bind_early(&names, references, checking, runtime);
+                let storage = (0..width).map(|_| self.local("value")).collect();
+                let scope = SequenceScope {
+                    materialize: materialize_values,
+                    later,
+                    action,
+                    shadowed: &shadowed,
+                };
+                let captured = part.captures.bind_sequence(storage, &scope, runtime);
+                let pattern = captured.pattern;
+                let setup = captured.setup;
                 bindings.push(quote! {
                     let #pattern = #child?;
-                    #early
+                    #setup
                 });
-                if !checking {
-                    slots.extend(names);
-                }
+                slots.extend(captured.values);
             }
         }
-        let output = materialize(slots);
-        quote_spanned! {span=> (|| {
-            #(#bindings)*
-            Ok::<_, #runtime::Failure>(#output)
-        })()}
+        (bindings, slots)
     }
 
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
@@ -805,19 +937,31 @@ impl Emitter<'_> {
             return self.node(&construction.body, state, true);
         }
         let source_span = self.local("action_start");
-        let matched = self.local("matched");
+        let Kind::Sequence(parts) = &construction.body.kind else {
+            unreachable!("an action is attached to a production sequence");
+        };
         self.checking = false;
-        let body = self.node(&construction.body, state, true);
+        let (bindings, slots) = self.sequence_parts(
+            parts,
+            state,
+            construction.uses_aggregate,
+            Some(&construction.used_names),
+        );
         self.checking = checking;
         let action = &construction.action;
         let checkpoint = (construction.predicate.is_some() || construction.fallible)
             .then(|| quote!(let #source_span = #state.cursor();));
-        let bind = construction.body.captures.bind_action(
-            &matched,
-            construction.uses_aggregate,
-            &construction.used_names,
-            runtime,
-        );
+        let bind = construction.uses_aggregate.then(|| {
+            let matched = self.local("matched");
+            let aggregate = materialize(slots);
+            let bind = construction.body.captures.bind_action(
+                &matched,
+                true,
+                &construction.used_names,
+                runtime,
+            );
+            quote!(let #matched = #aggregate; #bind)
+        });
         let verify = construction.predicate.as_ref().map(|predicate| {
             let predicate = self.context.with_effects(state, quote!((|| #predicate)()));
             quote! {
@@ -849,7 +993,7 @@ impl Emitter<'_> {
         };
         quote_spanned! {span=> (|| {
             #checkpoint
-            let #matched = #body?;
+            #(#bindings)*
             #bind
             #verify
             #build
@@ -994,6 +1138,9 @@ fn emit_choice(
     branches: &[TokenStream],
     strict_first: bool,
 ) -> TokenStream {
+    if let [branch] = branches {
+        return quote!(#state.choose_one(#boundary, |#fork| #branch));
+    }
     let index = generated("__parse_it_choice_index");
     let count = branches.len();
     let indices = 0..count;

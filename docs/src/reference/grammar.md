@@ -160,17 +160,36 @@ the same static analysis.
 
 ### Value parameters
 
-Declare `Elements(n: usize) -> Vec<Value>` to receive a read-only value
-during a rule invocation. An invocation such as `Elements(length)` can
-read a named capture matched earlier in the sequence. For example,
+Declare `Elements(n: usize) -> Vec<Value>` to bind a value during a rule
+invocation. An invocation can read an earlier named capture. For example,
 `length:Length ':' items:Elements(length)` passes a prefix to a rule whose
-body can repeat `Value{n}`. Earlier captures used in arguments are
-copied from their output slots. Use a scalar or a source reference for
-these values.
+body can repeat `Value{n}`. A simple named capture owns its value. Pass
+`Rule(value)` to move or copy it according to its Rust type, `Rule(&value)`
+to borrow it, and `Rule(value.clone())` for an explicit clone. Values are
+available to subsequent actions as long as Rust allows the requested use.
 
-A public parameterized rule has inherent `parse(source, args...)` and
-`check(source, args...)` methods. Ordinary rules use the `ParseIt` trait.
-The check specialization keeps values used in bounds and arguments.
+Use a single production for a rule that consumes a move-only argument.
+Speculative alternatives can share a borrowed argument. Destructuring a
+named capture early while retaining its whole value in `self` still uses
+`Copy`. The check specialization keeps values read by bounds, arguments,
+predicates, and other recognition operations.
+
+### Entry points
+
+Public rules support strict complete parsing, prefix parsing, stream
+parsing, checking, recovery, and syntax trees. Ordinary rules expose the
+methods through `ParseIt`. Parameterized rules take their arguments after
+the source or stream. Managed rules use the corresponding `_with_context`,
+`_with_state`, `_with_recognition`, or `_with` methods. Start a managed
+stream with `session_with_state` or the corresponding environment suffix.
+The stream holds the state borrow until it is dropped.
+
+Recovery and syntax entries may need arguments for a second pass. They
+accept cloneable arguments directly. Use `replay_argument(|| make_value())`
+to supply each attempt with a fresh move-only value. For a single strict
+syntax pass with an existing value, use `parse_syntax_once`. The shared
+`ParseEntry` trait exposes these operations to code that already has a
+lexer session and a tuple of arguments.
 
 ### Compile-time templates
 
@@ -248,8 +267,8 @@ slices. Inserted leaves have empty spans.
 
 Tree construction uses the grammar's normal recognition and may evaluate
 semantic actions. Managed syntax methods roll back their state changes when
-the tree is returned. Entries with by-value rule parameters use a single
-strict pass, since arguments may be move-only.
+the tree is returned. Retrying syntax entries obtain fresh arguments on each pass. A single
+strict pass is also available for already-owned arguments.
 
 The tree and its rule nodes report consumed and inspected event ranges.
 Lookahead, unsuccessful alternatives, and EOF checks can extend the inspected

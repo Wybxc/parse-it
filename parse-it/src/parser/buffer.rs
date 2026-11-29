@@ -42,10 +42,6 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
         self.input.source()
     }
 
-    pub(super) fn inspected(&self) -> usize {
-        self.entries.len()
-    }
-
     pub(super) fn start_inspection(&mut self, index: usize) {
         self.inspections.push(index);
     }

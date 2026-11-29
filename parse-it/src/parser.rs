@@ -463,9 +463,41 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
         &mut self,
         parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
     ) -> Result<T, Error> {
+        self.evaluate_entry(true, parser)
+    }
+
+    pub(crate) fn parse_next<T>(
+        &mut self,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
+        self.evaluate_entry(false, parser)
+    }
+
+    pub(crate) fn prefix_with<T>(
+        &mut self,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<Prefix<T>, Error> {
+        let start = self.offset();
+        let output = self.parse_next(parser)?;
+        Ok(Prefix {
+            output,
+            consumed: Span {
+                start,
+                end: self.offset(),
+            },
+        })
+    }
+
+    fn evaluate_entry<T>(
+        &mut self,
+        complete: bool,
+        parser: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
         let mut fork = self.fork();
         let value = parser(&mut fork).map_err(Failure::into_error)?;
-        fork.require_end()?;
+        if complete {
+            fork.require_end()?;
+        }
         self.commit_from(fork);
         Ok(value)
     }
@@ -487,8 +519,10 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     ) -> SyntaxTree<'src> {
         let mut trace = self.fork();
         trace.tracing = true;
+        let start = trace.position.index;
+        trace.input.borrow_mut().start_inspection(start.0);
         let report = trace.recover_to_end(parser);
-        trace.syntax_tree(report.errors, report.output.is_some())
+        trace.syntax_tree(start, report.errors, report.output.is_some())
     }
 
     #[doc(hidden)]
@@ -498,16 +532,24 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     ) -> SyntaxTree<'src> {
         let mut trace = self.fork();
         trace.tracing = true;
+        let start = trace.position.index;
+        trace.input.borrow_mut().start_inspection(start.0);
         match trace.parse_to_end(parser) {
-            Ok(_) => trace.syntax_tree(Vec::new(), true),
-            Err(error) => trace.syntax_tree(vec![error], false),
+            Ok(_) => trace.syntax_tree(start, Vec::new(), true),
+            Err(error) => trace.syntax_tree(start, vec![error], false),
         }
     }
 
-    fn syntax_tree(&mut self, errors: Vec<Error>, complete: bool) -> SyntaxTree<'src> {
+    fn syntax_tree(
+        &mut self,
+        start: TokenIndex,
+        errors: Vec<Error>,
+        complete: bool,
+    ) -> SyntaxTree<'src> {
+        let inspected = self.input.borrow_mut().finish_inspection();
         let dependency = DependencyRange {
-            consumed: TokenIndex(0)..self.position.index,
-            inspected: TokenIndex(0)..TokenIndex(self.input.borrow().inspected()),
+            consumed: start..self.position.index,
+            inspected: start..TokenIndex(inspected),
         };
         SyntaxTree::build(
             self.source(),
@@ -784,6 +826,17 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     }
 
     #[doc(hidden)]
+    pub fn choose_one<T>(
+        &mut self,
+        boundary: u32,
+        branch: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let (value, fork) = self.try_branch(boundary, self.recovering, branch)?;
+        self.commit_from(fork);
+        Ok(value)
+    }
+
+    #[doc(hidden)]
     pub fn choose<T>(
         &mut self,
         boundary: u32,
@@ -864,7 +917,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             Error::unexpected(span, Some(head.expected())).at_token(token_index)
         };
         let mut failed = ParseEffects::default();
-        match self.try_branch(boundary, index, false, &mut branch) {
+        match self.try_branch(boundary, false, |fork| branch(fork, index)) {
             Ok((value, fork)) => {
                 for &head in &heads[..index] {
                     failed.note(mismatch(head));
@@ -922,7 +975,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     ) -> Result<(T, usize), (Failure, Option<usize>)> {
         let mut failed = ParseEffects::default();
         for index in indices {
-            match self.try_branch(boundary, index, recovering, branch) {
+            match self.try_branch(boundary, recovering, |fork| branch(fork, index)) {
                 Ok((value, fork)) => {
                     if let Some(error) = failed.farthest {
                         self.effects.note(error);
@@ -943,14 +996,13 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     fn try_branch<T>(
         &self,
         boundary: u32,
-        index: usize,
         recovering: bool,
-        branch: &mut impl FnMut(&mut Self, usize) -> Result<T, Failure>,
+        branch: impl FnOnce(&mut Self) -> Result<T, Failure>,
     ) -> Result<(T, Self), Failure> {
         let mut fork = self.fork();
         fork.choice = Some(boundary);
         fork.recovering = recovering;
-        let value = branch(&mut fork, index).map_err(|failure| fork.resolve(failure))?;
+        let value = branch(&mut fork).map_err(|failure| fork.resolve(failure))?;
         Ok((value, fork))
     }
 

@@ -62,25 +62,48 @@ impl CaptureShape {
         })
     }
 
-    pub(super) fn bind_early(
+    pub(super) fn bind_sequence(
         &self,
-        values: &[TokenStream],
-        references: &References,
-        checking: bool,
+        storage: Vec<syn::Ident>,
+        scope: &SequenceScope<'_>,
         runtime: &TokenStream,
-    ) -> TokenStream {
-        let declarations = self.slots.iter().zip(values).filter_map(|(slot, value)| {
-            let pattern = slot.as_ref()?;
-            if !bindings_of(pattern).iter().any(|name| references.contains(name)) {
-                return None;
-            }
-            Some(if checking {
-                quote_spanned! {pattern.span()=> let #pattern = #value; }
+    ) -> SequenceBindings {
+        let mut patterns = Vec::with_capacity(storage.len());
+        let mut setup = TokenStream::new();
+        let mut values = Vec::new();
+        for (slot, temp) in self.slots.iter().zip(storage) {
+            let desired = slot.as_ref().filter(|pattern| {
+                bindings_of(pattern).iter().any(|name| {
+                    scope.later.contains(name)
+                        || (!scope.materialize
+                            && scope.action.is_some_and(|uses| uses.contains(name)))
+                })
+            });
+            let Some(pattern) = desired else {
+                patterns.push(quote!(#temp));
+                if scope.materialize {
+                    values.push(quote!(#temp));
+                }
+                continue;
+            };
+            if !scope.materialize {
+                patterns.push(quote!(#pattern));
+            } else if let Some(name) = reusable_owner(pattern, scope.shadowed) {
+                patterns.push(quote!(#pattern));
+                values.push(quote!(#name));
             } else {
-                quote_spanned! {pattern.span()=> let #pattern = #runtime::parser::copy_named_capture(&#value); }
-            })
-        });
-        quote!(#(#declarations)*)
+                patterns.push(quote!(#temp));
+                setup.extend(quote_spanned! {pattern.span()=>
+                    let #pattern = #runtime::parser::copy_named_capture(&#temp);
+                });
+                values.push(quote!(#temp));
+            }
+        }
+        SequenceBindings {
+            pattern: materialize(patterns),
+            setup,
+            values,
+        }
     }
 
     pub(super) fn bind_action(
@@ -133,6 +156,30 @@ impl CaptureShape {
             #(#bindings)*
         }
     }
+}
+
+pub(super) struct SequenceScope<'a> {
+    pub(super) materialize: bool,
+    pub(super) later: &'a References,
+    pub(super) action: Option<&'a References>,
+    pub(super) shadowed: &'a HashSet<syn::Ident>,
+}
+
+pub(super) struct SequenceBindings {
+    pub(super) pattern: TokenStream,
+    pub(super) setup: TokenStream,
+    pub(super) values: Vec<TokenStream>,
+}
+
+fn reusable_owner<'a>(
+    pattern: &'a syn::Pat,
+    shadowed: &HashSet<syn::Ident>,
+) -> Option<&'a syn::Ident> {
+    let syn::Pat::Ident(binding) = pattern else {
+        return None;
+    };
+    (binding.by_ref.is_none() && binding.subpat.is_none() && !shadowed.contains(&binding.ident))
+        .then_some(&binding.ident)
 }
 
 pub(super) fn materialize(mut parts: Vec<TokenStream>) -> TokenStream {

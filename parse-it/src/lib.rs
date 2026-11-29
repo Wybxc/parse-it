@@ -52,6 +52,7 @@
 #![allow(clippy::needless_doctest_main)]
 
 pub mod effects;
+mod entry;
 pub mod lexer;
 pub mod memo;
 pub mod parser;
@@ -63,6 +64,7 @@ pub use crate::{
         CloneState, DeferredState, JournalState, RecognitionState, SimpleState, TransactionalState,
         TruncateState,
     },
+    entry::{replay_argument, ArgumentFactory, ParseEntry, ReplayArgument},
     lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
     parser::{
@@ -133,10 +135,8 @@ pub trait ParseIt {
 
     /// Parse a complete token stream, accepting trailing trivia skipped by the lexer.
     fn parse<'src>(&self, input: &'src str) -> Result<Self::Output<'src>, Error> {
-        let mut state = ParserState::new(input);
-        let output = self.parse_stream(&mut state)?;
-        state.require_end()?;
-        Ok(output)
+        ParserState::new(input)
+            .parse_to_end(|state| self.parse_stream(state).map_err(Failure::from))
     }
 
     /// Recognize a complete token stream.
@@ -154,15 +154,7 @@ pub trait ParseIt {
 
     /// Parse a prefix and return its output and consumed UTF-8 byte range.
     fn parse_prefix<'src>(&self, input: &'src str) -> Result<Prefix<Self::Output<'src>>, Error> {
-        let mut state = ParserState::new(input);
-        let output = self.parse_stream(&mut state)?;
-        Ok(Prefix {
-            output,
-            consumed: Span {
-                start: 0,
-                end: state.offset(),
-            },
-        })
+        ParserState::new(input).prefix_with(|state| self.parse_stream(state).map_err(Failure::from))
     }
 
     /// Build a lossless concrete syntax tree, using recovery when available.
@@ -174,44 +166,18 @@ pub trait ParseIt {
         input.syntax_to_end(|state| self.parse_stream(state).map_err(Failure::from))
     }
 
+    /// Build a lossless tree with a single strict pass.
+    fn parse_syntax_once<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
+        ParserState::new(source)
+            .syntax_to_end_once(|state| self.parse_stream(state).map_err(Failure::from))
+    }
+
     /// Parse the complete input, enabling grammar recovery points after a strict failure.
     ///
     /// Semantic actions can run speculatively and may run again during recovery.
     fn parse_recovering<'src>(&self, input: &'src str) -> ParseReport<Self::Output<'src>> {
-        let mut state = ParserState::new(input);
-        let mut strict = state.fork();
-        let result = self
-            .parse_stream(&mut strict)
-            .and_then(|output| strict.require_end().map(|()| output));
-        match result {
-            Ok(output) => {
-                return ParseReport {
-                    output: Some(output),
-                    errors: Vec::new(),
-                }
-            }
-            Err(error) if !error.can_synchronize() => {
-                return ParseReport {
-                    output: None,
-                    errors: vec![error],
-                };
-            }
-            Err(_) => {}
-        }
-
-        state.enable_recovery();
-        let result = self
-            .parse_stream(&mut state)
-            .and_then(|output| state.require_end().map(|()| output));
-        let mut errors = state.take_effects().recovered;
-        let output = match result {
-            Ok(output) => Some(output),
-            Err(error) => {
-                errors.push(error);
-                None
-            }
-        };
-        ParseReport { output, errors }
+        ParserState::new(input)
+            .recover_to_end(|state| self.parse_stream(state).map_err(Failure::from))
     }
 }
 

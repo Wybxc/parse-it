@@ -176,3 +176,112 @@ fn empty_dynamic_repetition_is_bounded_and_unknown_progress_is_checked() {
         parse_it::ErrorKind::NoProgress
     );
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Parcel(char);
+
+parse_it! {
+    #[parser]
+    mod owned_arguments {
+        use super::Parcel;
+        type Lexer = parse_it::CharLexer;
+
+        pub Moving -> Parcel {
+            ticket:Ticket ':' result:Consume(ticket) => result,
+        }
+
+        pub Borrowing -> Parcel {
+            ticket:Ticket ':' ~Inspect(&ticket) => self,
+        }
+
+        pub Cloning -> (String, String) {
+            text:Text ':' other:ConsumeText(text.clone()) => (text, other),
+        }
+
+        Ticket -> Parcel { data:@'a' => Parcel(data), }
+        Text -> String { 'a' => "a".to_owned(), }
+
+        Consume(ticket: Parcel) -> Parcel {
+            value:<char> if value == ticket.0 => ticket,
+        }
+        Inspect(ticket: &Parcel) -> () {
+            value:<char> if value == ticket.0 => (),
+        }
+        ConsumeText(text: String) -> String {
+            value:<char> if text.starts_with(value) => text,
+        }
+    }
+}
+
+#[test]
+fn dependent_arguments_move_borrow_and_explicitly_clone_values() {
+    let moved = owned_arguments::Moving::default();
+    let borrowed = owned_arguments::Borrowing::default();
+    let cloned = owned_arguments::Cloning::default();
+    assert_eq!(moved.parse("a:a").unwrap(), Parcel('a'));
+    assert_eq!(borrowed.parse("a:a").unwrap(), Parcel('a'));
+    assert_eq!(
+        cloned.parse("a:a").unwrap(),
+        (String::from("a"), String::from("a"))
+    );
+    for input in ["a:a", "a:b", "a:", "a:a!"] {
+        assert_eq!(moved.check(input).is_ok(), moved.parse(input).is_ok());
+        assert_eq!(borrowed.check(input).is_ok(), borrowed.parse(input).is_ok());
+        assert_eq!(cloned.check(input).is_ok(), cloned.parse(input).is_ok());
+    }
+}
+
+thread_local! {
+    static LIVE_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug)]
+pub struct TrackedParcel(char);
+
+impl TrackedParcel {
+    fn new(key: char) -> Self {
+        LIVE_VALUES.with(|live| live.set(live.get() + 1));
+        Self(key)
+    }
+}
+
+impl Drop for TrackedParcel {
+    fn drop(&mut self) {
+        LIVE_VALUES.with(|live| live.set(live.get().checked_sub(1).unwrap()));
+    }
+}
+
+parse_it! {
+    #[parser]
+    mod owned_alternatives {
+        use super::TrackedParcel;
+        type Lexer = parse_it::CharLexer;
+
+        pub Select -> TrackedParcel {
+            data:Make ~Inspect(&data) '!' => data,
+            data:Make accepted:Pass(data) '?' => accepted,
+        }
+
+        Make -> TrackedParcel { value:@'a' => TrackedParcel::new(value), }
+
+        Inspect(parcel: &TrackedParcel) -> () { 'a' if parcel.0 == 'a' => (), }
+
+        Pass(parcel: TrackedParcel) -> TrackedParcel { 'a' if parcel.0 == 'a' => parcel, }
+    }
+}
+
+#[test]
+fn abandoned_and_accepted_branches_drop_owned_captures_exactly_once() {
+    let parser = owned_alternatives::Select::default();
+    parser.check("aa?").unwrap();
+    assert_eq!(LIVE_VALUES.with(std::cell::Cell::get), 0);
+
+    let output = parser.parse("aa?").unwrap();
+    assert_eq!(output.0, 'a');
+    assert_eq!(LIVE_VALUES.with(std::cell::Cell::get), 1);
+    drop(output);
+    assert_eq!(LIVE_VALUES.with(std::cell::Cell::get), 0);
+
+    assert!(parser.parse("aa*").is_err());
+    assert_eq!(LIVE_VALUES.with(std::cell::Cell::get), 0);
+}

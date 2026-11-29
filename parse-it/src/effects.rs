@@ -301,9 +301,24 @@ impl Environment for () {
     fn commit(&self, _: ()) {}
 }
 
+#[doc(hidden)]
+pub enum EffectSlot<'env, T> {
+    Borrowed(&'env mut T),
+    Owned(T),
+}
+
+impl<T> EffectSlot<'_, T> {
+    fn get_mut(&mut self) -> &mut T {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
 struct Mutable<'env, S, R> {
-    state: &'env mut S,
-    recognition: &'env mut R,
+    state: EffectSlot<'env, S>,
+    recognition: EffectSlot<'env, R>,
 }
 
 #[doc(hidden)]
@@ -314,6 +329,18 @@ pub struct Managed<'env, C, S, R, const TRACK: bool> {
 
 impl<'env, C, S, R, const TRACK: bool> Managed<'env, C, S, R, TRACK> {
     pub fn new(context: &'env C, state: &'env mut S, recognition: &'env mut R) -> Self {
+        Self::with_slots(
+            context,
+            EffectSlot::Borrowed(state),
+            EffectSlot::Borrowed(recognition),
+        )
+    }
+
+    pub fn with_slots(
+        context: &'env C,
+        state: EffectSlot<'env, S>,
+        recognition: EffectSlot<'env, R>,
+    ) -> Self {
         Self {
             context,
             mutable: Rc::new(RefCell::new(Mutable { state, recognition })),
@@ -323,7 +350,7 @@ impl<'env, C, S, R, const TRACK: bool> Managed<'env, C, S, R, TRACK> {
     pub fn with<T>(&self, action: impl FnOnce(&C, &mut S, &mut R) -> T) -> T {
         let mut guard = self.mutable.borrow_mut();
         let Mutable { state, recognition } = &mut *guard;
-        action(self.context, state, recognition)
+        action(self.context, state.get_mut(), recognition.get_mut())
     }
 }
 
