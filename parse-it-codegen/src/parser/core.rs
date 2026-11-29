@@ -49,6 +49,7 @@ pub struct Grammar {
     pub(super) crate_name: TokenStream,
     pub(super) mod_name: syn::Ident,
     pub(super) items: Vec<syn::Item>,
+    pub(super) modules: Vec<crate::syntax::RustModule>,
     pub(super) rules: Vec<Rule>,
     pub(super) recursion_groups: Vec<Vec<RuleId>>,
     pub(super) externals: Vec<External>,
@@ -61,6 +62,8 @@ pub struct Grammar {
 pub(super) struct Rule {
     pub(super) id: RuleId,
     pub(super) name: syn::Ident,
+    pub(super) scope: usize,
+    pub(super) entry_name: Option<syn::Ident>,
     pub(super) display_name: syn::LitStr,
     pub(super) body: Node,
     pub(super) left_recursive: bool,

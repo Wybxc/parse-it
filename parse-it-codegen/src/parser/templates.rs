@@ -12,11 +12,22 @@ use crate::{
 };
 
 pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
-    if module.parsers.iter().all(|rule| rule.template.is_none()) {
+    if module
+        .parsers
+        .iter()
+        .all(|rule| rule.template.is_none() && !matches!(rule.ty, syn::Type::Infer(_)))
+    {
         return Ok(());
     }
 
-    let mut engine = Engine::default();
+    let mut engine = Engine {
+        runtime: module
+            .config
+            .crate_name
+            .as_ref()
+            .map_or_else(|| quote::quote!(::parse_it), |name| quote::quote!(#name)),
+        ..Engine::default()
+    };
     for external in &module.externals {
         engine.names.insert(external.name.clone());
         if let Some(output) = &external.output {
@@ -26,6 +37,7 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
 
     let mut declarations = Vec::new();
     for parser in std::mem::take(&mut module.parsers) {
+        engine.scopes.insert(parser.name.clone(), parser.scope);
         if !engine.names.insert(parser.name.clone()) {
             return Err(syn::Error::new(
                 parser.name.span(),
@@ -35,13 +47,24 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
         if parser.template.is_some() {
             engine.templates.insert(parser.name.clone(), parser);
         } else {
-            engine
-                .outputs
-                .insert(parser.name.clone(), parser.ty.clone());
+            if matches!(parser.ty, syn::Type::Infer(_)) {
+                engine
+                    .pending_outputs
+                    .insert(parser.name.clone(), parser.clone());
+            } else {
+                engine
+                    .outputs
+                    .insert(parser.name.clone(), parser.ty.clone());
+            }
             declarations.push(parser);
         }
     }
     for parser in &mut declarations {
+        if matches!(parser.ty, syn::Type::Infer(_)) {
+            parser.ty = engine
+                .inferred_output(&parser.name)
+                .ok_or_else(|| parser.contextualize(inference_error(parser.name.span())))?;
+        }
         engine.expand_rule(parser)?;
     }
     declarations.extend(engine.generated);
@@ -51,8 +74,11 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
 
 #[derive(Default)]
 struct Engine {
+    runtime: proc_macro2::TokenStream,
     templates: HashMap<syn::Ident, Parser>,
     outputs: HashMap<syn::Ident, syn::Type>,
+    scopes: HashMap<syn::Ident, usize>,
+    pending_outputs: HashMap<syn::Ident, Parser>,
     argument_origins: HashMap<syn::Ident, Production>,
     instances: HashMap<Key, syn::Ident>,
     generated: Vec<Parser>,
@@ -86,42 +112,42 @@ impl Engine {
 
     fn expand_rule(&mut self, parser: &mut Parser) -> syn::Result<()> {
         for rule in &mut parser.rules {
-            self.expand_production(&mut rule.production)?;
+            self.expand_production(&mut rule.production, parser.scope)?;
         }
         Ok(())
     }
 
-    fn expand_production(&mut self, production: &mut Production) -> syn::Result<()> {
+    fn expand_production(&mut self, production: &mut Production, scope: usize) -> syn::Result<()> {
         for part in parts_mut(production) {
-            self.expand_atom(&mut part.part)?;
+            self.expand_atom(&mut part.part, scope)?;
         }
         Ok(())
     }
 
-    fn expand_atom(&mut self, atom: &mut Atom) -> syn::Result<()> {
+    fn expand_atom(&mut self, atom: &mut Atom, scope: usize) -> syn::Result<()> {
         if let Atom::TemplateCall(name, explicit, arguments) = atom {
             for argument in arguments.iter_mut() {
-                self.expand_production(argument)?;
+                self.expand_production(argument, scope)?;
             }
-            *atom = Atom::NonTerminal(self.resolve(name, explicit, arguments)?);
+            *atom = Atom::NonTerminal(self.resolve(name, explicit, arguments, scope)?);
             return Ok(());
         }
         match atom {
-            Atom::Sub(body) | Atom::SpanCapture(body, ..) => self.expand_production(body),
+            Atom::Sub(body) | Atom::SpanCapture(body, ..) => self.expand_production(body, scope),
             Atom::Choice(first, rest) => {
-                self.expand_production(first)?;
+                self.expand_production(first, scope)?;
                 rest.iter_mut()
-                    .try_for_each(|body| self.expand_production(body))
+                    .try_for_each(|body| self.expand_production(body, scope))
             }
             Atom::Library(_, args, _) => args
                 .iter_mut()
-                .try_for_each(|body| self.expand_production(body)),
+                .try_for_each(|body| self.expand_production(body, scope)),
             Atom::Repeat(body)
             | Atom::Repeat1(body)
             | Atom::Optional(body)
             | Atom::Bounded(body, ..)
             | Atom::LookAhead(body)
-            | Atom::LookAheadNot(body) => self.expand_atom(body),
+            | Atom::LookAheadNot(body) => self.expand_atom(body, scope),
             _ => Ok(()),
         }
     }
@@ -131,6 +157,7 @@ impl Engine {
         name: &syn::Ident,
         explicit: &[syn::Type],
         arguments: &[Production],
+        caller_scope: usize,
     ) -> syn::Result<syn::Ident> {
         let mut parser = self
             .templates
@@ -138,7 +165,13 @@ impl Engine {
             .ok_or_else(|| syn::Error::new(name.span(), "undefined grammar template"))?
             .clone();
         let template = parser.template.take().unwrap();
-        let types = self.types(&template, explicit, arguments, name.span())?;
+        if caller_scope != parser.scope
+            && (arguments.iter().any(argument_uses_rust_scope) || !explicit.is_empty())
+        {
+            return Err(syn::Error::new(name.span(),
+                "wrap a cross-module template argument with Rust types or expressions in a named rule"));
+        }
+        let types = self.types(&template, explicit, arguments, name.span(), parser.scope)?;
         let key = Key {
             name: name.clone(),
             types: template
@@ -162,12 +195,17 @@ impl Engine {
         self.instances.insert(key, instance.clone());
         parser.name = instance.clone();
         parser.vis = syn::Visibility::Inherited;
+        parser.entry_name = None;
+        self.scopes.insert(instance.clone(), parser.scope);
         let mut substitution = Substitution {
             types: &types,
             arguments: HashMap::default(),
         };
         substitution.visit_type_mut(&mut parser.ty);
-        self.outputs.insert(instance.clone(), parser.ty.clone());
+        let inferred = matches!(parser.ty, syn::Type::Infer(_));
+        if !inferred {
+            self.outputs.insert(instance.clone(), parser.ty.clone());
+        }
         for (arg, value) in template.arguments.into_iter().zip(arguments) {
             let mut ty = arg.ty;
             substitution.visit_type_mut(&mut ty);
@@ -176,6 +214,7 @@ impl Engine {
             } else {
                 let helper = self.new_name(name.span());
                 self.argument_origins.insert(helper.clone(), value.clone());
+                self.scopes.insert(helper.clone(), parser.scope);
                 let mut production = value.clone();
                 if production.parts.1.is_empty()
                     && matches!(production.parts.0.part, Atom::Terminal(_))
@@ -201,6 +240,8 @@ impl Engine {
                     lints: Default::default(),
                     origin: parser.origin.clone(),
                     display_name: None,
+                    scope: parser.scope,
+                    entry_name: None,
                 });
                 Atom::NonTerminal(helper)
             };
@@ -222,18 +263,26 @@ impl Engine {
             }
         }
         self.depth += 1;
-        self.expand_rule(&mut parser)?;
+        let expanded = self.expand_rule(&mut parser);
         self.depth -= 1;
+        expanded?;
+        if inferred {
+            parser.ty = self
+                .forwarded_output(&parser)
+                .ok_or_else(|| parser.contextualize(inference_error(name.span())))?;
+            self.outputs.insert(instance.clone(), parser.ty.clone());
+        }
         self.generated.push(parser);
         Ok(instance)
     }
 
     fn types(
-        &self,
+        &mut self,
         template: &Template,
         explicit: &[syn::Type],
         arguments: &[Production],
         span: Span,
+        scope: usize,
     ) -> syn::Result<HashMap<syn::Ident, syn::Type>> {
         let mut resolved = HashMap::default();
         if !explicit.is_empty() {
@@ -246,7 +295,7 @@ impl Engine {
             resolved.extend(template.types.iter().cloned().zip(explicit.iter().cloned()));
         } else {
             for (parameter, argument) in template.arguments.iter().zip(arguments) {
-                if let Some(ty) = self.output_of(argument) {
+                if let Some(ty) = self.output_of(argument, scope) {
                     infer(&parameter.ty, &ty, &template.types, &mut resolved);
                 }
             }
@@ -260,25 +309,58 @@ impl Engine {
         Ok(resolved)
     }
 
-    fn output_of(&self, production: &Production) -> Option<syn::Type> {
+    fn inferred_output(&mut self, name: &syn::Ident) -> Option<syn::Type> {
+        if let Some(output) = self.outputs.get(name) {
+            return Some(output.clone());
+        }
+        let mut parser = self.pending_outputs.remove(name)?;
+        self.expand_rule(&mut parser).ok()?;
+        let output = self.forwarded_output(&parser)?;
+        self.outputs.insert(name.clone(), output.clone());
+        Some(output)
+    }
+
+    fn forwarded_output(&mut self, parser: &Parser) -> Option<syn::Type> {
+        let mut output = None;
+        for rule in &parser.rules {
+            if rule.fallible
+                || !matches!(&rule.action, syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self"))
+            {
+                return None;
+            }
+            let ty = packed_type(self.production_types(&rule.production, false, parser.scope)?);
+            if output.as_ref().is_some_and(|old| old != &ty) {
+                return None;
+            }
+            output = Some(ty);
+        }
+        output
+    }
+
+    fn output_of(&mut self, production: &Production, scope: usize) -> Option<syn::Type> {
         let literal = production.parts.1.is_empty()
             && matches!(production.parts.0.capture, Capture::NotSpecified)
             && matches!(production.parts.0.part, Atom::Terminal(_));
-        let slots = self.production_types(production, literal)?;
+        let slots = self.production_types(production, literal, scope)?;
         Some(packed_type(slots))
     }
 
-    fn production_types(&self, production: &Production, loud: bool) -> Option<Vec<syn::Type>> {
+    fn production_types(
+        &mut self,
+        production: &Production,
+        loud: bool,
+        scope: usize,
+    ) -> Option<Vec<syn::Type>> {
         let mut slots = Vec::new();
         for part in production.parts() {
             match part.capture {
                 Capture::Silent => {}
-                Capture::Loud => slots.extend(self.atom_types(&part.part, true)?),
-                Capture::NotSpecified => slots.extend(self.atom_types(&part.part, loud)?),
+                Capture::Loud => slots.extend(self.atom_types(&part.part, true, scope)?),
+                Capture::NotSpecified => slots.extend(self.atom_types(&part.part, loud, scope)?),
                 Capture::Named(_, explicit) => {
-                    let mut value = self.atom_types(&part.part, loud || explicit)?;
+                    let mut value = self.atom_types(&part.part, loud || explicit, scope)?;
                     if value.is_empty() && !loud && !explicit {
-                        value = self.atom_types(&part.part, true)?;
+                        value = self.atom_types(&part.part, true, scope)?;
                     }
                     if value.is_empty() {
                         return None;
@@ -290,17 +372,27 @@ impl Engine {
         Some(slots)
     }
 
-    fn atom_types(&self, atom: &Atom, loud: bool) -> Option<Vec<syn::Type>> {
+    fn atom_types(&mut self, atom: &Atom, loud: bool, scope: usize) -> Option<Vec<syn::Type>> {
         let scalar = match atom {
             Atom::Terminal(syn::Lit::Char(_)) if loud => parse_quote!(char),
             Atom::Terminal(syn::Lit::Str(_)) if loud => parse_quote!(&'src str),
             Atom::TypePterminal(ty) => ty.clone(),
-            Atom::NonTerminal(name) | Atom::ValueCall(name, _) => self.outputs.get(name)?.clone(),
-            Atom::Sub(production) => return self.production_types(production, loud),
+            Atom::NonTerminal(name) | Atom::ValueCall(name, _) => {
+                let output = self.inferred_output(name)?;
+                if self.scopes.get(name).is_some_and(|origin| *origin != scope)
+                    && !scope_independent(&output)
+                {
+                    let alias = super::backend::output_alias(name);
+                    parse_quote!(#alias<'src>)
+                } else {
+                    output
+                }
+            }
+            Atom::Sub(production) => return self.production_types(production, loud, scope),
             Atom::Choice(first, rest) => {
-                let slots = self.production_types(first, loud)?;
+                let slots = self.production_types(first, loud, scope)?;
                 for branch in rest {
-                    if self.production_types(branch, loud)? != slots {
+                    if self.production_types(branch, loud, scope)? != slots {
                         return None;
                     }
                 }
@@ -310,7 +402,7 @@ impl Engine {
             | Atom::Repeat1(body)
             | Atom::Bounded(body, ..)
             | Atom::Optional(body) => {
-                let item = self.atom_types(body, loud)?;
+                let item = self.atom_types(body, loud, scope)?;
                 if item.is_empty() {
                     return Some(item);
                 }
@@ -323,10 +415,12 @@ impl Engine {
             }
             Atom::Library(library, arguments, _) => {
                 let item = match library {
-                    Library::Delimited => return self.production_types(&arguments[1], loud),
-                    Library::Terminated => return self.production_types(&arguments[0], loud),
+                    Library::Delimited => return self.production_types(&arguments[1], loud, scope),
+                    Library::Terminated => {
+                        return self.production_types(&arguments[0], loud, scope)
+                    }
                     Library::Separated { .. } | Library::ManyUntil => {
-                        self.production_types(&arguments[0], loud)?
+                        self.production_types(&arguments[0], loud, scope)?
                     }
                 };
                 if item.is_empty() {
@@ -336,6 +430,12 @@ impl Engine {
                 parse_quote!(::std::vec::Vec<#output>)
             }
             Atom::SpanCapture(_, true, _) => parse_quote!(&'src str),
+            Atom::SpanCapture(body, false, _) => {
+                let value = packed_type(self.production_types(body, loud, scope)?);
+                // Resolve through the runtime facade even when the macro crate is renamed.
+                let runtime = &self.runtime;
+                parse_quote!(#runtime::Spanned<#value>)
+            }
             Atom::Empty(_)
             | Atom::End(_)
             | Atom::Cut(_)
@@ -414,6 +514,78 @@ impl Engine {
             ),
         }
     }
+}
+
+fn scope_independent(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Path(path) => {
+            path.path.leading_colon.is_some()
+                && path
+                    .path
+                    .segments
+                    .iter()
+                    .all(|segment| segment.arguments.is_empty())
+                || path.path.get_ident().is_some_and(|name| {
+                    matches!(
+                        name.to_string().as_str(),
+                        "bool"
+                            | "char"
+                            | "str"
+                            | "usize"
+                            | "u8"
+                            | "u16"
+                            | "u32"
+                            | "u64"
+                            | "u128"
+                            | "isize"
+                            | "i8"
+                            | "i16"
+                            | "i32"
+                            | "i64"
+                            | "i128"
+                            | "f32"
+                            | "f64"
+                    )
+                })
+        }
+        syn::Type::Reference(reference) => scope_independent(&reference.elem),
+        syn::Type::Tuple(tuple) => tuple.elems.iter().all(scope_independent),
+        _ => false,
+    }
+}
+
+fn argument_uses_rust_scope(production: &Production) -> bool {
+    fn scoped(atom: &Atom) -> bool {
+        match atom {
+            Atom::PatTerminal(_)
+            | Atom::TypePterminal(_)
+            | Atom::ValueCall(..)
+            | Atom::Bounded(..) => true,
+            Atom::Sub(body) | Atom::SpanCapture(body, ..) => argument_uses_rust_scope(body),
+            Atom::Choice(first, rest) => {
+                argument_uses_rust_scope(first) || rest.iter().any(argument_uses_rust_scope)
+            }
+            Atom::Library(_, args, _) | Atom::TemplateCall(_, _, args) => {
+                args.iter().any(argument_uses_rust_scope)
+            }
+            Atom::Repeat(body)
+            | Atom::Repeat1(body)
+            | Atom::Optional(body)
+            | Atom::LookAhead(body)
+            | Atom::LookAheadNot(body) => scoped(body),
+            _ => false,
+        }
+    }
+    production.parts().any(|part| {
+        matches!(&part.capture, Capture::Named(pattern, _) if !matches!(pattern.as_ref(), syn::Pat::Ident(_))) || scoped(&part.part)
+    })
+}
+
+fn inference_error(span: Span) -> syn::Error {
+    syn::Error::new(
+        span,
+        "cannot infer this rule's output; use '-> Type' or forward one known capture shape with '=> self'",
+    )
 }
 
 fn render(value: &impl ToTokens) -> String {

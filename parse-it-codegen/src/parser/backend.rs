@@ -1,3 +1,5 @@
+mod scopes;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{visit_mut::VisitMut, Ident};
@@ -14,6 +16,8 @@ struct Context {
     crate_name: TokenStream,
     debug: bool,
     optimize: bool,
+    native: bool,
+    lexer: Ident,
     memo_type: Ident,
     memos: Ident,
     externals: Vec<crate::syntax::External>,
@@ -22,6 +26,14 @@ struct Context {
 }
 
 impl Context {
+    fn internal_visibility(&self) -> TokenStream {
+        if self.native {
+            quote!(pub(crate))
+        } else {
+            TokenStream::new()
+        }
+    }
+
     fn environment_declaration(&self) -> TokenStream {
         if !self.environment.active() {
             return TokenStream::new();
@@ -49,14 +61,15 @@ impl Context {
 
     fn parser_state(&self) -> (TokenStream, TokenStream) {
         let runtime = &self.crate_name;
+        let lexer = &self.lexer;
         if self.environment.active() {
             let name = generated("__ParseItEnvironment");
             (
                 quote!('src, 'env),
-                quote!(#runtime::ParserState<'src, Lexer, #name<'env>>),
+                quote!(#runtime::ParserState<'src, #lexer, #name<'env>>),
             )
         } else {
-            (quote!('src), quote!(#runtime::ParserState<'src, Lexer>))
+            (quote!('src), quote!(#runtime::ParserState<'src, #lexer>))
         }
     }
 
@@ -82,8 +95,15 @@ fn effect_binding(enabled: bool, name: &str) -> TokenStream {
 
 impl Grammar {
     pub fn expand(self) -> Result<TokenStream, TokenStream> {
+        let native = !self.modules.is_empty();
         let context = Context {
             crate_name: self.crate_name,
+            native,
+            lexer: if native {
+                generated("__ParseItLexer")
+            } else {
+                Ident::new("Lexer", Span::call_site())
+            },
             debug: self.debug,
             optimize: self.optimize && !self.environment.transactional(),
             memo_type: generated("__ParseItMemos"),
@@ -98,7 +118,13 @@ impl Grammar {
             let emit = memo_field(rule.id, false);
             let check = memo_field(rule.id, true);
             if rule.left_recursive && rule.iterative_prefix == 0 {
-                let output = &rule.output;
+                let output = if native {
+                    let alias = output_alias(&rule.name);
+                    quote!(#alias<'src>)
+                } else {
+                    let output = &rule.output;
+                    quote!(#output)
+                };
                 let table = if rule.recursion_group.is_some() {
                     quote!(GroupMemo)
                 } else {
@@ -121,24 +147,54 @@ impl Grammar {
         let module = self.mod_name;
         let items = self.items;
         let warnings = self.lint_warnings;
+        let visibility = context.internal_visibility();
+        let prelude = quote! {
+            #warnings
+            #environment
+            #[derive(Default)]
+            #visibility struct #memo_type<'src> {
+                source: ::std::marker::PhantomData<&'src str>,
+                #(#fields)*
+                #(#groups,)*
+            }
+        };
+        if native {
+            return Ok(scopes::emit(
+                scopes::Surface {
+                    attrs,
+                    name: module,
+                    items,
+                    modules: self.modules,
+                },
+                &self.rules,
+                &context,
+                prelude,
+            ));
+        }
         let rules = self.rules.iter().map(|rule| rule.emit(&context));
         Ok(quote! {
             #[allow(non_snake_case, unused_parens, clippy::double_parens, clippy::redundant_closure)]
             #(#attrs)*
             mod #module {
                 #(#items)*
-                #warnings
-                #environment
-                #[derive(Default)]
-                struct #memo_type<'src> {
-                    source: ::std::marker::PhantomData<&'src str>,
-                    #(#fields)*
-                    #(#groups,)*
-                }
+                #prelude
                 #(#rules)*
             }
         })
     }
+}
+
+pub(super) fn output_alias(name: &Ident) -> Ident {
+    let name = name.to_string();
+    format_ident!(
+        "__parse_it_output_{}",
+        name.trim_start_matches("r#"),
+        span = Span::mixed_site()
+    )
+}
+
+fn entry_ident(id: RuleId) -> Ident {
+    format_ident!("__ParseItEntry{}", id.0, span = Span::mixed_site())
 }
 
 fn memo_field(id: RuleId, checking: bool) -> Ident {
@@ -175,14 +231,30 @@ fn candidate_function(id: RuleId, checking: bool) -> Ident {
 }
 
 impl Rule {
+    fn entry_ident(&self, context: &Context) -> Ident {
+        if context.native {
+            entry_ident(self.id)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn entry_visibility(&self, context: &Context) -> syn::Visibility {
+        if context.native {
+            syn::parse_quote!(pub)
+        } else {
+            self.vis.clone()
+        }
+    }
+
     fn emit(&self, context: &Context) -> TokenStream {
-        let name = &self.name;
-        let vis = &self.vis;
+        let name = self.entry_ident(context);
         let emit = self.method(context, false);
         let check = self.method(context, true);
-        if matches!(vis, syn::Visibility::Inherited) {
+        if matches!(self.vis, syn::Visibility::Inherited) {
             return quote!(#emit #check);
         }
+        let vis = self.entry_visibility(context);
 
         let (argument_types, argument_lifetimes) = self.entry_arguments();
         let entry = self.entry_impl(context, &argument_types, &argument_lifetimes);
@@ -223,7 +295,8 @@ impl Rule {
     ) -> TokenStream {
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
-        let name = &self.name;
+        let name = self.entry_ident(context);
+        let lexer = &context.lexer;
         let output = &self.output;
         let parse_rule = rule_function(self.id, false);
         let check_rule = rule_function(self.id, true);
@@ -245,7 +318,7 @@ impl Rule {
         let pattern = quote!((#(#names,)*));
         quote! {
             impl<#lifetimes #(, #argument_lifetimes)*>
-                #runtime::ParseEntry<'src, Lexer, #environment, #arguments> for #name
+                #runtime::ParseEntry<'src, #lexer, #environment, #arguments> for #name
             {
                 type Output = #output;
 
@@ -268,14 +341,15 @@ impl Rule {
 
     fn parse_it_impl(&self, context: &Context) -> TokenStream {
         let runtime = &context.crate_name;
-        let name = &self.name;
+        let name = self.entry_ident(context);
+        let lexer = &context.lexer;
         let output = &self.output;
         quote! {
             impl #runtime::ParseIt for #name {
-                type Lexer = Lexer;
+                type Lexer = #lexer;
                 type Output<'src> = #output;
 
-                fn parse_stream<'src>(&self, input: &mut #runtime::ParserState<'src, Lexer>)
+                fn parse_stream<'src>(&self, input: &mut #runtime::ParserState<'src, #lexer>)
                     -> Result<Self::Output<'src>, #runtime::Error>
                 {
                     #runtime::ParseEntry::parse_input(self, input, ())
@@ -315,7 +389,7 @@ impl Rule {
         argument_lifetimes: &[syn::Lifetime],
     ) -> TokenStream {
         let runtime = &context.crate_name;
-        let vis = &self.vis;
+        let vis = self.entry_visibility(context);
         let output = &self.output;
         let env = context.environment;
         let (lifetimes, state_type) = context.parser_state();
@@ -462,6 +536,7 @@ impl Rule {
         let name = &self.display_name;
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
+        let visibility = context.internal_visibility();
         let parameters = self.parameter_declarations();
         let allow_unused_parameters = checking.then(|| quote!(#[allow(unused_variables)]));
         let (lifetimes, state_type) = context.parser_state();
@@ -484,7 +559,7 @@ impl Rule {
         {
             let parse_rule = rule_function(self.id, false);
             return quote! {
-                fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                #visibility fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
                     -> Result<(), #runtime::Failure>
                 {
                     #parse_rule(#state, #memos).map(|_| ())
@@ -529,7 +604,7 @@ impl Rule {
         let parse = if let Some((group, member)) = self.recursion_group {
             let candidate = candidate_function(self.id, checking);
             candidate_declaration = quote! {
-                fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                #visibility fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
                     -> Result<#output, #runtime::Failure>
                 {
                     #parser
@@ -609,7 +684,7 @@ impl Rule {
         quote! {
             #candidate_declaration
             #allow_unused_parameters
-            fn #method<#lifetimes>(
+            #visibility fn #method<#lifetimes>(
                 #state: &mut #state_type,
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*

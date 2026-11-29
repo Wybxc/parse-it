@@ -160,18 +160,22 @@ the same static analysis.
 
 ### Grammar namespaces
 
-Inside a parser module, `grammar expressions { ... }` gives DSL declarations
-a namespace. Use `pub` on rules that other grammar namespaces may import.
-For example, `import expressions::{Expr, Atom as Primary};` binds two local
-grammar names. A qualified import starts at the grammar root. `self::` and
-`super::` select the current and enclosing grammar namespaces.
+Nested `mod` blocks scope grammar rules and Rust declarations. Name grammar
+rules with `use child::Rule`, `use super::other::Rule`, or an alias such
+as `use child::Rule as Item`. Import groups can contain both grammar and
+Rust names. Parse It resolves grammar declarations and rustc resolves Rust
+types and expressions. An ambiguous path can use explicit `import` for the
+grammar or a Rust-qualified path for the Rust binding.
 
-Nested namespaces can include fragments and import rules, templates, and
-value-parameterized rules. A private helper can share its spelling with a
-private helper in another namespace. All resolved rules participate in the
-same recursion analysis. Define Rust items such as the lexer alias and AST
-imports in the enclosing Rust parser module. Public rules in the outermost
-grammar scope are callable as generated Rust parser types.
+A public rule in a public nested module is callable from Rust. For example,
+`grammar::expression::Expr::default().parse(source)` calls the same
+production that an enclosing grammar can import. In `Expr -> Expr`,
+the first name declares a rule and the second names its Rust result type.
+A private Rust import can have the same spelling as the local parser entry.
+Visibility on an entry and its containing modules controls its Rust path.
+
+The original `grammar` and `import` syntax stays available for fragment
+namespaces and existing grammars. File fragments keep the scope of their include.
 
 ### Value parameters
 
@@ -203,7 +207,7 @@ Recovery and syntax entries may need arguments for a second pass. They
 accept cloneable arguments directly. Use `replay_argument(|| make_value())`
 to supply each attempt with a fresh move-only value. For a single strict
 syntax pass with an existing value, use `parse_syntax_once`. The shared
-`ParseEntry` trait exposes these operations to code that already has a
+`parse_it::parser::ParseEntry` protocol exposes these operations to code that already has a
 lexer session and a tuple of arguments.
 
 ### Compile-time templates
@@ -220,10 +224,13 @@ calls to the same instance. An expanding recursive template is diagnosed
 when it reaches the instantiation limit.
 
 For a template that only needs a rule's output type, write
-`CommaItems<Item> -> Vec<Output<Item>>` and use `Item` like any other grammar
-parameter. The result type projection can infer declared rule outputs and
-capture shapes for sequences, choices and repetitions. Unknown Rust
-patterns can still be wrapped in a small rule with an explicit output type.
+`CommaItems<Item> -> Vec<Item::Output>` and use `Item` like any other
+grammar parameter. A rule that forwards `self` in every alternative can omit
+its return type when the capture shape is known, as in
+`Wrapped<Open, Item, Close> { ~Open Item ~Close => self, }`. Add an explicit
+result type for recursive inference, unknown capture types, and arbitrary
+Rust construction actions. Across modules, wrap grammar arguments containing
+local Rust code in named rules to preserve their Rust scope.
 
 ## Context and state
 

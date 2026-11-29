@@ -248,6 +248,14 @@ impl ModuleConfig {
 }
 
 #[derive(Debug)]
+pub(crate) struct RustModule {
+    pub(crate) path: Vec<syn::Ident>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) attrs: Vec<syn::Attribute>,
+    pub(crate) items: Vec<syn::Item>,
+}
+
+#[derive(Debug)]
 pub struct ParserMod {
     pub attrs: Vec<syn::Attribute>,
     pub mod_name: syn::Ident,
@@ -255,6 +263,7 @@ pub struct ParserMod {
     pub parsers: Vec<Parser>,
     pub externals: Vec<External>,
     pub config: ModuleConfig,
+    pub(crate) modules: Vec<RustModule>,
 }
 
 impl ParserMod {
@@ -269,6 +278,7 @@ impl ParserMod {
             items,
             parsers,
             externals,
+            modules,
         } = modules::read(content.parse()?)?;
         Ok(Self {
             attrs: common_attrs,
@@ -277,6 +287,7 @@ impl ParserMod {
             parsers,
             externals,
             config,
+            modules,
         })
     }
 }
@@ -287,6 +298,7 @@ pub struct External {
     pub function: syn::Path,
     pub output: Option<syn::Type>,
     pub consumes: bool,
+    pub(crate) scope: usize,
 }
 
 impl External {
@@ -325,6 +337,7 @@ impl External {
             function,
             output,
             consumes,
+            scope: 0,
         })
     }
 }
@@ -345,6 +358,8 @@ pub struct Parser {
     pub lints: LintOverrides,
     pub(crate) origin: Option<fragments::Origin>,
     pub(crate) display_name: Option<syn::LitStr>,
+    pub(crate) scope: usize,
+    pub(crate) entry_name: Option<syn::Ident>,
 }
 
 impl Parser {
@@ -442,7 +457,7 @@ impl Template {
         if self.projected {
             for argument in &self.arguments {
                 if matches!(&argument.ty, syn::Type::Path(path) if path.path.is_ident(parameter)) {
-                    return format!("Output<{}>", argument.name);
+                    return format!("{}::Output", argument.name);
                 }
             }
         }
@@ -450,13 +465,12 @@ impl Template {
     }
 
     fn project_output(&mut self, output: &mut syn::Type) -> syn::Result<()> {
-        if !self.projected {
-            return Ok(());
-        }
         use syn::visit_mut::VisitMut;
 
         struct Projections<'a> {
-            args: &'a mut [Parameter],
+            arguments: &'a mut [Parameter],
+            legacy: bool,
+            generated: Vec<syn::Ident>,
             error: Option<syn::Error>,
         }
 
@@ -466,61 +480,81 @@ impl Template {
                     syn::visit_mut::visit_type_mut(self, ty);
                     return;
                 };
-                if path.qself.is_some()
-                    || path.path.leading_colon.is_some()
-                    || path.path.segments.len() != 1
-                    || path.path.segments[0].ident != "Output"
-                {
+                let segments = &path.path.segments;
+                if path.qself.is_some() || path.path.leading_colon.is_some() {
                     syn::visit_mut::visit_type_mut(self, ty);
                     return;
                 }
-                let name = match &path.path.segments[0].arguments {
-                    syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
-                        match &args.args[0] {
-                            syn::GenericArgument::Type(syn::Type::Path(parameter))
-                                if parameter.qself.is_none() =>
-                            {
-                                parameter.path.get_ident()
+                let legacy = self.legacy && segments.len() == 1 && segments[0].ident == "Output";
+                let name = if legacy {
+                    match &segments[0].arguments {
+                        syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
+                            match &args.args[0] {
+                                syn::GenericArgument::Type(syn::Type::Path(parameter))
+                                    if parameter.qself.is_none() =>
+                                {
+                                    parameter.path.get_ident()
+                                }
+                                _ => None,
                             }
-                            _ => None,
                         }
+                        _ => None,
                     }
-                    _ => None,
+                } else if segments.len() == 2
+                    && segments[1].ident == "Output"
+                    && segments.iter().all(|segment| segment.arguments.is_empty())
+                {
+                    Some(&segments[0].ident)
+                } else {
+                    None
                 };
-                let Some((index, parameter)) = name.and_then(|name| {
-                    self.args
+                if let Some((index, parameter)) = name.and_then(|name| {
+                    self.arguments
                         .iter_mut()
                         .enumerate()
-                        .find(|(_, param)| &param.name == name)
-                }) else {
+                        .find(|(_, parameter)| &parameter.name == name)
+                }) {
+                    if matches!(parameter.ty, syn::Type::Infer(_)) {
+                        let placeholder = quote::format_ident!(
+                            "__ParseItOutput{}",
+                            index,
+                            span = parameter.name.span()
+                        );
+                        parameter.ty = syn::parse_quote!(#placeholder);
+                        self.generated.push(placeholder);
+                    }
+                    *ty = parameter.ty.clone();
+                } else if legacy {
                     self.error = Some(syn::Error::new_spanned(
                         path,
                         "Output<Rule> needs a declared grammar parameter",
                     ));
-                    return;
-                };
-                let rust_name =
-                    quote::format_ident!("__ParseItOutput{}", index, span = parameter.name.span());
-                parameter.ty = syn::parse_quote!(#rust_name);
-                *ty = parameter.ty.clone();
+                } else {
+                    syn::visit_mut::visit_type_mut(self, ty);
+                }
             }
         }
 
         let mut projections = Projections {
-            args: &mut self.arguments,
+            arguments: &mut self.arguments,
+            legacy: self.projected,
+            generated: Vec::new(),
             error: None,
         };
         projections.visit_type_mut(output);
         if let Some(error) = projections.error {
             return Err(error);
         }
-        self.types.extend(self.arguments.iter().filter_map(|arg| {
-            if let syn::Type::Path(path) = &arg.ty {
-                path.path.get_ident().cloned()
-            } else {
-                None
-            }
-        }));
+        self.types
+            .extend(projections.arguments.iter().filter_map(|parameter| {
+                let syn::Type::Path(path) = &parameter.ty else {
+                    return None;
+                };
+                path.path
+                    .get_ident()
+                    .filter(|name| projections.generated.contains(name))
+                    .cloned()
+            }));
         Ok(())
     }
 }
@@ -599,8 +633,11 @@ impl RawParser {
                 "a grammar template cannot declare value parameters",
             ));
         }
-        input.parse::<Token![->]>()?;
-        let mut ty = input.parse::<syn::Type>()?;
+        let mut ty = if input.parse::<Option<Token![->]>>()?.is_some() {
+            input.parse::<syn::Type>()?
+        } else {
+            syn::parse_quote_spanned!(name.span()=> _)
+        };
         if let Some(template) = &mut template {
             template.project_output(&mut ty)?;
         }
@@ -621,6 +658,8 @@ impl RawParser {
                 lints,
                 origin: None,
                 display_name: None,
+                scope: 0,
+                entry_name: None,
             },
             body: content.parse()?,
         })

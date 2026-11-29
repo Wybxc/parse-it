@@ -54,9 +54,14 @@ in predicates or fallible actions and use `RecognitionState` when matches
 depend on managed mutations. Recovery still uses typed repair actions.
 Handwritten `ParseIt` implementations can provide their own syntax methods.
 
-## Adopt grammar namespaces where they help
+## Use native modules and associated outputs
 
-Existing file fragments can move inside a `grammar name { ... }` namespace.
-Mark reused rules and templates `pub` in that namespace and import them
-where they are referenced. The [grammar reference](../reference/grammar.md)
-describes private rules and `Output<Item>` result projections.
+Move grammar fragments into `mod name { ... }` and import public rules or
+templates with `use name::Rule`. Use `pub mod` when callers outside the
+containing grammar should access the nested generated entries directly.
+Existing `grammar` and `import` scopes still work.
+
+Write `Item::Output` where a template previously used `Output<Item>`.
+A forwarding rule with a known capture shape can omit its output type.
+See the [grammar reference](../reference/grammar.md) for complete examples
+of visibility, capture shapes, and `ParseIt` entrypoints.

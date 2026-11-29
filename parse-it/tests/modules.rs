@@ -62,3 +62,59 @@ fn modules_resolve_private_helpers_templates_and_arguments_in_their_scope() {
     };
     assert_eq!(first.kind(), "first::Rule");
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Expr(char);
+
+parse_it! {
+    #[parser]
+    mod native {
+        use super::Expr;
+        type Lexer = parse_it::CharLexer;
+
+        pub mod expression {
+            use super::types::Type;
+            use super::Expr;
+
+            pub Expr -> Expr { value:Type => Expr(value), }
+        }
+
+        mod types {
+            pub Type { @'a' => self, }
+        }
+
+        pub mod templates {
+            pub Wrapped<Open, Item, Close> { ~Open Item ~Close => self, }
+            pub NonEmpty<Item> -> Vec<Item::Output> { Item+ => self, }
+        }
+
+        use expression::Expr;
+        use templates::{Wrapped, NonEmpty};
+        use types::Type;
+
+        pub Program -> Expr { Expr => self, }
+        pub List { NonEmpty<Wrapped<'(', Type, ')'>> => self, }
+    }
+
+    #[parser]
+    mod root_collision {
+        use super::Expr;
+        type Lexer = parse_it::CharLexer;
+
+        pub Expr -> Expr { @'a' => Expr(self), }
+    }
+}
+
+#[test]
+fn native_modules_keep_grammar_and_rust_names_in_separate_namespaces() {
+    assert_eq!(native::Program::default().parse("a").unwrap(), Expr('a'));
+    assert_eq!(
+        native::expression::Expr::default().parse("a").unwrap(),
+        Expr('a')
+    );
+    assert_eq!(
+        root_collision::Expr::default().parse("a").unwrap(),
+        Expr('a')
+    );
+    assert_eq!(native::List::default().parse("(a)(a)").unwrap(), ['a', 'a']);
+}

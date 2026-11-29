@@ -64,7 +64,7 @@ pub use crate::{
         CloneState, DeferredState, JournalState, RecognitionState, SimpleState, TransactionalState,
         TruncateState,
     },
-    entry::{replay_argument, ArgumentFactory, ParseEntry, ReplayArgument},
+    entry::{replay_argument, ArgumentFactory, ReplayArgument},
     lexer::{CharLexer, Cursor, LexError, LexErrorKind, LexerInput, LexerState, Span},
     memo::{left_rec, memorize, Memo},
     parser::{
@@ -74,6 +74,9 @@ pub use crate::{
         SyntaxTokenKind, SyntaxTree, TokenIndex,
     },
 };
+
+#[doc(hidden)]
+pub use crate::entry::ParseEntry;
 
 /// The input session passed to a handwritten grammar fragment.
 pub type ParseInput<'src, L = CharLexer> = ParserState<'src, L>;

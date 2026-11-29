@@ -119,31 +119,33 @@ parse_it! {
         use super::lex::Token;
         type Lexer = super::lex::Initial;
 
-        grammar strings {
+        mod strings {
+            use super::{decode, Cow, Token};
+
             #[label("JSON string")]
             pub StringValue -> Cow<'src, str> {
                 Token::Text(text) => decode(text),
             }
         }
 
-        grammar collections {
-            pub CommaItems<Item> -> Vec<Output<Item>> {
+        mod collections {
+            pub CommaItems<Item> -> Vec<Item::Output> {
                 Separated<Item, ','> => self,
             }
         }
 
-        grammar arrays {
-            import super::Value;
-            import collections::CommaItems;
+        mod arrays {
+            use super::collections::CommaItems;
+            use super::{JsonValue, Value};
             pub Array -> JsonValue<'src> {
                 Delimited<'[', CommaItems<Value>, ']'> => JsonValue::Array(self),
             }
         }
 
-        grammar objects {
-            import super::Value;
-            import strings::StringValue;
-            import collections::CommaItems;
+        mod objects {
+            use super::collections::CommaItems;
+            use super::strings::StringValue;
+            use super::{Cow, JsonValue, Value};
             pub Object -> JsonValue<'src> {
                 Delimited<'{', CommaItems<Member>, '}'> => JsonValue::Object(self),
             }
@@ -152,9 +154,9 @@ parse_it! {
             }
         }
 
-        import arrays::Array;
-        import objects::Object;
-        import strings::StringValue;
+        use arrays::Array;
+        use objects::Object;
+        use strings::StringValue;
 
         pub Value -> JsonValue<'src> {
             Token::Number(raw) => JsonValue::Number(raw),

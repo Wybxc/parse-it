@@ -7,6 +7,8 @@ mod syntax;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use self::buffer::{Entry, TokenBuffer};
+pub use crate::entry::ParseEntry;
+
 pub use self::error::{
     Diagnostic, Error, ErrorKind, Expected, Failure, IntoDiagnostic, Label, Repair, Severity,
     SourceLocation,
