@@ -374,7 +374,7 @@ fn mutual_growth_agrees_with_reachability_over_unrolled_derivations() {
             if greatest[rule].is_none_or(|before| end > before) {
                 greatest[rule] = Some(end);
             }
-            let terminal = [b'b', b'a'][rule];
+            let terminal = b"ba"[rule];
             if bytes.get(end) == Some(&terminal) {
                 queue.push_back((1 - rule, end + 1));
             }
