@@ -22,3 +22,26 @@ where
         assert_eq!(deferred.check(source).is_ok(), complete, "deferred check case {case}: {source:?}");
     }
 }
+
+fn verify_rewrite<T, P, Q>(case: &str, original: &P, rewritten: &Q, preserves_tree: bool)
+where
+    T: std::fmt::Debug + PartialEq,
+    P: for<'src> ParseIt<Output<'src> = T>,
+    Q: for<'src> ParseIt<Output<'src> = T>,
+{
+    for source in INPUTS {
+        let a = original.parse_prefix(source);
+        let b = rewritten.parse_prefix(source);
+        assert_eq!(a.as_ref().ok(), b.as_ref().ok(), "{case}: {source:?}");
+        assert_eq!(original.parse(source).ok(), rewritten.parse(source).ok(), "{case}: {source:?}");
+        assert_eq!(original.check(source).is_ok(), rewritten.check(source).is_ok(), "{case}: {source:?}");
+        if preserves_tree {
+            assert_eq!(a, b, "{case}: {source:?}");
+            assert_eq!(original.parse_recovering(source), rewritten.parse_recovering(source), "{case}: {source:?}");
+            let a = original.parse_syntax(source);
+            let b = rewritten.parse_syntax(source);
+            assert_eq!(a.root(), b.root(), "{case}: {source:?}");
+            assert_eq!(a.diagnostics(), b.diagnostics(), "{case}: {source:?}");
+        }
+    }
+}

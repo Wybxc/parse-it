@@ -275,7 +275,8 @@ impl<'a> Analysis<'a> {
             Kind::Repeat { body, bounds } if bounds.maximum() != Some(0) => {
                 self.collect_left_calls(body, in_lookahead, calls);
             }
-            Kind::Erase(body)
+            Kind::Argument { body, .. }
+            | Kind::Erase(body)
             | Kind::Bind(body)
             | Kind::WithSpan { body, .. }
             | Kind::List { item: body, .. } => {
@@ -478,9 +479,10 @@ impl<'a> Analysis<'a> {
                     effects: body.effects,
                 }
             }
-            Kind::WithSpan { body, .. } | Kind::Erase(body) | Kind::Bind(body) => {
-                self.possibilities(body)
-            }
+            Kind::WithSpan { body, .. }
+            | Kind::Argument { body, .. }
+            | Kind::Erase(body)
+            | Kind::Bind(body) => self.possibilities(body),
             Kind::Construct(action) => {
                 let Kind::Sequence(parts) = &action.body.kind else {
                     unreachable!("an action is attached to a production sequence");
@@ -605,7 +607,10 @@ fn failure_modes(node: &Node) -> Failures {
                 ..item.union(separator)
             }
         }
-        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => failure_modes(body),
+        Kind::Argument { body, .. }
+        | Kind::Erase(body)
+        | Kind::Bind(body)
+        | Kind::WithSpan { body, .. } => failure_modes(body),
         Kind::Construct(action) => {
             let body = failure_modes(&action.body);
             Failures {
@@ -624,12 +629,20 @@ fn same_match(left: &Node, right: &Node) -> bool {
     }
 
     match (&left.kind, &right.kind) {
-        (Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. }, _) => {
-            same_match(body, right)
-        }
-        (_, Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. }) => {
-            same_match(left, body)
-        }
+        (
+            Kind::Argument { body, .. }
+            | Kind::Erase(body)
+            | Kind::Bind(body)
+            | Kind::WithSpan { body, .. },
+            _,
+        ) => same_match(body, right),
+        (
+            _,
+            Kind::Argument { body, .. }
+            | Kind::Erase(body)
+            | Kind::Bind(body)
+            | Kind::WithSpan { body, .. },
+        ) => same_match(left, body),
         (Kind::Empty, Kind::Empty) | (Kind::End, Kind::End) => true,
         (Kind::Terminal(Terminal::Character(a)), Kind::Terminal(Terminal::Character(b))) => {
             a.value() == b.value()
@@ -714,7 +727,10 @@ fn at_end(node: &Node, callee: &mut impl FnMut(RuleId) -> AtEnd) -> AtEnd {
             .map(|part| at_end(part, callee))
             .find(|result| *result != Mismatch)
             .unwrap_or(Mismatch),
-        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => at_end(body, callee),
+        Kind::Argument { body, .. }
+        | Kind::Erase(body)
+        | Kind::Bind(body)
+        | Kind::WithSpan { body, .. } => at_end(body, callee),
         Kind::Lookahead { body, positive } => match (at_end(body, callee), positive) {
             (Matches, false) => Mismatch,
             (Mismatch, false) => Matches,
@@ -774,7 +790,10 @@ fn literal_head(node: &Node) -> Option<&Terminal> {
     match &node.kind {
         Kind::Terminal(term @ (Terminal::Character(_) | Terminal::Literal(_))) => Some(term),
         Kind::Sequence(parts) => literal_head(parts.first()?),
-        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => literal_head(body),
+        Kind::Argument { body, .. }
+        | Kind::Erase(body)
+        | Kind::Bind(body)
+        | Kind::WithSpan { body, .. } => literal_head(body),
         Kind::Construct(action) => literal_head(&action.body),
         _ => None,
     }

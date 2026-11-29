@@ -279,3 +279,69 @@ mod restricted_entry {
         let _: Value = grammar::Restricted::default().parse("x").unwrap();
     }
 }
+
+parse_it! {
+    #[parser]
+    mod argument_origins {
+        type Lexer = parse_it::CharLexer;
+
+        mod library {
+            type Local = &'static str;
+            fn length() -> usize { 9 }
+
+            pub Decorate<Item> -> (Item::Output, Local, usize) {
+                part:Item => (part, "library", length()),
+            }
+            pub Echo<Item> { Item => self, }
+            pub AsTyped<T; Item: T> -> T { Item => self, }
+            pub Wrapped<Item> { Item @'!' => self, }
+        }
+
+        pub mod first {
+            type Local = char;
+            fn length() -> usize { 2 }
+            use super::library::{Decorate, Echo, AsTyped, Wrapped};
+
+            pub Entry { Decorate<<Local>{length()}> => self, }
+            pub Pure { Echo<@'q'> => self, }
+            pub Explicit { AsTyped<Local; <Local>> => self, }
+            pub Flat { Wrapped<(<Local> <Local>)> => self, }
+        }
+
+        pub mod second {
+            type Local = char;
+            fn length() -> usize { 3 }
+            use super::library::Decorate;
+            pub Entry { Decorate<<Local>{length()}> => self, }
+        }
+        #[cfg(any())]
+        mod excluded {
+            use super::library::{AsTyped, Decorate, Echo};
+            type Local = MissingRustType;
+            type Same = Local;
+            pub Constraint { AsTyped<Same; <Local>> => self, }
+            pub Root { Decorate<<Local>{unknown_length()}> => self, }
+            pub Pure { Echo<@'q'> => self, }
+            pub Cycle -> Local { empty prefix:Cycle 'a' => prefix, <Local> => self, }
+        }
+    }
+}
+
+#[test]
+fn templates_keep_the_caller_scope_of_types_and_runtime_expressions() {
+    let first = argument_origins::first::Entry::default();
+    let second = argument_origins::second::Entry::default();
+    assert_eq!(argument_origins::first::Pure::default().parse("q"), Ok('q'));
+    assert_eq!(first.parse("ab"), Ok((vec!['a', 'b'], "library", 9)));
+    assert_eq!(second.parse("abc"), Ok((vec!['a', 'b', 'c'], "library", 9)));
+    assert!(first.check("abc").is_err());
+    assert!(second.check("ab").is_err());
+    assert_eq!(
+        argument_origins::first::Explicit::default().parse("a"),
+        Ok('a')
+    );
+    assert_eq!(
+        argument_origins::first::Flat::default().parse("ab!"),
+        Ok(('a', 'b', '!'))
+    );
+}

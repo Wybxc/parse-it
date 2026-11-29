@@ -13,11 +13,6 @@ use super::{
     Signatures,
 };
 
-mod keyword {
-    syn::custom_keyword!(grammar);
-    syn::custom_keyword!(import);
-}
-
 #[derive(Default)]
 pub(super) struct GrammarItems {
     pub(super) parsers: Vec<Parser>,
@@ -64,6 +59,8 @@ pub(super) fn read_fragments(fragments: Fragments, directory: &Path) -> syn::Res
             path: Vec::new(),
             attrs: Vec::new(),
             items: Vec::new(),
+            type_links: Vec::new(),
+            type_checks: Vec::new(),
             vis: Visibility::Inherited,
         }],
         ..Modules::default()
@@ -99,16 +96,6 @@ impl Modules {
             let source = chunk.source;
             let parsed = (|input: syn::parse::ParseStream| {
                 while !input.is_empty() {
-                    if input.peek(keyword::grammar) && input.peek2(Ident) {
-                        return Err(input.error("use `mod name { ... }` for a grammar module"));
-                    }
-                    if input.peek(keyword::import)
-                        && (input.peek2(Ident)
-                            || input.peek2(Token![self])
-                            || input.peek2(Token![super]))
-                    {
-                        return Err(input.error("use `use path::Rule;` to import grammar rules"));
-                    }
                     let fork = input.fork();
                     let attrs = fork.call(Attribute::parse_outer)?;
                     if fork.peek(Token![extern]) && fork.peek2(Ident) {
@@ -158,6 +145,8 @@ impl Modules {
                             vis,
                             attrs,
                             items: Vec::new(),
+                            type_links: Vec::new(),
+                            type_checks: Vec::new(),
                         });
                         self.read_scope(child, fragment, &child_directory)?;
                     } else if use_declaration(&fork) {
@@ -653,27 +642,6 @@ mod tests {
         .err()
         .unwrap();
         assert!(ambiguous.to_string().contains("ambiguous use"));
-    }
-
-    #[test]
-    fn development_only_spellings_report_their_current_replacements() {
-        let cases = [
-            (quote! { grammar child {} }, "use `mod name { ... }`"),
-            (quote! { import child::Item; }, "use `use path::Rule;`"),
-            (
-                quote! { Take<Item> -> Output<Item> { Item => self, } },
-                "use Item::Output",
-            ),
-        ];
-        for (source, replacement) in cases {
-            let error = read(source).err().expect("old spellings are rejected");
-            assert!(error.to_string().contains(replacement), "{error}");
-        }
-        assert!(read(quote! {
-            struct Output<T>(T);
-            Rule -> Output<char> { @'a' => Output(self), }
-        })
-        .is_ok());
     }
 
     #[test]

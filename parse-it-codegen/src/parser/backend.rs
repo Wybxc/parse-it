@@ -1,5 +1,7 @@
 mod scopes;
 
+use std::cell::{Cell, RefCell};
+
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{visit_mut::VisitMut, Ident};
@@ -27,9 +29,26 @@ struct Context {
     recursion_groups: Vec<Vec<RuleId>>,
     deferred: Vec<bool>,
     scope_depths: Vec<usize>,
+    scope_gates: Vec<Vec<syn::Attribute>>,
+    fragment_count: Cell<usize>,
+    fragments: RefCell<Vec<Fragment>>,
+}
+
+struct Fragment {
+    scope: usize,
+    name: Ident,
+    gates: Vec<syn::Attribute>,
+    declaration: TokenStream,
 }
 
 impl Context {
+    fn gates<'a>(&'a self, rule: &'a Rule) -> Vec<&'a syn::Attribute> {
+        self.scope_gates[rule.scope]
+            .iter()
+            .chain(&rule.gates)
+            .collect()
+    }
+
     fn external_path(&self, id: ExternalId, scope: usize) -> TokenStream {
         let external = &self.externals[id.0];
         let function = &external.function;
@@ -131,12 +150,25 @@ impl Grammar {
                 .iter()
                 .map(|module| module.path.len())
                 .collect(),
+            scope_gates: self
+                .modules
+                .iter()
+                .map(|scope| {
+                    crate::syntax::RustModule::gates(&self.modules, &scope.path)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .collect(),
+            fragment_count: Cell::new(0),
+            fragments: RefCell::default(),
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
         let fields = self.rules.iter().map(|rule| {
             let emit = memo_field(rule.id, false);
             let check = memo_field(rule.id, true);
+            let gates = context.gates(rule);
             if rule.recursion_group.is_some() {
                 let alias = output_alias(&rule.name);
                 let output = quote!(#alias<'src>);
@@ -145,10 +177,10 @@ impl Grammar {
                 } else {
                     output
                 };
-                quote! { #emit: #runtime::memo::GroupMemo<#output>, #check: #runtime::memo::GroupMemo<()>, }
+                quote! { #(#gates)* #emit: #runtime::memo::GroupMemo<#output>, #(#gates)* #check: #runtime::memo::GroupMemo<()>, }
             } else {
-                let emit = rule.memo.emit_failures.then(|| quote!(#emit: #runtime::memo::FailureMemo,));
-                let check = rule.memo.check_results.then(|| quote!(#check: #runtime::memo::CheckMemo,));
+                let emit = rule.memo.emit_failures.then(|| quote!(#(#gates)* #emit: #runtime::memo::FailureMemo,));
+                let check = rule.memo.check_results.then(|| quote!(#(#gates)* #check: #runtime::memo::CheckMemo,));
                 quote!(#emit #check)
             }
         });
@@ -545,6 +577,8 @@ impl Rule {
 
     fn method(&self, context: &Context, checking: bool) -> TokenStream {
         let runtime = &context.crate_name;
+        let gates = &self.gates;
+        let full_gates = context.gates(self);
         let memo_type = &context.memo_type;
         let memos = &context.memos;
         let name = &self.display_name;
@@ -575,6 +609,7 @@ impl Rule {
             },
             rule_output: &self.output,
             scope: self.scope,
+            gates: &full_gates,
         };
         let parser = if self.iterative_prefix != 0
             && checking
@@ -583,6 +618,7 @@ impl Rule {
         {
             let parse_rule = rule_function(self.id, false);
             return quote! {
+                #(#gates)*
                 pub(crate) fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
                     -> Result<(), #runtime::Failure>
                 {
@@ -639,6 +675,7 @@ impl Rule {
             } else {
                 let candidate = candidate_function(self.id, checking);
                 candidate_declaration = quote! {
+                    #(#gates)*
                     pub(crate) fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
                         -> Result<#output, #runtime::Failure>
                     {
@@ -718,6 +755,7 @@ impl Rule {
         };
         quote! {
             #candidate_declaration
+            #(#gates)*
             #allow_unused_parameters
             pub(crate) fn #method<#lifetimes>(
                 #state: &mut #state_type,
@@ -792,6 +830,7 @@ struct Emitter<'a> {
     mode: EmitMode,
     rule_output: &'a syn::Type,
     scope: usize,
+    gates: &'a [&'a syn::Attribute],
 }
 
 #[derive(Default)]
@@ -801,6 +840,7 @@ struct SequenceCode {
     prepare: Vec<TokenStream>,
     unpack: Vec<TokenStream>,
     jobs: Vec<Ident>,
+    single_plan: Option<Ident>,
 }
 
 impl Emitter<'_> {
@@ -1047,6 +1087,37 @@ impl Emitter<'_> {
                     Ok::<_, #runtime::Failure>(#wrapped)
                 })()}
             }
+            Kind::Argument {
+                body,
+                placed,
+                constraint,
+            } => {
+                let matched = if let Some((origin, output)) =
+                    placed.as_ref().filter(|(origin, _)| *origin != self.scope)
+                {
+                    let mode = if node.captures.is_empty() && !self.mode.omits_values() {
+                        EmitMode::Discard
+                    } else {
+                        self.mode
+                    };
+                    self.scoped_argument(body, state, *origin, output, mode)
+                } else {
+                    self.node(body, state, strict_first)
+                };
+                if let Some(constraint) = constraint.as_ref().filter(|_| !silent) {
+                    let ty = if planning {
+                        quote!(#runtime::memo::Derivation<'src, #constraint>)
+                    } else {
+                        quote!(#constraint)
+                    };
+                    quote_spanned!(span=> (|| {
+                        let value: #ty = #matched?;
+                        Ok::<_, #runtime::Failure>(value)
+                    })())
+                } else {
+                    matched
+                }
+            }
             Kind::Bind(body) => self.node(body, state, true),
             Kind::Erase(body) => self.node_in(
                 if checking {
@@ -1062,6 +1133,53 @@ impl Emitter<'_> {
         }
     }
 
+    fn scoped_argument(
+        &self,
+        body: &Node,
+        state: &Ident,
+        origin: usize,
+        output: &syn::Type,
+        mode: EmitMode,
+    ) -> TokenStream {
+        let context = self.context;
+        let id = context.fragment_count.get();
+        context.fragment_count.set(id + 1);
+        let name = format_ident!("__parse_it_fragment_{id}", span = Span::mixed_site());
+        let runtime = &context.crate_name;
+        let memo_type = &context.memo_type;
+        let memos = &context.memos;
+        let (lifetimes, state_type) = context.parser_state();
+        let result = match mode {
+            EmitMode::Check | EmitMode::Discard => quote!(()),
+            EmitMode::Value => quote!(#output),
+            EmitMode::Plan => quote!(#runtime::memo::Derivation<'src, #output>),
+        };
+        let input = generated("__parse_it_fragment_input");
+        let matched = Emitter {
+            context,
+            next_ident: 0,
+            mode,
+            rule_output: output,
+            scope: origin,
+            gates: self.gates,
+        }
+        .node(body, &input, true);
+        let gates = self.gates;
+        context.fragments.borrow_mut().push(Fragment {
+            scope: origin,
+            name: name.clone(),
+            gates: gates.iter().map(|gate| (*gate).clone()).collect(),
+            declaration: quote! {
+                #(#gates)*
+                #[inline]
+                pub(crate) fn #name<#lifetimes>(#input: &mut #state_type, #memos: &#memo_type<'src>)
+                    -> ::std::result::Result<#result, #runtime::Failure>
+                { #matched }
+            },
+        });
+        quote!(#name(#state, #memos))
+    }
+
     fn sequence(&mut self, parts: &[Node], state: &Ident, span: Span) -> TokenStream {
         if self.mode == EmitMode::Plan {
             if let [part] = parts {
@@ -1070,6 +1188,12 @@ impl Emitter<'_> {
         }
         let runtime = &self.context.crate_name;
         let mut code = self.sequence_parts(parts, state, None, self.mode == EmitMode::Value, false);
+        if self.mode == EmitMode::Plan && code.slots.len() == 1 {
+            if let Some(plan) = code.single_plan {
+                let parse = code.parse;
+                return quote_spanned!(span=> (|| { #(#parse)* Ok::<_, #runtime::Failure>(#plan) })());
+            }
+        }
         let value = materialize(std::mem::take(&mut code.slots));
         let output = if self.mode == EmitMode::Plan {
             value
@@ -1122,6 +1246,7 @@ impl Emitter<'_> {
                 code.parse.push(quote!(let #plan = #child?;));
                 code.prepare.push(quote!(let (#slot, #job) = #plan.job();));
                 if width == 1 {
+                    code.single_plan = Some(plan);
                     code.slots.push(quote!(#slot.take()));
                 } else {
                     let values = (0..width).map(|_| self.local("field")).collect::<Vec<_>>();
@@ -1171,6 +1296,13 @@ impl Emitter<'_> {
         };
         let checking = self.mode == EmitMode::Check;
         let planning = self.mode == EmitMode::Plan;
+        if planning
+            && construction.predicate.is_none()
+            && construction.body.captures.len() == 1
+            && matches!(construction.action.as_ref(), syn::Expr::Path(expr) if expr.path.is_ident(&crate::utils::capture_ident()))
+        {
+            return self.node(&construction.body, state, true);
+        }
         let needs_action = !checking || construction.fallible || construction.recognition_action;
         let (uses_aggregate, used_names) = if needs_action {
             construction.capture_reads()
@@ -1262,7 +1394,7 @@ impl Emitter<'_> {
                         #(#prepare)*
                         #tasks.finish(move || {
                             #(#unpack)*
-                            #finish(#output);
+                            #finish.store(#output);
                         });
                         #(#tasks.push(#jobs);)*
                     },

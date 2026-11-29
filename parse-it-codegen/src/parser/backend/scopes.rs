@@ -38,6 +38,7 @@ pub(super) fn emit(
     for _ in &surface.modules {
         tables.push(ScopeCode::default());
     }
+    let link_rules = surface.modules.len() > 1;
     let mut imports = TokenStream::new();
     for rule in rules {
         let scope = &surface.modules[rule.scope];
@@ -45,10 +46,14 @@ pub(super) fn emit(
         let code = &mut tables[rule.scope];
         let output = &rule.output;
         let alias = output_alias(&rule.name);
-        code.code.extend(quote! {
-            #[allow(dead_code, non_camel_case_types)]
-            pub(crate) type #alias<'src> = #output;
-        });
+        if link_rules || rule.recursion_group.is_some() {
+            let gates = &rule.gates;
+            code.code.extend(quote! {
+                #(#gates)*
+                #[allow(dead_code, non_camel_case_types)]
+                pub(crate) type #alias<'src> = #output;
+            });
+        }
         code.code.extend(rule.emit(context));
         if let Some(name) = &rule.entry_name {
             let vis = facade_visibility(&rule.vis, path.len());
@@ -58,26 +63,28 @@ pub(super) fn emit(
                 .extend(quote! { #vis use #source #entry as #name; });
         }
 
-        let mut functions = vec![
-            alias,
-            rule_function(rule.id, false),
-            rule_function(rule.id, true),
-        ];
-        if rule
-            .recursion_group
-            .is_some_and(|(group, _)| context.recursion_groups[group].len() > 1)
-        {
-            functions.extend([
-                candidate_function(rule.id, false),
-                candidate_function(rule.id, true),
-            ]);
+        if link_rules {
+            let mut functions = vec![
+                alias,
+                rule_function(rule.id, false),
+                rule_function(rule.id, true),
+            ];
+            if rule
+                .recursion_group
+                .is_some_and(|(group, _)| context.recursion_groups[group].len() > 1)
+            {
+                functions.extend([
+                    candidate_function(rule.id, false),
+                    candidate_function(rule.id, true),
+                ]);
+            }
+            let conditions = context.gates(rule);
+            imports.extend(quote! {
+                #(#conditions)*
+                #[allow(unused_imports)]
+                pub(super) use super::#(#path::)*{#(#functions),*};
+            });
         }
-        let conditions = inherited_conditions(&surface.modules, path);
-        imports.extend(quote! {
-            #(#conditions)*
-            #[allow(unused_imports)]
-            pub(super) use super::#(#path::)*{#(#functions),*};
-        });
     }
     for (index, external) in context.externals.iter().enumerate() {
         let path = &surface.modules[external.scope].path;
@@ -93,11 +100,41 @@ pub(super) fn emit(
         if let Some(output) = &external.output {
             let alias = output_alias(&external.name);
             code.extend(quote!(#[allow(dead_code, non_camel_case_types)] pub(crate) type #alias<'src> = #output;));
-            let conditions = inherited_conditions(&surface.modules, path);
+            let conditions = RustModule::gates(&surface.modules, path);
             imports.extend(quote!(
                 #(#conditions)*
                 #[allow(unused_imports)]
                 pub(super) use super::#(#path::)* #alias;
+            ));
+        }
+    }
+    for fragment in context.fragments.take() {
+        let path = &surface.modules[fragment.scope].path;
+        let conditions = RustModule::gates(&surface.modules, path);
+        let name = &fragment.name;
+        let gates = &fragment.gates;
+        tables[fragment.scope].code.extend(fragment.declaration);
+        imports.extend(quote!(
+            #(#conditions)*
+            #(#gates)*
+            #[allow(unused_imports)]
+            pub(super) use super::#(#path::)* #name;
+        ));
+    }
+    for scope in &surface.modules {
+        let path = &scope.path;
+        let conditions = RustModule::gates(&surface.modules, path);
+        for alias in &scope.type_links {
+            let name = &alias.ident;
+            let gates = alias
+                .attrs
+                .iter()
+                .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"));
+            imports.extend(quote!(
+                #(#conditions)*
+                #(#gates)*
+                #[allow(unused_imports)]
+                pub(super) use super::#(#path::)* #name;
             ));
         }
     }
@@ -168,15 +205,6 @@ fn source_path(path: &[Ident]) -> TokenStream {
         .collect::<TokenStream>();
     // A path ending in `::` can be followed by either an item or a glob.
     quote!(#root #path)
-}
-
-fn inherited_conditions<'a>(modules: &'a [RustModule], path: &'a [Ident]) -> Vec<&'a Attribute> {
-    modules
-        .iter()
-        .filter(|module| path.starts_with(&module.path))
-        .flat_map(|module| module.attrs.iter())
-        .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
-        .collect()
 }
 
 pub(super) fn entry_visibility(visibility: &Visibility, depth: usize) -> Visibility {
@@ -296,7 +324,9 @@ fn render(index: usize, modules: &[RustModule], code: &[ScopeCode]) -> (TokenStr
     let module = &modules[index];
     let items = &module.items;
     let local = &code[index].code;
-    let mut implementation = quote!(#(#items)* #local);
+    let types = &module.type_links;
+    let checks = &module.type_checks;
+    let mut implementation = quote!(#(#items)* #(#types)* #(#checks)* #local);
     let mut facade = code[index].public.clone();
     for (child, scope) in modules.iter().enumerate().filter(|(_, scope)| {
         scope.path.len() == module.path.len() + 1 && scope.path.starts_with(&module.path)

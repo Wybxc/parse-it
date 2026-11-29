@@ -370,7 +370,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 Entry::End(offset) => {
                     return Err(Error::eof(*offset, expected()).at_token(self.position.index))
                 }
-                Entry::Error { error, .. } => return Err(error.clone().into()),
+                Entry::Error { error, .. } => return Err(error.as_ref().clone().into()),
             }
         };
         self.record_token(SyntaxTokenKind::Matched, span, Some(self.position.index));
@@ -615,31 +615,63 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             depth: self.depth,
         };
         let saved = cache.borrow_mut().rule_at(key, self.position.session);
-        if let Some(value) = saved {
+        if let Some(mut value) = saved {
             let extent = value.end.index.0.max(value.effects.inspected);
             if let Some(last) = extent.checked_sub(1) {
                 self.input.borrow_mut().fill_to(last);
+            }
+            if let Some(fragment) = value.fragment {
+                value.effects.events.push(Event::Fragment(fragment));
             }
             self.apply(value.end, value.effects);
             return Ok(());
         }
 
         let mut fork = self.fork();
+        let start = self.cursor();
         self.input.borrow_mut().start_inspection(key.token);
-        let result = fork.syntax_rule(name, parse);
+        fork.effects.events.push(Event::Start(name));
+        let result = parse(&mut fork);
         let inspected = self.input.borrow_mut().finish_inspection();
         result?;
         let end = fork.cursor();
         let mut effects = fork.take_effects();
         effects.inspected = inspected;
+        let fragment = if L::RELOCATABLE_CHAR_EVENTS {
+            let anchor = |pos: Checkpoint| syntax::Anchor {
+                byte: pos.offset,
+                token: pos.index,
+            };
+            syntax::Fragment::freeze(
+                name,
+                anchor(start),
+                anchor(end),
+                TokenIndex(inspected),
+                &effects.events[1..],
+            )
+        } else {
+            None
+        };
+        if fragment.is_some() {
+            effects.events.clear();
+        } else {
+            effects.events.push(Event::Finish(DependencyRange {
+                consumed: start.index..end.index,
+                inspected: start.index..TokenIndex(inspected),
+            }));
+        }
         cache.borrow_mut().record_rule(
             key,
             incremental::RuleValue {
-                start_offset: self.position.offset,
+                start_offset: start.offset,
                 end,
                 effects: effects.clone(),
+                fragment: fragment.clone(),
             },
         );
+        if let Some(fragment) = fragment {
+            effects.events.push(Event::Fragment(fragment));
+        }
         self.apply(end, effects);
         Ok(())
     }
@@ -874,7 +906,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             Entry::Token { span, .. } => Err(Error::unexpected(*span, Some(Expected::EndOfInput))
                 .at_token(self.position.index)
                 .into()),
-            Entry::Error { error, .. } => Err(error.clone().into()),
+            Entry::Error { error, .. } => Err(error.as_ref().clone().into()),
         }
     }
 
@@ -1337,7 +1369,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                     Entry::End(offset) => Err(Error::eof(*offset, expected)
                         .at_token(self.position.index)
                         .into()),
-                    Entry::Error { error, .. } => Err(error.clone().into()),
+                    Entry::Error { error, .. } => Err(error.as_ref().clone().into()),
                 }
             }
         }
@@ -1441,7 +1473,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 Entry::Error {
                     error,
                     resume: None,
-                } => return Err(error.clone().into()),
+                } => return Err(error.as_ref().clone().into()),
                 Entry::End(offset) => {
                     return Err(Error::eof(*offset, None)
                         .at_token(self.position.index)
@@ -1527,7 +1559,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
                 Entry::Error {
                     error,
                     resume: None,
-                } => return Err(error.clone().into()),
+                } => return Err(error.as_ref().clone().into()),
                 Entry::End(_) => break,
             }
         }

@@ -50,7 +50,7 @@ parse_it! {
         type Lexer = parse_it::CharLexer;
 
         pub Letters -> Vec<char> { SeparatedCustom<Letter, ','> => self, }
-        pub Explicit -> Vec<char> { SeparatedCustom<char; 'x', ';'> => self, }
+        pub Explicit -> Vec<char> { SeparatedCustom<char; @'x', ';'> => self, }
         pub Nested -> Vec<Vec<char>> { SeparatedCustom<Letters, ';'> => self, }
         pub RightRecursive -> Vec<char> { Tail<Letter> => self, }
 
@@ -208,6 +208,13 @@ parse_it! {
             ticket:Ticket ':' ~Inspect(&ticket) => self,
         }
 
+        pub LocalBinding -> (Parcel, Parcel) {
+            WithNamed<(ticket:Ticket ~Inspect(&ticket))> => self,
+        }
+        WithNamed<Arg> -> (Parcel, Parcel) {
+            ref ticket:Ticket Arg => self,
+        }
+
         pub Cloning -> (String, String) {
             text:Text ':' other:ConsumeText(text.clone()) => (text, other),
         }
@@ -238,6 +245,9 @@ fn dependent_arguments_move_borrow_and_explicitly_clone_values() {
         cloned.parse("a:a").unwrap(),
         (String::from("a"), String::from("a"))
     );
+    let local = owned_arguments::LocalBinding::default();
+    assert_eq!(local.parse("aaa"), Ok((Parcel('a'), Parcel('a'))));
+    assert!(local.check("aab").is_err());
     for input in ["a:a", "a:b", "a:", "a:a!"] {
         assert_eq!(moved.check(input).is_ok(), moved.parse(input).is_ok());
         assert_eq!(borrowed.check(input).is_ok(), borrowed.parse(input).is_ok());
@@ -318,8 +328,9 @@ parse_it! {
 
         pub Bare { 'x' => self, }
         pub Untyped { Forward<'x'> => self, }
-        pub TypedCharacter { Echo<'x'> => self, }
-        pub TypedText { Echo<"x"> => self, }
+        pub TypedCharacter { Echo<@'x'> => self, }
+        pub TypedSilent { Echo<'x'> => self, }
+        pub TypedText { Echo<@"x"> => self, }
         pub ExplicitlySilent { Echo<~'x'> => self, }
         pub TypedWrapped { Echo<Spanned<(@'x' @'y')?>> => self, }
         pub PreserveSpan { Spanned<'x'> => self, }
@@ -330,9 +341,13 @@ parse_it! {
 }
 
 #[test]
-fn typed_template_arguments_capture_bare_literals_at_the_parameter_boundary() {
+fn literal_captures_follow_the_expression_in_all_template_arguments() {
     assert_eq!(capture_projection::Bare::default().parse("x"), Ok(()));
     assert_eq!(capture_projection::Untyped::default().parse("x"), Ok(()));
+    assert_eq!(
+        capture_projection::TypedSilent::default().parse("x"),
+        Ok(())
+    );
     assert_eq!(
         capture_projection::TypedCharacter::default().parse("x"),
         Ok('x')
@@ -379,4 +394,96 @@ fn many_until_desugars_to_a_probe_loop_and_a_final_match() {
         assert_eq!(library.output, expanded.output);
         assert_eq!(library.errors, expanded.errors);
     }
+}
+
+parse_it! {
+    #[parser]
+    mod arguments_are_expressions {
+        type Lexer = parse_it::CharLexer;
+
+        pub struct Output<T>(pub T);
+        pub struct Item;
+        LegitimateRustType<Item> -> Output<Item> { ~Item => Output(Item), }
+        pub Legal { LegitimateRustType<'x'> => self, }
+
+        Untyped<Item> { Item @'z' => self, }
+        Typed<Item> -> (char, char, char) { Item @'z' => self, }
+        Forced<T; Item: T> -> (char, char, char) { Item @'z' => self, }
+        pub Flat { Untyped<(@'x' @'y')> => self, }
+        pub FlatTyped { Typed<(@'x' @'y')> => self, }
+        pub FlatAnnotated { Forced<(char, char); (@'x' @'y')> => self, }
+
+        UntypedChoice<Term> -> char { Term 'b' => '1', 'a' => '2', }
+        TypedChoice<T; Term: T> -> char { Term 'b' => '1', 'a' => '2', }
+        pub Choice { UntypedChoice<('a' ^ @'c')> => self, }
+        pub ChoiceAnnotated { TypedChoice<char; ('a' ^ @'c')> => self, }
+    }
+}
+
+#[test]
+fn type_constraints_add_no_capture_cut_or_rule_depth_boundaries() {
+    use arguments_are_expressions as grammar;
+    let _typed_value: grammar::Output<grammar::Item> =
+        grammar::Legal::default().parse("x").unwrap();
+    let limits = parse_it::ResourceLimits {
+        max_rule_depth: 2,
+        ..Default::default()
+    };
+    let expected = Ok(('x', 'y', 'z'));
+    assert_eq!(
+        grammar::Flat::default().with_limits(limits).parse("xyz"),
+        expected
+    );
+    assert_eq!(
+        grammar::FlatTyped::default()
+            .with_limits(limits)
+            .parse("xyz"),
+        expected
+    );
+    assert_eq!(
+        grammar::FlatAnnotated::default()
+            .with_limits(limits)
+            .parse("xyz"),
+        expected
+    );
+    let plain = grammar::Choice::default();
+    let annotated = grammar::ChoiceAnnotated::default();
+    for source in ["", "a", "ab", "ac", "acb", "acbb"] {
+        assert_eq!(plain.parse(source), annotated.parse(source), "{source}");
+        assert_eq!(plain.check(source), annotated.check(source), "{source}");
+        assert_eq!(
+            plain.parse_syntax(source).dependency(),
+            annotated.parse_syntax(source).dependency()
+        );
+    }
+    assert!(annotated.parse("a").is_err());
+}
+
+parse_it! {
+    #[parser]
+    mod list_progress {
+        type Lexer = parse_it::CharLexer;
+        pub Primitive -> () { ~Separated1<&'a', ','> => (), }
+        pub Template -> () { Unchecked<&'a', ','> => (), }
+        Unchecked<Item, Separator> -> () { ~Item (~Separator ~Item)* => (), }
+    }
+}
+
+#[test]
+fn a_repetition_template_cannot_enforce_first_item_progress() {
+    assert_eq!(
+        list_progress::Template::default()
+            .parse_prefix("a")
+            .unwrap()
+            .consumed
+            .end,
+        0
+    );
+    assert_eq!(
+        list_progress::Primitive::default()
+            .parse_prefix("a")
+            .unwrap_err()
+            .kind(),
+        parse_it::ErrorKind::NoProgress
+    );
 }

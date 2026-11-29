@@ -6,7 +6,7 @@ pub(super) enum Entry<T> {
         span: Span,
     },
     Error {
-        error: LexError,
+        error: Box<LexError>,
         resume: Option<usize>,
     },
     End(usize),
@@ -121,8 +121,10 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
                     if self.virtual_run > self.max_virtual {
                         self.end_pending = true;
                         return Entry::Error {
-                            error: LexError::new(LexErrorKind::NoProgress, Span::empty(end))
-                                .with_message("too many virtual tokens at one source position"),
+                            error: Box::new(
+                                LexError::new(LexErrorKind::NoProgress, Span::empty(end))
+                                    .with_message("too many virtual tokens at one source position"),
+                            ),
                             resume: None,
                         };
                     }
@@ -133,8 +135,10 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
                 } else {
                     self.end_pending = true;
                     return Entry::Error {
-                        error: LexError::new(LexErrorKind::NoProgress, Span::empty(before))
-                            .with_message("the lexer rewound its input"),
+                        error: Box::new(
+                            LexError::new(LexErrorKind::NoProgress, Span::empty(before))
+                                .with_message("the lexer rewound its input"),
+                        ),
                         resume: None,
                     };
                 };
@@ -166,7 +170,10 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
                     self.end_pending = true;
                     None
                 };
-                Entry::Error { error, resume }
+                Entry::Error {
+                    error: Box::new(error),
+                    resume,
+                }
             }
         }
     }

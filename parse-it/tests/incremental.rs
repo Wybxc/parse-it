@@ -188,6 +188,44 @@ fn relocates_unchanged_character_rules_after_a_utf8_edit() {
 }
 
 #[test]
+fn moved_nodes_share_relative_storage_and_rebase_each_observation() {
+    use parse_it::{GreenNode, SyntaxElement, SyntaxTree};
+
+    fn last_item<'a>(tree: &'a SyntaxTree<'_>) -> &'a GreenNode {
+        let SyntaxElement::Node(document) = &tree.root().children()[0] else {
+            panic!("document node")
+        };
+        let Some(SyntaxElement::Node(item)) = document.children().last() else {
+            panic!("item node")
+        };
+        item
+    }
+    fn token(node: &GreenNode) -> &parse_it::SyntaxToken {
+        let SyntaxElement::Token(token) = &node.children()[0] else {
+            panic!("matched token")
+        };
+        token
+    }
+
+    let parser = characters::Document::default();
+    let mut session = SyntaxSession::new(parser);
+    let old = session.parse("aaaa🐈é");
+    let moved = session.reparse(&old, "🐈aaaa🐈é", Span::empty(0)).unwrap();
+    let (before, after) = (last_item(&old), last_item(&moved));
+    assert!(before.shares_structure_with(after));
+    assert_eq!(
+        token(after).span.start,
+        token(before).span.start + "🐈".len()
+    );
+    assert_eq!(
+        after.dependency().consumed.start.get(),
+        before.dependency().consumed.start.get() + 1
+    );
+    assert_eq!(old.token_id(token(before)), moved.token_id(token(after)));
+    same_tree(&moved, &parser.parse_syntax(moved.source()));
+}
+
+#[test]
 fn relocated_character_results_match_full_reparsing_through_damaged_edits() {
     let parser = characters::Document::default();
     let mut session = SyntaxSession::new(parser);

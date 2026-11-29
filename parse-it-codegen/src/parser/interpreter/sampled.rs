@@ -289,6 +289,68 @@ fn compile_sampled_grammars_and_compare_four_observations() {
     ] {
         writeln!(program, "parse_it! {{ #[parser] #[parse_it(optimize = {optimize}, defer_actions = {defer}, lints = \"allow\")] mod {module} {{ type Lexer = parse_it::CharLexer; {sources} }} }}").unwrap();
     }
+    let mut lhs = String::new();
+    let mut rhs = String::new();
+    for index in 0..9 {
+        // Pure, terminating subexpressions. A moved choice must never own a cut.
+        let p = random.expression(2, false).dsl();
+        let q = random.expression(2, false).dsl();
+        let r = random.expression(2, false).dsl();
+        for (sources, grouped, choice, erase, ty) in [
+            (
+                &mut lhs,
+                format!("(({p} {q}) {r})"),
+                format!("({p} [{q} | {r}])"),
+                format!("~({p} @'a')"),
+                "",
+            ),
+            (
+                &mut rhs,
+                format!("({p} ({q} {r}))"),
+                format!("[({p} {q}) | ({p} {r})]"),
+                format!("~(~({p} @'a'))"),
+                "-> ::parse_it::Spanned<()>",
+            ),
+        ] {
+            writeln!(
+                sources,
+                "pub Group{index} {{ Spanned<{grouped}> => self, }}"
+            )
+            .unwrap();
+            writeln!(
+                sources,
+                "pub Erase{index} {ty} {{ Spanned<{erase}> => self, }}"
+            )
+            .unwrap();
+            writeln!(
+                sources,
+                "pub Choice{index} {{ Spanned<{choice}> => self, }}"
+            )
+            .unwrap();
+        }
+    }
+    for (module, rules) in [("original", lhs), ("rewritten", rhs)] {
+        writeln!(program, "parse_it! {{ #[parser] #[parse_it(lints = \"allow\")] mod {module} {{ type Lexer = parse_it::CharLexer; {rules} }} }}").unwrap();
+    }
+    program.push_str(
+        r#"
+        macro_rules! library_client {
+            ($($shared:tt)*) => {
+                parse_it! {
+                    #[parser]
+                    mod consuming_crate {
+                        type Lexer = parse_it::CharLexer;
+                        mod shared { $($shared)* }
+                        use shared::Pair;
+                        fn count() -> usize { 2 }
+                        pub Entry { Pair<@'a'{count()}> => self, }
+                    }
+                }
+            }
+        }
+        grammar_library::pair_template!(library_client);
+    "#,
+    );
     program.push_str(include_str!("verify_sampled.in"));
     program.push_str("fn main() {\n");
     for (index, expression) in grammars.iter().enumerate() {
@@ -299,6 +361,21 @@ fn compile_sampled_grammars_and_compare_four_observations() {
             .join(",");
         writeln!(program, "verify({index}, &plain::Sample{index}::default(), &optimized::Sample{index}::default(), &deferred::Sample{index}::default(), &[{expected}]);").unwrap();
     }
+    for index in 0..9 {
+        for (law, rule, tree) in [
+            ("sequence associativity", "Group", true),
+            ("erasure and type annotation", "Erase", true),
+            ("left distribution", "Choice", false),
+        ] {
+            writeln!(program, "verify_rewrite({law:?}, &original::{rule}{index}::default(), &rewritten::{rule}{index}::default(), {tree});").unwrap();
+        }
+    }
+    program.push_str(
+        r#"
+        assert_eq!(consuming_crate::Entry::default().parse("aa!").unwrap(), (vec!['a', 'a'], '!'));
+        assert!(consuming_crate::Entry::default().check("a!").is_err());
+    "#,
+    );
     program.push_str("}\n");
 
     let path = env::temp_dir().join(format!("parse-it-sampled-{}", std::process::id()));
@@ -310,9 +387,27 @@ fn compile_sampled_grammars_and_compare_four_observations() {
         .canonicalize()
         .unwrap();
     fs::write(scratch.0.join("Cargo.toml"), format!(
-        "[package]\nname = \"parse-it-sampled\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nparse-it = {{ path = {:?} }}\n[workspace]\n",
+        "[package]\nname = \"parse-it-sampled\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nparse-it = {{ path = {:?} }}\ngrammar-library = {{ path = \"library\" }}\n[workspace]\n",
         runtime,
     )).unwrap();
+    fs::create_dir_all(scratch.0.join("library/src")).unwrap();
+    fs::write(
+        scratch.0.join("library/Cargo.toml"),
+        "[package]\nname = \"grammar-library\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        scratch.0.join("library/src/lib.rs"),
+        r#"
+        #[macro_export]
+        macro_rules! pair_template {
+            ($client:ident) => {
+                $client! { pub Pair<Item> -> (Item::Output, char) { Item @'!' => self, } }
+            }
+        }
+    "#,
+    )
+    .unwrap();
     fs::copy(runtime.join("../Cargo.lock"), scratch.0.join("Cargo.lock")).unwrap();
     fs::write(scratch.0.join("src/main.rs"), program).unwrap();
     let result = Command::new(env!("CARGO"))

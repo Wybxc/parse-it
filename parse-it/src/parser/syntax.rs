@@ -1,10 +1,15 @@
 mod edit;
+mod relative;
+
+pub(super) use relative::{Anchor, Fragment};
 
 pub use edit::{SyntaxEditError, SyntaxTokenId};
 
-use std::{ops::Range, sync::Arc};
-
-use rustc_hash::FxHashMap;
+use std::{
+    fmt,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 use crate::{Diagnostic, Expected, Span};
 
@@ -47,12 +52,19 @@ pub enum SyntaxElement {
     Error(Box<Diagnostic>),
 }
 
-/// An immutable node in the lossless tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An immutable node in the lossless tree, positioned in a particular source.
 pub struct GreenNode {
     kind: &'static str,
-    children: Box<[SyntaxElement]>,
+    children: NodeChildren,
     dependency: DependencyRange,
+}
+
+enum NodeChildren {
+    Positioned(Box<[SyntaxElement]>),
+    Relative {
+        fragment: Fragment,
+        positioned: OnceLock<Box<[SyntaxElement]>>,
+    },
 }
 
 impl GreenNode {
@@ -68,9 +80,110 @@ impl GreenNode {
 
     /// Children in parse and source order.
     pub fn children(&self) -> &[SyntaxElement] {
-        &self.children
+        match &self.children {
+            NodeChildren::Positioned(children) => children,
+            NodeChildren::Relative {
+                fragment,
+                positioned,
+            } => positioned.get_or_init(|| {
+                let mut anchor = fragment.anchor;
+                fragment
+                    .node
+                    .parts()
+                    .map(|part| {
+                        let child = match part {
+                            relative::Part::Node(node) => {
+                                SyntaxElement::Node(Self::from_fragment(Fragment {
+                                    anchor,
+                                    node: node.clone(),
+                                }))
+                            }
+                            relative::Part::Token(bytes) => {
+                                SyntaxElement::Token(relative::token(anchor, *bytes))
+                            }
+                        };
+                        part.advance(&mut anchor);
+                        child
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// Whether two occurrences share immutable syntax storage, even if they
+    /// have different byte spans and token indices.
+    pub fn shares_structure_with(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        matches!((&self.children, &other.children),
+            (NodeChildren::Relative { fragment: a, .. }, NodeChildren::Relative { fragment: b, .. })
+                if Arc::ptr_eq(&a.node, &b.node))
+    }
+
+    fn positioned(
+        kind: &'static str,
+        dependency: DependencyRange,
+        children: Box<[SyntaxElement]>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            dependency,
+            children: NodeChildren::Positioned(children),
+        })
+    }
+
+    fn from_fragment(fragment: Fragment) -> Arc<Self> {
+        Arc::new(Self {
+            kind: fragment.node.kind,
+            dependency: fragment.dependency(),
+            children: NodeChildren::Relative {
+                fragment,
+                positioned: OnceLock::new(),
+            },
+        })
     }
 }
+
+impl Clone for GreenNode {
+    fn clone(&self) -> Self {
+        let children = match &self.children {
+            NodeChildren::Positioned(children) => NodeChildren::Positioned(children.clone()),
+            NodeChildren::Relative {
+                fragment,
+                positioned,
+            } => NodeChildren::Relative {
+                fragment: fragment.clone(),
+                positioned: positioned.clone(),
+            },
+        };
+        Self {
+            kind: self.kind,
+            dependency: self.dependency.clone(),
+            children,
+        }
+    }
+}
+
+impl fmt::Debug for GreenNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GreenNode")
+            .field("kind", &self.kind)
+            .field("children", &self.children())
+            .field("dependency", &self.dependency)
+            .finish()
+    }
+}
+
+impl PartialEq for GreenNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.dependency == other.dependency
+            && self.children() == other.children()
+    }
+}
+
+impl Eq for GreenNode {}
 
 /// The input event ranges used by one syntax parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +199,7 @@ pub struct DependencyRange {
 pub struct SyntaxTree<'src> {
     source: &'src str,
     session: usize,
-    token_origins: FxHashMap<TokenIndex, SyntaxTokenId>,
+    token_origins: edit::TokenOrigins,
     root: Arc<GreenNode>,
     diagnostics: Vec<Diagnostic>,
     complete: bool,
@@ -147,6 +260,7 @@ impl<'src> SyntaxTree<'src> {
                     builder.push(SyntaxElement::Node(node));
                 }
                 Event::Token(token) => builder.token(token),
+                Event::Fragment(fragment) => builder.fragment(fragment),
                 Event::Error(error) => builder.push(SyntaxElement::Error(error)),
             }
         }
@@ -172,7 +286,7 @@ impl<'src> SyntaxTree<'src> {
         Self {
             source,
             session,
-            token_origins: FxHashMap::default(),
+            token_origins: edit::TokenOrigins::default(),
             root,
             diagnostics,
             complete,
@@ -185,6 +299,7 @@ pub(super) enum Event {
     Start(&'static str),
     Finish(DependencyRange),
     Token(SyntaxToken),
+    Fragment(Fragment),
     Error(Box<Diagnostic>),
 }
 
@@ -202,11 +317,7 @@ impl Frame {
     }
 
     fn finish(self, dependency: DependencyRange) -> Arc<GreenNode> {
-        Arc::new(GreenNode {
-            kind: self.kind,
-            children: self.children.into_boxed_slice(),
-            dependency,
-        })
+        GreenNode::positioned(self.kind, dependency, self.children.into_boxed_slice())
     }
 }
 
@@ -223,6 +334,60 @@ impl TreeBuilder {
             .expect("source node is open")
             .children
             .push(element);
+    }
+
+    fn fragment(&mut self, fragment: Fragment) {
+        if self.offset == fragment.anchor.byte
+            && self
+                .last_token
+                .is_none_or(|last| last < fragment.anchor.token)
+        {
+            self.offset += fragment.node.bytes;
+            if fragment.node.tokens != 0 {
+                self.last_token = Some(TokenIndex(
+                    fragment.anchor.token.0 + fragment.node.tokens - 1,
+                ));
+            }
+            self.push(SyntaxElement::Node(GreenNode::from_fragment(fragment)));
+            return;
+        }
+
+        // A caller can start tracing in the middle of a stream or commit an
+        // overlapping fork. Apply the ordinary byte coverage rules in that case.
+        let mut pending = vec![Event::Fragment(fragment)];
+        while let Some(event) = pending.pop() {
+            match event {
+                Event::Fragment(fragment) => {
+                    self.stack.push(Frame::new(fragment.node.kind));
+                    pending.push(Event::Finish(fragment.dependency()));
+                    let start = pending.len();
+                    let mut anchor = fragment.anchor;
+                    for part in fragment.node.parts() {
+                        pending.push(match part {
+                            relative::Part::Node(node) => Event::Fragment(Fragment {
+                                anchor,
+                                node: node.clone(),
+                            }),
+                            relative::Part::Token(bytes) => {
+                                Event::Token(relative::token(anchor, *bytes))
+                            }
+                        });
+                        part.advance(&mut anchor);
+                    }
+                    pending[start..].reverse();
+                }
+                Event::Finish(dependency) => {
+                    let node = self
+                        .stack
+                        .pop()
+                        .expect("a rule node is open")
+                        .finish(dependency);
+                    self.push(SyntaxElement::Node(node));
+                }
+                Event::Token(token) => self.token(token),
+                Event::Start(_) | Event::Error(_) => unreachable!("strict character fragment"),
+            }
+        }
     }
 
     fn token(&mut self, mut token: SyntaxToken) {

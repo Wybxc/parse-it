@@ -63,6 +63,7 @@ pub(super) struct Rule {
     pub(super) id: RuleId,
     pub(super) name: syn::Ident,
     pub(super) scope: usize,
+    pub(super) gates: Vec<syn::Attribute>,
     pub(super) entry_name: Option<syn::Ident>,
     pub(super) display_name: syn::LitStr,
     pub(super) body: Node,
@@ -130,6 +131,7 @@ impl Node {
             Kind::Repeat { body, .. }
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
+            | Kind::Argument { body, .. }
             | Kind::Erase(body)
             | Kind::Bind(body) => body.walk(visit),
             Kind::List {
@@ -211,7 +213,7 @@ impl Node {
         !references.is_empty()
     }
 
-    pub(super) fn runtime_references(&self, references: &mut References) {
+    pub(super) fn own_runtime_references(&self, references: &mut References) {
         use syn::visit::Visit;
 
         match &self.kind {
@@ -220,25 +222,43 @@ impl Node {
                     references.visit_expr(argument);
                 }
             }
-            Kind::Repeat { body, bounds } => {
-                if let Bounds::Bounded { min, max } = bounds {
-                    references.visit_expr(min);
-                    if let Some(max) = max {
-                        references.visit_expr(max);
-                    }
-                }
-                body.runtime_references(references);
-            }
-            Kind::Sequence(parts)
-            | Kind::Choice {
-                branches: parts, ..
+            Kind::Repeat {
+                bounds: Bounds::Bounded { min, max },
+                ..
             } => {
-                for part in parts {
+                references.visit_expr(min);
+                if let Some(max) = max {
+                    references.visit_expr(max);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn runtime_references(&self, references: &mut References) {
+        self.own_runtime_references(references);
+        match &self.kind {
+            Kind::Repeat { body, .. } => body.runtime_references(references),
+            Kind::Sequence(parts) => {
+                let mut free = References::default();
+                for part in parts.iter().rev() {
+                    if !free.is_empty() {
+                        for name in part.captures.names() {
+                            free.remove(&name);
+                        }
+                    }
+                    part.runtime_references(&mut free);
+                }
+                references.extend(&free);
+            }
+            Kind::Choice { branches, .. } => {
+                for part in branches {
                     part.runtime_references(references);
                 }
             }
             Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
+            | Kind::Argument { body, .. }
             | Kind::Erase(body)
             | Kind::Bind(body) => {
                 body.runtime_references(references);
@@ -264,6 +284,7 @@ impl Node {
             Kind::Repeat { body, .. }
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
+            | Kind::Argument { body, .. }
             | Kind::Erase(body)
             | Kind::Bind(body) => body.calls(searched),
             Kind::List {
@@ -357,6 +378,11 @@ pub(super) enum Kind {
     WithSpan {
         body: Box<Node>,
         lexeme: bool,
+    },
+    Argument {
+        body: Box<Node>,
+        placed: Option<(usize, Box<syn::Type>)>,
+        constraint: Option<Box<syn::Type>>,
     },
     Bind(Box<Node>),
     Erase(Box<Node>),

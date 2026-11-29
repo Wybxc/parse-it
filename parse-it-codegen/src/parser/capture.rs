@@ -133,6 +133,30 @@ impl CaptureShape {
         )
     }
 
+    pub(super) fn rust_slots(
+        &self,
+        runtime: &TokenStream,
+        rule: &mut impl FnMut(&syn::Ident) -> Option<syn::Type>,
+    ) -> Option<Vec<syn::Type>> {
+        self.slots
+            .iter()
+            .map(|slot| slot.ty.resolve(slot.origin, runtime, rule))
+            .collect()
+    }
+
+    pub(super) fn into_argument(mut self, types: Option<&[syn::Type]>) -> Self {
+        if let Some(types) = types {
+            debug_assert_eq!(self.slots.len(), types.len());
+            for (slot, ty) in self.slots.iter_mut().zip(types) {
+                slot.ty = TypeExpr::Rust(Rc::new(ty.clone()));
+            }
+        }
+        for slot in &mut self.slots {
+            slot.binding = None;
+        }
+        self
+    }
+
     pub(super) fn repeated(&self, optional: bool, origin: Span) -> Self {
         if self.is_empty() {
             return Self::default();
@@ -352,7 +376,7 @@ impl References {
         self.names.contains(name.strip_prefix("r#").unwrap_or(name))
     }
 
-    fn remove(&mut self, name: &syn::Ident) -> bool {
+    pub(super) fn remove(&mut self, name: &syn::Ident) -> bool {
         let name = name.to_string();
         self.names.remove(name.strip_prefix("r#").unwrap_or(&name))
     }

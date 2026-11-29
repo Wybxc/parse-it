@@ -168,7 +168,9 @@ impl ParserMod {
                     if aggregate {
                         return;
                     }
-                    action.body.runtime_references(&mut uses);
+                    action
+                        .body
+                        .walk(&mut |node| node.own_runtime_references(&mut uses));
                     for name in action.body.captures.names() {
                         if !name.to_string().starts_with('_') && !uses.contains(&name) {
                             report(

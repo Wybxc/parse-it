@@ -182,6 +182,7 @@ pub struct ModuleConfig {
     pub lexer_backend: LexerBackend,
     pub replay_lexer: Option<bool>,
     pub defer_actions: bool,
+    pub(crate) defer_recursive_only: bool,
 }
 
 impl Default for ModuleConfig {
@@ -204,6 +205,7 @@ impl Default for ModuleConfig {
             lexer_backend: LexerBackend::Auto,
             replay_lexer: None,
             defer_actions: false,
+            defer_recursive_only: false,
         }
     }
 }
@@ -243,7 +245,21 @@ impl ModuleConfig {
                     } else if meta.path.is_ident("optimize") {
                         config.optimize = meta.value()?.parse::<syn::LitBool>()?.value;
                     } else if meta.path.is_ident("defer_actions") {
-                        config.defer_actions = meta.value()?.parse::<syn::LitBool>()?.value;
+                        let value = meta.value()?;
+                        config.defer_recursive_only = if value.peek(syn::LitStr) {
+                            let mode = value.parse::<syn::LitStr>()?;
+                            if mode.value() != "auto" {
+                                return Err(syn::Error::new_spanned(
+                                    mode,
+                                    "expected true, false, or \"auto\"",
+                                ));
+                            }
+                            config.defer_actions = true;
+                            true
+                        } else {
+                            config.defer_actions = value.parse::<syn::LitBool>()?.value;
+                            false
+                        };
                     } else if meta.path.is_ident("replay_lexer") {
                         config.replay_lexer = Some(meta.value()?.parse::<syn::LitBool>()?.value);
                     } else if meta.path.is_ident("lexer_backend") {
@@ -303,6 +319,19 @@ pub(crate) struct RustModule {
     pub(crate) vis: syn::Visibility,
     pub(crate) attrs: Vec<syn::Attribute>,
     pub(crate) items: Vec<syn::Item>,
+    pub(crate) type_links: Vec<syn::ItemType>,
+    pub(crate) type_checks: Vec<syn::ItemFn>,
+}
+
+impl RustModule {
+    pub(crate) fn gates<'a>(modules: &'a [Self], path: &[syn::Ident]) -> Vec<&'a Attribute> {
+        modules
+            .iter()
+            .filter(|module| path.starts_with(&module.path))
+            .flat_map(|module| &module.attrs)
+            .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -411,6 +440,7 @@ pub struct Parser {
     pub(crate) display_name: Option<syn::LitStr>,
     pub(crate) scope: usize,
     pub(crate) entry_name: Option<syn::Ident>,
+    pub(crate) gates: Vec<Attribute>,
 }
 
 impl Parser {
@@ -515,13 +545,12 @@ impl Template {
         parameter.to_string()
     }
 
-    fn project_output(&mut self, output: &mut syn::Type) -> syn::Result<()> {
+    fn project_output(&mut self, output: &mut syn::Type) {
         use syn::visit_mut::VisitMut;
 
         struct Projections<'a> {
             arguments: &'a mut [Parameter],
             generated: Vec<syn::Ident>,
-            error: Option<syn::Error>,
         }
 
         impl VisitMut for Projections<'_> {
@@ -534,29 +563,6 @@ impl Template {
                 if path.qself.is_some() || path.path.leading_colon.is_some() {
                     syn::visit_mut::visit_type_mut(self, ty);
                     return;
-                }
-                if segments.len() == 1 && segments[0].ident == "Output" {
-                    if let syn::PathArguments::AngleBracketed(args) = &segments[0].arguments {
-                        if let Some(syn::GenericArgument::Type(syn::Type::Path(parameter))) =
-                            args.args.first().filter(|_| args.args.len() == 1)
-                        {
-                            if let Some(name) = parameter
-                                .path
-                                .get_ident()
-                                .filter(|_| parameter.qself.is_none())
-                            {
-                                if self.arguments.iter().any(|argument| argument.name == *name) {
-                                    self.error = Some(syn::Error::new_spanned(
-                                        &*path,
-                                        format!(
-                                            "use {name}::Output for the grammar parameter's output"
-                                        ),
-                                    ));
-                                    return;
-                                }
-                            }
-                        }
-                    }
                 }
                 let name = if segments.len() == 2
                     && segments[1].ident == "Output"
@@ -591,12 +597,8 @@ impl Template {
         let mut projections = Projections {
             arguments: &mut self.arguments,
             generated: Vec::new(),
-            error: None,
         };
         projections.visit_type_mut(output);
-        if let Some(error) = projections.error {
-            return Err(error);
-        }
         self.types
             .extend(projections.arguments.iter().filter_map(|parameter| {
                 let syn::Type::Path(path) = &parameter.ty else {
@@ -607,7 +609,6 @@ impl Template {
                     .filter(|name| projections.generated.contains(name))
                     .cloned()
             }));
-        Ok(())
     }
 }
 
@@ -691,7 +692,7 @@ impl RawParser {
             syn::parse_quote_spanned!(name.span()=> _)
         };
         if let Some(template) = &mut template {
-            template.project_output(&mut ty)?;
+            template.project_output(&mut ty);
         }
 
         let content;
@@ -712,6 +713,7 @@ impl RawParser {
                 display_name: None,
                 scope: 0,
                 entry_name: None,
+                gates: Vec::new(),
             },
             body: content.parse()?,
         })
@@ -1115,6 +1117,18 @@ impl Library {
     }
 }
 
+/// A template parameter substitutes one expression with its own local bindings.
+#[derive(Debug, Clone)]
+pub struct GrammarArgument {
+    pub(crate) body: Rc<Production>,
+    pub(crate) identity: usize,
+    pub(crate) shape_scope: usize,
+    pub(crate) uses_rust_scope: bool,
+    pub(crate) scope: Option<usize>,
+    pub(crate) slots: Option<Rc<[syn::Type]>>,
+    pub(crate) constraint: Option<Box<syn::Type>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Atom {
     Empty(proc_macro2::Span),
@@ -1135,6 +1149,7 @@ pub enum Atom {
     NonTerminal(syn::Ident),
     ValueCall(syn::Ident, Vec<syn::Expr>),
     TemplateCall(syn::Ident, Vec<syn::Type>, Vec<Production>),
+    Argument(Rc<GrammarArgument>),
     Sub(Box<Production>),
     Choice(Box<Production>, Vec<Production>),
     Repeat(Box<Atom>),

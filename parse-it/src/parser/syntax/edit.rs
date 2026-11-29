@@ -4,7 +4,10 @@ use rustc_hash::FxHashMap;
 
 use crate::Span;
 
-use super::{GreenNode, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree, TokenIndex};
+use super::{
+    relative, Anchor, GreenNode, NodeChildren, SyntaxElement, SyntaxToken, SyntaxTokenKind,
+    SyntaxTree, TokenIndex,
+};
 
 /// Identity of a nonempty, matched source token in a syntax tree.
 ///
@@ -14,6 +17,44 @@ use super::{GreenNode, SyntaxElement, SyntaxToken, SyntaxTokenKind, SyntaxTree, 
 pub struct SyntaxTokenId {
     session: usize,
     index: TokenIndex,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct TokenOrigins(Vec<TokenRun>);
+
+#[derive(Debug, Clone)]
+struct TokenRun {
+    start: TokenIndex,
+    end: TokenIndex,
+    origin: SyntaxTokenId,
+}
+
+impl TokenOrigins {
+    fn get(&self, index: TokenIndex) -> Option<SyntaxTokenId> {
+        let preceding = self.0.partition_point(|run| run.start <= index);
+        let run = self.0.get(preceding.checked_sub(1)?)?;
+        (index < run.end).then(|| SyntaxTokenId {
+            session: run.origin.session,
+            index: TokenIndex(run.origin.index.0 + (index.0 - run.start.0)),
+        })
+    }
+
+    fn push(&mut self, index: TokenIndex, origin: SyntaxTokenId) {
+        if let Some(previous) = self.0.last_mut() {
+            if previous.end == index
+                && previous.origin.session == origin.session
+                && previous.origin.index.0 + (index.0 - previous.start.0) == origin.index.0
+            {
+                previous.end.0 += 1;
+                return;
+            }
+        }
+        self.0.push(TokenRun {
+            start: index,
+            end: TokenIndex(index.0 + 1),
+            origin,
+        });
+    }
 }
 
 /// An invalid source edit or a parse of a different source.
@@ -44,13 +85,10 @@ impl SyntaxTree<'_> {
     }
 
     fn id_at(&self, index: TokenIndex) -> SyntaxTokenId {
-        self.token_origins
-            .get(&index)
-            .copied()
-            .unwrap_or(SyntaxTokenId {
-                session: self.session,
-                index,
-            })
+        self.token_origins.get(index).unwrap_or(SyntaxTokenId {
+            session: self.session,
+            index,
+        })
     }
 
     /// Reparse one source replacement and share unchanged syntax with this tree.
@@ -90,26 +128,35 @@ impl SyntaxTree<'_> {
         if updated.source != source {
             return Err(SyntaxEditError::SourceMismatch);
         }
-        updated.token_origins.clear();
-        let mut by_span = FxHashMap::default();
-        for (index, span) in tokens(&self.root).filter_map(matched) {
-            let next = if span.end <= start {
-                span
-            } else if span.start >= replaced.end {
-                Span {
-                    start: new_end + (span.start - replaced.end),
-                    end: new_end + (span.end - replaced.end),
-                }
-            } else {
-                continue;
-            };
-            by_span.insert(next, index);
-        }
+        updated.token_origins.0.clear();
+        let mut stable = matched_tokens(&self.root)
+            .filter_map(|(index, span)| {
+                let shifted = if span.end <= start {
+                    span
+                } else if span.start >= replaced.end {
+                    Span {
+                        start: new_end + (span.start - replaced.end),
+                        end: new_end + (span.end - replaced.end),
+                    }
+                } else {
+                    return None;
+                };
+                Some((index, shifted))
+            })
+            .peekable();
 
         let mut first_changed = TokenIndex(0);
-        for (next, span) in tokens(&updated.root).filter_map(matched) {
-            if let Some(old) = by_span.remove(&span) {
-                updated.token_origins.insert(next, self.id_at(old));
+        for (next, span) in matched_tokens(&updated.root) {
+            let position = (span.start, span.end);
+            while stable
+                .peek()
+                .is_some_and(|(_, span)| (span.start, span.end) < position)
+            {
+                stable.next();
+            }
+            if stable.peek().is_some_and(|(_, previous)| *previous == span) {
+                let (old, _) = stable.next().unwrap();
+                updated.token_origins.push(next, self.id_at(old));
                 if old == next && next == first_changed && span.end <= start {
                     first_changed.0 += 1;
                 }
@@ -128,22 +175,67 @@ fn matched(token: &SyntaxToken) -> Option<(TokenIndex, Span)> {
         .then_some((index, token.span))
 }
 
-fn tokens(root: &GreenNode) -> impl Iterator<Item = &SyntaxToken> {
-    let mut stack = vec![root.children.iter()];
-    iter::from_fn(move || loop {
-        match stack.last_mut()?.next() {
-            Some(SyntaxElement::Node(node)) => stack.push(node.children.iter()),
-            Some(SyntaxElement::Token(token)) => return Some(token),
-            Some(SyntaxElement::Error(_)) => {}
-            None => {
-                stack.pop();
+enum Leaves<'a> {
+    Positioned(std::slice::Iter<'a, SyntaxElement>),
+    Relative(std::slice::Iter<'a, relative::Part>, Anchor),
+}
+
+impl<'a> Leaves<'a> {
+    fn from_node(node: &'a GreenNode) -> Self {
+        match &node.children {
+            NodeChildren::Positioned(children) => Self::Positioned(children.iter()),
+            NodeChildren::Relative { fragment, .. } => {
+                Self::Relative(fragment.node.parts(), fragment.anchor)
             }
+        }
+    }
+}
+
+fn matched_tokens(root: &GreenNode) -> impl Iterator<Item = (TokenIndex, Span)> + '_ {
+    let mut stack = vec![Leaves::from_node(root)];
+    iter::from_fn(move || loop {
+        let downstream = match stack.last_mut()? {
+            Leaves::Positioned(children) => match children.next() {
+                Some(SyntaxElement::Node(node)) => Some(Leaves::from_node(node)),
+                Some(SyntaxElement::Token(token)) => {
+                    if let Some(matched) = matched(token) {
+                        return Some(matched);
+                    }
+                    continue;
+                }
+                Some(SyntaxElement::Error(_)) => continue,
+                None => None,
+            },
+            Leaves::Relative(parts, anchor) => match parts.next() {
+                Some(part) => {
+                    let start = *anchor;
+                    part.advance(anchor);
+                    match part {
+                        relative::Part::Node(node) => Some(Leaves::Relative(node.parts(), start)),
+                        relative::Part::Token(_) => {
+                            return Some((
+                                start.token,
+                                Span {
+                                    start: start.byte,
+                                    end: anchor.byte,
+                                },
+                            ))
+                        }
+                    }
+                }
+                None => None,
+            },
+        };
+        if let Some(next) = downstream {
+            stack.push(next);
+        } else {
+            stack.pop();
         }
     })
 }
 
 fn child_nodes(node: &GreenNode) -> impl DoubleEndedIterator<Item = &Arc<GreenNode>> {
-    node.children.iter().filter_map(|child| match child {
+    node.children().iter().filter_map(|child| match child {
         SyntaxElement::Node(node) => Some(node),
         _ => None,
     })
@@ -188,6 +280,14 @@ fn reuse_prefix(
             mapped.push(Arc::clone(node));
             continue;
         }
+        if let Some(previous) = candidates.get(&key(node)).filter(|previous| {
+            reusable(node)
+                && previous.dependency == node.dependency
+                && previous.shares_structure_with(node)
+        }) {
+            mapped.push(Arc::clone(previous));
+            continue;
+        }
         if !children_ready {
             pending.push((node, true));
             pending.extend(child_nodes(node).rev().map(|child| (child, false)));
@@ -207,11 +307,10 @@ fn reuse_prefix(
             .any(|(before, after)| !Arc::ptr_eq(before, after))
         {
             let mut children = children.iter();
-            Arc::new(GreenNode {
-                kind: node.kind,
-                dependency: node.dependency.clone(),
-                children: node
-                    .children
+            GreenNode::positioned(
+                node.kind,
+                node.dependency.clone(),
+                node.children()
                     .iter()
                     .map(|child| match child {
                         SyntaxElement::Node(_) => {
@@ -220,7 +319,7 @@ fn reuse_prefix(
                         leaf => leaf.clone(),
                     })
                     .collect(),
-            })
+            )
         } else {
             Arc::clone(node)
         };
@@ -237,11 +336,11 @@ fn same_prefix_node(
     end: usize,
 ) -> bool {
     old.dependency == new.dependency
-        && old.children.len() == new.children.len()
+        && old.children().len() == new.children().len()
         && old
-            .children
+            .children()
             .iter()
-            .zip(&*new.children)
+            .zip(new.children())
             .all(|(a, b)| match b {
                 SyntaxElement::Node(_) => {
                     let (head, tail) = children.split_first().unwrap();

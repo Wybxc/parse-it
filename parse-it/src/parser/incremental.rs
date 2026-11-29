@@ -6,7 +6,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{lexer::Observation, LexIt, ParseIt, Span, SyntaxEditError, SyntaxTree};
 
-use super::{syntax::Event, Checkpoint, ParseEffects, ParserState, TokenIndex};
+use super::{
+    syntax::{Anchor, Event, Fragment},
+    Checkpoint, ParseEffects, ParserState, TokenIndex,
+};
 
 /// Reused computations during the last successful syntax-session update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,6 +133,7 @@ pub(crate) struct RuleValue {
     pub(super) start_offset: usize,
     pub(super) end: Checkpoint,
     pub(super) effects: ParseEffects,
+    pub(super) fragment: Option<Fragment>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +187,12 @@ impl RuleValue {
         if let Some(error) = &mut effects.farthest {
             error.relocate_plain(|span| edit.span(span), |index| edit.token(index))?;
         }
+        if let Some(fragment) = &mut self.fragment {
+            fragment.anchor = Anchor {
+                byte: self.start_offset,
+                token: TokenIndex(key.token),
+            };
+        }
         for event in &mut effects.events {
             match event {
                 Event::Start(_) => {}
@@ -197,6 +207,10 @@ impl RuleValue {
                     if let Some(index) = &mut token.index {
                         *index = TokenIndex(edit.token(index.0)?);
                     }
+                }
+                Event::Fragment(fragment) => {
+                    fragment.anchor.byte = edit.byte(fragment.anchor.byte)?;
+                    fragment.anchor.token = TokenIndex(edit.token(fragment.anchor.token.0)?);
                 }
                 Event::Error(_) => return None,
             }
@@ -230,6 +244,7 @@ impl Cache {
                         start_offset: result.start_offset,
                         end: result.end,
                         effects: std::mem::take(&mut result.effects),
+                        fragment: result.fragment.take(),
                     };
                     shifted.push((key, value));
                 }

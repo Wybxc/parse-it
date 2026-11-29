@@ -20,13 +20,13 @@ use super::{
 };
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
     names: HashMap<syn::Ident, RuleId>,
     externals: HashMap<syn::Ident, ExternalId>,
     parse_macros: Rc<Vec<syn::Path>>,
     next_choice: u32,
     next_binding: usize,
-    projecting: bool,
+    projected_arguments: Option<&'a ShapeCache>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,9 +48,14 @@ impl Demand {
 
 // Templates query the same elaborator before the runtime rule table is assigned.
 // Only the typed captures are retained from this temporary Core expression.
-pub(super) fn project_captures(production: &Production) -> Option<CaptureShape> {
+pub(super) type ShapeCache = HashMap<(usize, usize), Option<Rc<CaptureShape>>>;
+
+pub(super) fn project_captures(
+    production: &Production,
+    shapes: &ShapeCache,
+) -> Option<CaptureShape> {
     let mut builder = Builder {
-        projecting: true,
+        projected_arguments: Some(shapes),
         ..Builder::default()
     };
     builder
@@ -130,7 +135,7 @@ impl ParserMod {
                 });
                 if environment.state {
                     let mut recognition_uses = References::default();
-                    body.runtime_references(&mut recognition_uses);
+                    body.walk(&mut |node| node.own_runtime_references(&mut recognition_uses));
                     if let Some(predicate) = &predicate {
                         recognition_uses.visit_expr(&predicate.expression);
                     }
@@ -246,6 +251,7 @@ impl ParserMod {
                     display_name: rule.display_name(),
                     name: rule.name,
                     scope: rule.scope,
+                    gates: rule.gates,
                     entry_name: rule.entry_name,
                     body,
                     recovery: rule.recovery,
@@ -258,7 +264,7 @@ impl ParserMod {
             .collect();
 
         if self.config.defer_actions && !environment.transactional() && !self.config.debug {
-            super::derivation::select(&mut rules, environment);
+            super::derivation::select(&mut rules, environment, self.config.defer_recursive_only);
         }
 
         if environment.transactional() {
@@ -291,7 +297,7 @@ impl ParserMod {
     }
 }
 
-impl Builder {
+impl Builder<'_> {
     fn binding(&mut self) -> BindingId {
         let id = BindingId(self.next_binding);
         self.next_binding += 1;
@@ -299,7 +305,7 @@ impl Builder {
     }
 
     fn call(&mut self, name: &syn::Ident, arguments: Vec<syn::Expr>) -> syn::Result<Kind> {
-        if self.projecting {
+        if self.projected_arguments.is_some() {
             let next = RuleId(self.names.len());
             let id = *self.names.entry(name.clone()).or_insert(next);
             return Ok(Kind::Call(id, arguments));
@@ -476,6 +482,39 @@ impl Builder {
                 self.call(name, arguments.clone())?,
                 demand.shape(true, TypeExpr::Rule(name.clone()), span),
             ),
+            Atom::Argument(argument) => {
+                let discarded = demand == Demand::Discard;
+                if let Some(shapes) = self.projected_arguments {
+                    if discarded {
+                        return Ok(Node::new(Kind::Empty, CaptureShape::default(), span));
+                    }
+                    if let Some(Some(shape)) =
+                        shapes.get(&(argument.shape_scope, argument.identity))
+                    {
+                        let captures = (**shape).clone().into_argument(argument.slots.as_deref());
+                        return Ok(Node::new(Kind::Empty, captures, span));
+                    }
+                }
+                let body = self.production(
+                    &argument.body,
+                    if discarded { demand } else { Demand::Natural },
+                )?;
+                let body = Box::new(if discarded { body.erase() } else { body });
+                let slots = (!discarded).then(|| argument.slots.as_deref()).flatten();
+                let captures = body.captures.clone().into_argument(slots);
+                let placed = argument.scope.map(|scope| {
+                    let slots = argument.slots.as_deref().expect("scoped argument types");
+                    (scope, Box::new(super::templates::materialized_type(slots)))
+                });
+                (
+                    Kind::Argument {
+                        body,
+                        placed,
+                        constraint: argument.constraint.clone(),
+                    },
+                    captures,
+                )
+            }
             Atom::Sub(body) => return self.production(body, demand),
             Atom::Choice(first, others) => {
                 let branches = std::iter::once(&**first)
@@ -584,6 +623,7 @@ impl Atom {
                 name.span()
             }
             Self::Sub(body) | Self::Choice(body, _) => body.parts.0.part.first_token_span(),
+            Self::Argument(argument) => argument.body.parts.0.part.first_token_span(),
             Self::Repeat(body)
             | Self::Repeat1(body)
             | Self::Optional(body)

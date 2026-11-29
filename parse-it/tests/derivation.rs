@@ -188,3 +188,29 @@ fn deferred_output_and_owned_recognition_can_use_distinct_shadowing_bindings() {
     }
     assert_eq!(deferred.parse("a:b"), Ok(Owned(2)));
 }
+
+parse_it! {
+    #[parser]
+    #[parse_it(defer_actions = "auto")]
+    mod automatic {
+        use super::{emit, Owned};
+        type Lexer = parse_it::CharLexer;
+        pub Seed -> Owned { empty prior:Seed '+' 'a' => emit(prior.0 + 1), 'a' => emit(1), }
+        pub Simple -> Owned { Piece '!' => self, Piece '?' => self, }
+        Piece -> Owned { 'a' => emit(1), }
+        pub Loop -> Owned { prior:Loop '-' 'a' => emit(prior.0 + 1), 'a' => emit(1), }
+    }
+}
+
+#[test]
+fn automatic_deferral_selects_seed_growth_and_preserves_eager_and_loop_paths() {
+    ACTIONS.with(|count| count.set(0));
+    assert_eq!(automatic::Seed::default().parse("a+a+a"), Ok(Owned(3)));
+    assert_eq!(ACTIONS.with(Cell::get), 3);
+    ACTIONS.with(|count| count.set(0));
+    assert_eq!(automatic::Simple::default().parse("a?"), Ok(Owned(1)));
+    assert_eq!(ACTIONS.with(Cell::get), 2);
+    ACTIONS.with(|count| count.set(0));
+    assert_eq!(automatic::Loop::default().parse("a-a"), Ok(Owned(2)));
+    assert_eq!(ACTIONS.with(Cell::get), 2);
+}

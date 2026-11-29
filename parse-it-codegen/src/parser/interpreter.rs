@@ -268,6 +268,7 @@ impl<'a> Interpreter<'a> {
                 }))
             }
             Kind::Bind(body) => Ok(vec![aggregate(self.eval(body, position)?)]),
+            Kind::Argument { body, .. } => self.eval(body, position),
             Kind::Erase(body) => {
                 self.eval(body, position)?;
                 Ok(Vec::new())

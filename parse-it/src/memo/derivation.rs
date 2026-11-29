@@ -1,7 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-type Receiver<'src, T> = Box<dyn FnOnce(T) + 'src>;
-type Expand<'src, T> = dyn Fn(&mut Tasks<'src>, Receiver<'src, T>) + 'src;
+type Expand<'src, T> = dyn Fn(&mut Tasks<'src>, Value<T>) + 'src;
 
 /// A selected derivation whose Rust value can be built without cloning it.
 #[doc(hidden)]
@@ -54,6 +53,11 @@ impl<'src> Tasks<'src> {
 }
 
 impl<T> Value<T> {
+    /// Deliver the independently constructed value for this occurrence.
+    pub fn store(self, value: T) {
+        *self.0.borrow_mut() = Some(value);
+    }
+
     pub fn take(&self) -> T {
         self.0
             .borrow_mut()
@@ -65,7 +69,7 @@ impl<T> Value<T> {
 impl<'src, T: 'src> Derivation<'src, T> {
     pub fn new(
         arena: &DerivationArena<'src>,
-        expand: impl Fn(&mut Tasks<'src>, Receiver<'src, T>) + 'src,
+        expand: impl Fn(&mut Tasks<'src>, Value<T>) + 'src,
     ) -> Self {
         let expand = Rc::new(expand);
         arena.0.borrow_mut().push(expand.clone());
@@ -76,7 +80,7 @@ impl<'src, T: 'src> Derivation<'src, T> {
     where
         T: Copy,
     {
-        Self::new(arena, move |_, finish| finish(value))
+        Self::new(arena, move |_, finish| finish.store(value))
     }
 
     pub fn map<U: 'src>(
@@ -86,7 +90,7 @@ impl<'src, T: 'src> Derivation<'src, T> {
     ) -> Derivation<'src, U> {
         Derivation::new(arena, move |tasks, finish| {
             let (value, job) = self.job();
-            tasks.finish(move || finish(convert(value.take())));
+            tasks.finish(move || finish.store(convert(value.take())));
             tasks.push(job);
         })
     }
@@ -97,7 +101,7 @@ impl<'src, T: 'src> Derivation<'src, T> {
     ) -> Derivation<'src, Option<T>> {
         match child {
             Some(child) => child.map(arena, Some),
-            None => Derivation::new(arena, |_, finish| finish(None)),
+            None => Derivation::new(arena, |_, finish| finish.store(None)),
         }
     }
 
@@ -107,7 +111,9 @@ impl<'src, T: 'src> Derivation<'src, T> {
     ) -> Derivation<'src, Vec<T>> {
         Derivation::new(arena, move |tasks, finish| {
             let (values, jobs): (Vec<_>, Vec<_>) = children.iter().map(Self::job).unzip();
-            tasks.finish(move || finish(values.into_iter().map(|value| value.take()).collect()));
+            tasks.finish(move || {
+                finish.store(values.into_iter().map(|value| value.take()).collect())
+            });
             for job in jobs.into_iter().rev() {
                 tasks.push(job);
             }
@@ -119,10 +125,7 @@ impl<'src, T: 'src> Derivation<'src, T> {
         let result = value.clone();
         let expand = self.0.clone();
         let job = Job(Box::new(move |tasks| {
-            expand(
-                tasks,
-                Box::new(move |built| *result.borrow_mut() = Some(built)),
-            );
+            expand(tasks, Value(result));
         }));
         (Value(value), job)
     }
