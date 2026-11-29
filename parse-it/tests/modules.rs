@@ -118,3 +118,25 @@ fn native_modules_keep_grammar_and_rust_names_in_separate_namespaces() {
     );
     assert_eq!(native::List::default().parse("(a)(a)").unwrap(), ['a', 'a']);
 }
+
+use parse_it as renamed_runtime;
+
+parse_it! {
+    #[parser]
+    #[parse_it(crate = "super::renamed_runtime")]
+    mod resolved {
+        type Lexer = super::renamed_runtime::CharLexer;
+        pub mod leaf {
+            pub(super) Word { Spanned<@'b'> => self, }
+        }
+        use leaf::Word;
+        pub Start { Word => self, }
+    }
+}
+
+#[test]
+fn native_output_inference_keeps_the_defining_runtime_path() {
+    let parsed = resolved::Start::default().parse("b").unwrap();
+    assert_eq!(parsed.value, 'b');
+    assert_eq!(parsed.span, parse_it::Span { start: 0, end: 1 });
+}

@@ -32,4 +32,6 @@ pub struct Middle {
     pub lint_warnings: TokenStream,
     pub debug: bool,
     pub longest_match: bool,
+    pub backend: crate::syntax::LexerBackend,
+    pub replay_lexer: bool,
 }

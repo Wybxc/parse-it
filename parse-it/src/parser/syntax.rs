@@ -93,6 +93,10 @@ pub struct SyntaxTree<'src> {
 }
 
 impl<'src> SyntaxTree<'src> {
+    pub(crate) fn session_identity(&self) -> usize {
+        self.session
+    }
+
     /// The original source, including skipped trivia and damaged text.
     pub fn source(&self) -> &'src str {
         self.source

@@ -20,16 +20,23 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
         return Ok(());
     }
 
-    let mut engine = Engine {
-        runtime: module
+    let runtime = if module.modules.is_empty() {
+        module
             .config
             .crate_name
             .as_ref()
-            .map_or_else(|| quote::quote!(::parse_it), |name| quote::quote!(#name)),
+            .map_or_else(|| quote::quote!(::parse_it), |name| quote::quote!(#name))
+    } else {
+        let alias = super::backend::runtime_alias();
+        quote::quote!(#alias)
+    };
+    let mut engine = Engine {
+        runtime,
         ..Engine::default()
     };
     for external in &module.externals {
         engine.names.insert(external.name.clone());
+        engine.externals.insert(external.name.clone());
         if let Some(output) = &external.output {
             engine.outputs.insert(external.name.clone(), output.clone());
         }
@@ -83,6 +90,7 @@ struct Engine {
     instances: HashMap<Key, syn::Ident>,
     generated: Vec<Parser>,
     names: HashSet<syn::Ident>,
+    externals: HashSet<syn::Ident>,
     next_number: usize,
     depth: usize,
 }
@@ -166,7 +174,10 @@ impl Engine {
             .clone();
         let template = parser.template.take().unwrap();
         if caller_scope != parser.scope
-            && (arguments.iter().any(argument_uses_rust_scope) || !explicit.is_empty())
+            && (arguments
+                .iter()
+                .any(|argument| argument_uses_rust_scope(argument, &self.externals))
+                || !explicit.is_empty())
         {
             return Err(syn::Error::new(name.span(),
                 "wrap a cross-module template argument with Rust types or expressions in a named rule"));
@@ -554,30 +565,36 @@ fn scope_independent(ty: &syn::Type) -> bool {
     }
 }
 
-fn argument_uses_rust_scope(production: &Production) -> bool {
-    fn scoped(atom: &Atom) -> bool {
+fn argument_uses_rust_scope(production: &Production, externals: &HashSet<syn::Ident>) -> bool {
+    fn scoped(atom: &Atom, externals: &HashSet<syn::Ident>) -> bool {
         match atom {
             Atom::PatTerminal(_)
             | Atom::TypePterminal(_)
             | Atom::ValueCall(..)
             | Atom::Bounded(..) => true,
-            Atom::Sub(body) | Atom::SpanCapture(body, ..) => argument_uses_rust_scope(body),
+            Atom::NonTerminal(name) => externals.contains(name),
+            Atom::Sub(body) | Atom::SpanCapture(body, ..) => {
+                argument_uses_rust_scope(body, externals)
+            }
             Atom::Choice(first, rest) => {
-                argument_uses_rust_scope(first) || rest.iter().any(argument_uses_rust_scope)
+                argument_uses_rust_scope(first, externals)
+                    || rest
+                        .iter()
+                        .any(|body| argument_uses_rust_scope(body, externals))
             }
-            Atom::Library(_, args, _) | Atom::TemplateCall(_, _, args) => {
-                args.iter().any(argument_uses_rust_scope)
-            }
+            Atom::Library(_, args, _) | Atom::TemplateCall(_, _, args) => args
+                .iter()
+                .any(|body| argument_uses_rust_scope(body, externals)),
             Atom::Repeat(body)
             | Atom::Repeat1(body)
             | Atom::Optional(body)
             | Atom::LookAhead(body)
-            | Atom::LookAheadNot(body) => scoped(body),
+            | Atom::LookAheadNot(body) => scoped(body, externals),
             _ => false,
         }
     }
     production.parts().any(|part| {
-        matches!(&part.capture, Capture::Named(pattern, _) if !matches!(pattern.as_ref(), syn::Pat::Ident(_))) || scoped(&part.part)
+        matches!(&part.capture, Capture::Named(pattern, _) if !matches!(pattern.as_ref(), syn::Pat::Ident(_))) || scoped(&part.part, externals)
     })
 }
 

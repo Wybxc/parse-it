@@ -736,6 +736,28 @@ mod tests {
     }
 
     #[test]
+    fn native_imports_diagnose_private_rules_and_ambiguous_exports() {
+        let private = read(quote! {
+            mod child { Hidden { @'a' => self, } }
+            use child::Hidden;
+        })
+        .err()
+        .unwrap();
+        assert!(private.to_string().contains("requires a public rule"));
+
+        let ambiguous = read(quote! {
+            mod child {
+                pub struct Entry;
+                pub Entry -> () { 'a' => (), }
+            }
+            use child::Entry;
+        })
+        .err()
+        .unwrap();
+        assert!(ambiguous.to_string().contains("ambiguous use"));
+    }
+
+    #[test]
     fn namespace_errors_point_to_the_import_or_missing_name() {
         let cases = [
             (

@@ -143,6 +143,14 @@ impl LintOverrides {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LexerBackend {
+    #[default]
+    Auto,
+    Nfa,
+    Embedded,
+}
+
 #[derive(Debug)]
 pub struct ModuleConfig {
     pub crate_name: Option<syn::Path>,
@@ -152,6 +160,9 @@ pub struct ModuleConfig {
     pub lints: LintLevel,
     pub lint_overrides: LintOverrides,
     pub longest_match: bool,
+    pub lexer_backend: LexerBackend,
+    pub replay_lexer: bool,
+    pub defer_actions: bool,
 }
 
 impl Default for ModuleConfig {
@@ -171,6 +182,9 @@ impl Default for ModuleConfig {
             lints: LintLevel::default(),
             lint_overrides: LintOverrides::default(),
             longest_match: true,
+            lexer_backend: LexerBackend::Auto,
+            replay_lexer: false,
+            defer_actions: false,
         }
     }
 }
@@ -209,6 +223,23 @@ impl ModuleConfig {
                         config.debug = value.value;
                     } else if meta.path.is_ident("optimize") {
                         config.optimize = meta.value()?.parse::<syn::LitBool>()?.value;
+                    } else if meta.path.is_ident("defer_actions") {
+                        config.defer_actions = meta.value()?.parse::<syn::LitBool>()?.value;
+                    } else if meta.path.is_ident("replay_lexer") {
+                        config.replay_lexer = meta.value()?.parse::<syn::LitBool>()?.value;
+                    } else if meta.path.is_ident("lexer_backend") {
+                        let value = meta.value()?.parse::<syn::LitStr>()?;
+                        config.lexer_backend = match value.value().as_str() {
+                            "auto" => LexerBackend::Auto,
+                            "nfa" => LexerBackend::Nfa,
+                            "embedded" => LexerBackend::Embedded,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "expected 'auto', 'nfa', or 'embedded'",
+                                ))
+                            }
+                        };
                     } else if meta.path.is_ident("lexer_match") {
                         let value = meta.value()?.parse::<syn::LitStr>()?;
                         config.longest_match = match value.value().as_str() {

@@ -10,7 +10,8 @@ use std::{
 use regex_automata::{Anchored, Input, PatternID};
 
 use matcher::LexerMemo;
-pub use matcher::RuleMatcher;
+pub(crate) use matcher::Observation;
+pub use matcher::{AlignedDfa, RuleMatcher};
 pub use regex_automata::meta::Regex;
 
 use crate::LexIt;
@@ -148,6 +149,8 @@ pub struct LexerState<'src> {
     id: usize,
     sublexer_depth: usize,
     memo: LexerMemo,
+    cache: Option<crate::parser::incremental::SharedCache>,
+    inspecting: std::cell::Cell<Option<usize>>,
 }
 
 impl Clone for LexerState<'_> {
@@ -159,6 +162,8 @@ impl Clone for LexerState<'_> {
             id: self.id,
             sublexer_depth: self.sublexer_depth,
             memo: LexerMemo::default(),
+            cache: self.cache.clone(),
+            inspecting: self.inspecting.clone(),
         }
     }
 }
@@ -192,6 +197,34 @@ impl<'src> LexerState<'src> {
             id,
             sublexer_depth: 0,
             memo: LexerMemo::default(),
+            cache: None,
+            inspecting: std::cell::Cell::new(None),
+        }
+    }
+
+    pub(crate) fn set_syntax_cache(&mut self, cache: crate::parser::incremental::SharedCache) {
+        self.cache = Some(cache);
+    }
+
+    pub(crate) fn syntax_cache(&self) -> Option<crate::parser::incremental::SharedCache> {
+        self.cache.clone()
+    }
+
+    pub(crate) fn begin_event(&self) {
+        if self.cache.is_some() {
+            self.inspecting.set(Some(self.cursor));
+        }
+    }
+
+    pub(crate) fn finish_event(&self) {
+        if let (Some(cache), Some(inspected)) = (&self.cache, self.inspecting.take()) {
+            cache.borrow_mut().record_event(inspected.max(self.cursor));
+        }
+    }
+
+    fn inspected(&self, end: usize) {
+        if let Some(previous) = self.inspecting.get() {
+            self.inspecting.set(Some(previous.max(end)));
         }
     }
 
@@ -201,11 +234,14 @@ impl<'src> LexerState<'src> {
 
     /// The original source text.
     pub fn source(&self) -> &'src str {
+        // Handwritten scans can inspect arbitrary portions of this borrowed slice.
+        self.inspected(self.input.len() + 1);
         self.input
     }
 
     /// Run an anchored lexer regex at the current position.
     pub fn run(&mut self, regex: &Regex) -> Option<PatternID> {
+        self.inspected(self.input.len() + 1);
         let input = Input::new(self.input)
             .range(self.cursor..)
             .anchored(Anchored::Yes);
@@ -234,7 +270,22 @@ impl<'src> LexerState<'src> {
 
     #[doc(hidden)]
     pub fn run_rules(&mut self, matcher: &RuleMatcher) -> Option<PatternID> {
-        let (pattern, end) = matcher.search(self.input, self.cursor, &mut self.memo)?;
+        let cached = self.cache.as_ref().and_then(|cache| {
+            cache
+                .borrow_mut()
+                .match_at(matcher.id(), self.cursor, self.id)
+        });
+        let observation = cached.unwrap_or_else(|| {
+            let result = matcher.search(self.input, self.cursor, &mut self.memo);
+            if let Some(cache) = &self.cache {
+                cache
+                    .borrow_mut()
+                    .record_match(matcher.id(), self.cursor, self.id, result);
+            }
+            result
+        });
+        self.inspected(observation.inspected);
+        let (pattern, end) = observation.selected?;
         self.start = self.cursor;
         self.cursor = end;
         Some(pattern)
@@ -269,6 +320,7 @@ impl<'src> LexerState<'src> {
 
     /// Whether the lexer has reached the end of the source bytes.
     pub fn is_empty(&self) -> bool {
+        self.inspected(self.cursor + 1);
         self.cursor == self.input.len()
     }
 
@@ -278,6 +330,7 @@ impl<'src> LexerState<'src> {
             LexError::new(LexErrorKind::UnterminatedToken, Span::empty(self.cursor))
         } else {
             let width = self.input[self.cursor..].chars().next().unwrap().len_utf8();
+            self.inspected(self.cursor + width);
             LexError::new(
                 LexErrorKind::UnexpectedCharacter,
                 Span {
@@ -290,7 +343,11 @@ impl<'src> LexerState<'src> {
 
     /// Read one UTF-8 character and set the current lexeme to its byte range.
     pub fn bump(&mut self) -> Option<char> {
-        let ch = self.input[self.cursor..].chars().next()?;
+        let Some(ch) = self.input[self.cursor..].chars().next() else {
+            self.inspected(self.cursor + 1);
+            return None;
+        };
+        self.inspected(self.cursor + ch.len_utf8());
         self.start = self.cursor;
         self.cursor += ch.len_utf8();
         Some(ch)
@@ -359,6 +416,7 @@ pub struct CharLexer;
 
 impl LexIt for CharLexer {
     type Token<'src> = char;
+    const REPLAYABLE: bool = true;
 
     fn new() -> Self {
         Self

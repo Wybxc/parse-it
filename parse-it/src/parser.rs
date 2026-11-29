@@ -2,11 +2,14 @@
 
 mod buffer;
 mod error;
+pub(crate) mod incremental;
 mod syntax;
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use self::buffer::{Entry, TokenBuffer};
+pub use self::incremental::{SyntaxReuse, SyntaxSession};
+
 pub use crate::entry::ParseEntry;
 
 pub use self::error::{
@@ -214,10 +217,21 @@ impl<'src, L: LexIt> ParserState<'src, L> {
     }
 }
 
+impl<'src, L: LexIt> ParserState<'src, L> {
+    fn with_syntax_cache(source: &'src str, cache: incremental::SharedCache) -> Self {
+        let mut input = LexerState::new(source);
+        input.set_syntax_cache(cache);
+        Self::from_lexer_input(input, ResourceLimits::default(), ())
+    }
+}
+
 impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     #[doc(hidden)]
     pub fn with_environment(input: &'src str, limits: ResourceLimits, environment: E) -> Self {
-        let input = LexerState::new(input);
+        Self::from_lexer_input(LexerState::new(input), limits, environment)
+    }
+
+    fn from_lexer_input(input: LexerState<'src>, limits: ResourceLimits, environment: E) -> Self {
         let position = Checkpoint {
             session: input.id(),
             index: TokenIndex(0),
@@ -574,6 +588,55 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             dependency,
             complete,
         )
+    }
+
+    /// Replay a compiler-certified syntax rule in an editor session.
+    #[doc(hidden)]
+    pub fn replay_syntax_rule(
+        &mut self,
+        id: usize,
+        name: &'static str,
+        parse: impl FnOnce(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        if !self.tracing || self.recovering || self.repair_snapshot() != 0 || E::TRANSACTIONAL {
+            return self.syntax_rule(name, parse);
+        }
+        let cache = self.input.borrow().syntax_cache();
+        let Some(cache) = cache else {
+            return self.syntax_rule(name, parse);
+        };
+        let key = incremental::RuleKey {
+            id,
+            token: self.position.index.0,
+            depth: self.depth,
+        };
+        let saved = cache.borrow_mut().rule_at(key, self.position.session);
+        if let Some(value) = saved {
+            let extent = value.end.index.0.max(value.effects.inspected);
+            if let Some(last) = extent.checked_sub(1) {
+                self.input.borrow_mut().fill_to(last);
+            }
+            self.apply(value.end, value.effects);
+            return Ok(());
+        }
+
+        let mut fork = self.fork();
+        self.input.borrow_mut().start_inspection(key.token);
+        let result = fork.syntax_rule(name, parse);
+        let inspected = self.input.borrow_mut().finish_inspection();
+        result?;
+        let end = fork.cursor();
+        let mut effects = fork.take_effects();
+        effects.inspected = inspected;
+        cache.borrow_mut().record_rule(
+            key,
+            incremental::RuleValue {
+                end,
+                effects: effects.clone(),
+            },
+        );
+        self.apply(end, effects);
+        Ok(())
     }
 
     #[doc(hidden)]

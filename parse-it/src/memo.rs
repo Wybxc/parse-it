@@ -1,6 +1,9 @@
 //! Memoization for recursive grammar rules.
 
+mod derivation;
 mod group;
+
+pub use self::derivation::{Derivation, DerivationArena};
 
 pub use self::group::{GroupMemo, RecursionGroup};
 

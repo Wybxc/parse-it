@@ -187,6 +187,11 @@ impl ParserMod {
                 MemoPolicy {
                     emit_failures: eligible && effects.emit.strict_memoizable(),
                     check_results: eligible && effects.check.strict_memoizable(),
+                    replay_syntax: auto_memo
+                        && !environment.active()
+                        && !recursion.recursive.contains(&id)
+                        && rule.parameters.is_empty()
+                        && effects.check.strict_memoizable(),
                 }
             })
             .collect::<Vec<_>>();
@@ -204,7 +209,7 @@ impl ParserMod {
             ).into_compile_error());
         }
 
-        let rules: Vec<_> = self
+        let mut rules: Vec<_> = self
             .parsers
             .into_iter()
             .zip(rules)
@@ -222,6 +227,7 @@ impl ParserMod {
                     left_recursive,
                     recursion_group,
                     iterative_prefix,
+                    deferred: false,
                     memo: memo_policies[id.0],
                     display_name: rule.display_name(),
                     name: rule.name,
@@ -236,6 +242,10 @@ impl ParserMod {
                 }
             })
             .collect();
+
+        if self.config.defer_actions && !environment.active() && !self.config.debug {
+            super::derivation::select(&mut rules);
+        }
 
         if environment.transactional() {
             if let Some(rule) = rules

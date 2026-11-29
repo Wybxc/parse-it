@@ -33,6 +33,7 @@ dependencies = [
  "parse-it",
  "proc-macro2",
  "quote",
+ "regex-automata",
  "regex-syntax",
  "rustc-hash",
  "syn",

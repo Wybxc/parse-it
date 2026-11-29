@@ -7,7 +7,8 @@ use syn::{Attribute, Ident, Item, Visibility};
 use crate::syntax::RustModule;
 
 use super::{
-    candidate_function, entry_ident, generated, output_alias, rule_function, Context, Rule,
+    candidate_function, entry_ident, generated, output_alias, rule_function, runtime_alias,
+    Context, Rule,
 };
 
 pub(super) struct Surface {
@@ -15,6 +16,7 @@ pub(super) struct Surface {
     pub(super) name: Ident,
     pub(super) items: Vec<Item>,
     pub(super) modules: Vec<RustModule>,
+    pub(super) runtime_source: TokenStream,
 }
 
 pub(super) fn emit(
@@ -27,6 +29,8 @@ pub(super) fn emit(
     let spelling = module.to_string();
     let implementation = format_ident!("__parse_it_impl_{}", spelling.trim_start_matches("r#"));
     let links = generated("__parse_it_links");
+    let runtime = runtime_alias();
+    let runtime_source = surface.runtime_source;
     let lexer = &context.lexer;
     let memo = &context.memo_type;
     let environment = generated("__ParseItEnvironment");
@@ -74,6 +78,7 @@ pub(super) fn emit(
         });
     }
     tables[0].code.extend(quote! {
+        use #runtime_source as #runtime;
         type #lexer = Lexer;
         mod #links { #imports }
         #prelude
@@ -95,7 +100,7 @@ pub(super) fn emit(
         } else {
             code.code.extend(quote! {
                 #[allow(unused_imports)]
-                use #up{#lexer, #memo, #links::*};
+                use #up{#runtime, #lexer, #memo, #links::*};
                 #effect
             });
         }

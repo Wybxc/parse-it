@@ -69,11 +69,25 @@ impl<'src, L: LexIt> TokenBuffer<'src, L> {
 
     pub(super) fn at(&mut self, index: usize) -> &Entry<L::Token<'src>> {
         self.extend_inspection(index + 1);
-        if index == self.entries.len() {
-            let next = self.read();
-            self.entries.push(next);
-        }
+        self.fill_to(index);
         &self.entries[index]
+    }
+
+    pub(super) fn fill_to(&mut self, index: usize) {
+        while index >= self.entries.len() {
+            self.input.begin_event();
+            let entry = self.read();
+            if matches!(entry, Entry::End(_)) {
+                // Include the EOF decision even when the lexer returns EOF directly.
+                self.input.is_empty();
+            }
+            self.input.finish_event();
+            self.entries.push(entry);
+        }
+    }
+
+    pub(super) fn syntax_cache(&self) -> Option<super::incremental::SharedCache> {
+        self.input.syntax_cache()
     }
 
     pub(super) fn span(&self, first: usize, end: usize) -> Option<Span> {

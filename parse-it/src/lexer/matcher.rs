@@ -1,3 +1,5 @@
+mod dense;
+
 use std::{cell::RefCell, mem, sync::Arc};
 
 use regex_automata::{
@@ -6,40 +8,90 @@ use regex_automata::{
     Anchored, Input, PatternID,
 };
 
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
+
+use self::dense::DenseMatcher;
 
 use super::Regex;
 
 /// Compiled rules used by generated lexers.
 #[doc(hidden)]
-pub enum RuleMatcher {
-    Ordered(Regex),
-    Longest(LongestMatcher),
+pub struct RuleMatcher {
+    backend: Backend,
+    id: Arc<()>,
 }
+
+enum Backend {
+    Ordered(Regex),
+    Dense(DenseMatcher),
+    Nfa(LongestMatcher),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Observation {
+    pub(crate) selected: Option<(PatternID, usize)>,
+    pub(crate) inspected: usize,
+}
+
+/// Alignment for generated serialized dense automata.
+#[doc(hidden)]
+#[repr(align(4))]
+pub struct AlignedDfa<const N: usize>(pub [u8; N]);
 
 impl RuleMatcher {
     pub fn new(patterns: &[&str], longest: bool) -> Result<Self, String> {
-        if longest {
-            LongestMatcher::new(patterns).map(Self::Longest)
+        let backend = if longest {
+            if let Some(dfa) = DenseMatcher::new(patterns) {
+                Backend::Dense(dfa)
+            } else {
+                Backend::Nfa(LongestMatcher::new(patterns)?)
+            }
         } else {
-            Regex::new_many(patterns)
-                .map(Self::Ordered)
-                .map_err(|error| error.to_string())
+            Backend::Ordered(Regex::new_many(patterns).map_err(|error| error.to_string())?)
+        };
+        Ok(Self {
+            backend,
+            id: Arc::new(()),
+        })
+    }
+
+    /// Build the Thompson reference backend for longest matching.
+    #[doc(hidden)]
+    pub fn nfa(patterns: &[&str]) -> Result<Self, String> {
+        Ok(Self {
+            backend: Backend::Nfa(LongestMatcher::new(patterns)?),
+            id: Arc::new(()),
+        })
+    }
+
+    /// Validate an embedded DFA before selecting it as the first backend.
+    #[doc(hidden)]
+    pub fn from_embedded(patterns: &[&str], bytes: &'static [u8]) -> Result<Self, String> {
+        if let Some(dfa) = DenseMatcher::from_embedded(patterns.len(), bytes) {
+            Ok(Self {
+                backend: Backend::Dense(dfa),
+                id: Arc::new(()),
+            })
+        } else {
+            Self::nfa(patterns)
         }
     }
 
-    pub(super) fn search(
-        &self,
-        source: &str,
-        from: usize,
-        memo: &mut LexerMemo,
-    ) -> Option<(PatternID, usize)> {
-        match self {
-            Self::Ordered(regex) => {
+    pub(super) fn id(&self) -> &Arc<()> {
+        &self.id
+    }
+
+    pub(super) fn search(&self, source: &str, from: usize, memo: &mut LexerMemo) -> Observation {
+        match &self.backend {
+            Backend::Ordered(regex) => {
                 let input = Input::new(source).range(from..).anchored(Anchored::Yes);
-                regex.search_half(&input).map(|m| (m.pattern(), m.offset()))
+                Observation {
+                    selected: regex.search_half(&input).map(|m| (m.pattern(), m.offset())),
+                    inspected: source.len() + 1,
+                }
             }
-            Self::Longest(matcher) => matcher.search(source, from, Some(memo)),
+            Backend::Dense(matcher) => matcher.search(source, from, &self.id, memo),
+            Backend::Nfa(matcher) => matcher.observe(source, from, &self.id, Some(memo)),
         }
     }
 }
@@ -50,18 +102,18 @@ type Configuration = (usize, StateID);
 pub(super) struct LexerMemo {
     // Matchers may share a lexer session through sublexer calls and modes.
     // The tag is held for the life of this table, so it cannot be reused.
-    by_matcher: Vec<(Arc<()>, FxHashSet<Configuration>)>,
+    by_matcher: Vec<(Arc<()>, FxHashMap<Configuration, usize>)>,
 }
 
 impl LexerMemo {
-    fn failures(&self, matcher: &Arc<()>) -> Option<&FxHashSet<Configuration>> {
+    fn failures(&self, matcher: &Arc<()>) -> Option<&FxHashMap<Configuration, usize>> {
         self.by_matcher
             .iter()
             .find(|(tag, _)| Arc::ptr_eq(tag, matcher))
             .map(|(_, rows)| rows)
     }
 
-    fn record(&mut self, matcher: &Arc<()>, overrun: &mut Vec<Configuration>) {
+    fn record(&mut self, matcher: &Arc<()>, overrun: &mut Vec<Configuration>, inspected: usize) {
         if overrun.is_empty() {
             return;
         }
@@ -70,10 +122,12 @@ impl LexerMemo {
             .iter_mut()
             .find(|(tag, _)| Arc::ptr_eq(tag, matcher))
         {
-            rows.extend(overrun.drain(..));
+            rows.extend(overrun.drain(..).map(|key| (key, inspected)));
         } else {
-            self.by_matcher
-                .push((matcher.clone(), overrun.drain(..).collect()));
+            self.by_matcher.push((
+                matcher.clone(),
+                overrun.drain(..).map(|key| (key, inspected)).collect(),
+            ));
         }
     }
 }
@@ -85,6 +139,7 @@ const RECORD_AFTER_BYTES: usize = 16;
 #[doc(hidden)]
 pub struct LongestMatcher {
     nfa: NFA,
+    #[cfg(test)]
     id: Arc<()>,
     scratch: RefCell<Scratch>,
 }
@@ -105,6 +160,7 @@ impl LongestMatcher {
         let size = nfa.states().len();
         Ok(Self {
             nfa,
+            #[cfg(test)]
             id: Arc::new(()),
             scratch: RefCell::new(Scratch {
                 seen: vec![0; size],
@@ -118,13 +174,24 @@ impl LongestMatcher {
         })
     }
 
+    #[cfg(test)]
     fn search(
         &self,
         source: &str,
         start: usize,
         memo: Option<&mut LexerMemo>,
     ) -> Option<(PatternID, usize)> {
-        let known = memo.as_deref().and_then(|memo| memo.failures(&self.id));
+        self.observe(source, start, &self.id, memo).selected
+    }
+
+    fn observe(
+        &self,
+        source: &str,
+        start: usize,
+        id: &Arc<()>,
+        memo: Option<&mut LexerMemo>,
+    ) -> Observation {
+        let known = memo.as_deref().and_then(|memo| memo.failures(id));
         let scratch = &mut *self.scratch.borrow_mut();
         let bytes = source.as_bytes();
         scratch.frontier.clear();
@@ -132,6 +199,7 @@ impl LongestMatcher {
         scratch.overrun.clear();
         scratch.frontier.push(self.nfa.start_anchored());
         let mut best = None;
+        let mut inspected = start;
 
         for offset in start..=bytes.len() {
             let record =
@@ -148,9 +216,11 @@ impl LongestMatcher {
                     continue;
                 }
                 *seen = scratch.epoch;
-                if known.is_some_and(|known| known.contains(&(offset, id))) {
+                if let Some(previous) = known.and_then(|known| known.get(&(offset, id))) {
+                    inspected = inspected.max(*previous);
                     continue;
                 }
+                inspected = inspected.max(offset + 1);
                 #[cfg(test)]
                 {
                     scratch.expanded += 1;
@@ -168,6 +238,8 @@ impl LongestMatcher {
                     State::BinaryUnion { alt1, alt2 } => scratch.frontier.extend([*alt1, *alt2]),
                     State::Capture { next, .. } => scratch.frontier.push(*next),
                     State::Look { look, next } => {
+                        // Unicode boundary assertions can inspect one scalar after this position.
+                        inspected = inspected.max((offset + 4).min(bytes.len() + 1));
                         if self.nfa.look_matcher().matches(*look, bytes, offset) {
                             scratch.frontier.push(*next);
                         }
@@ -199,15 +271,91 @@ impl LongestMatcher {
         // Every surviving configuration was reached after the last accepted
         // endpoint. A match reachable from one would have extended that endpoint.
         if let Some(memo) = memo {
-            memo.record(&self.id, &mut scratch.overrun);
+            memo.record(id, &mut scratch.overrun, inspected);
         }
-        best
+        Observation {
+            selected: best,
+            inspected,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_and_thompson_choose_identical_endpoints_and_priorities() {
+        let patterns = [
+            "if",
+            r"\p{Alphabetic}+",
+            "a|ab",
+            r"\d+?",
+            "==",
+            "=",
+            r"(?m:^_+?$)",
+            r"(?mR:^#)",
+            r"(?-u:\ba\b)",
+            r"a$",
+        ];
+        let dense = RuleMatcher::new(&patterns, true).unwrap();
+        assert!(matches!(dense.backend, Backend::Dense(_)));
+        let nfa = RuleMatcher::nfa(&patterns).unwrap();
+        let mut sources = vec![String::new()];
+        for _ in 0..3 {
+            let additional: Vec<_> = sources
+                .iter()
+                .flat_map(|prefix| {
+                    [
+                        'i', 'f', 'a', 'b', 'β', 'é', '🐈', '=', '9', '_', '#', '\r', '\n',
+                    ]
+                    .map(|ch| {
+                        let mut value = prefix.clone();
+                        value.push(ch);
+                        value
+                    })
+                })
+                .collect();
+            sources.extend(additional);
+        }
+        for source in sources {
+            let mut dense_memo = LexerMemo::default();
+            let mut nfa_memo = LexerMemo::default();
+            for offset in source
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain([source.len()])
+            {
+                assert_eq!(
+                    dense.search(&source, offset, &mut dense_memo).selected,
+                    nfa.search(&source, offset, &mut nfa_memo).selected,
+                    "source {source:?}, offset {offset}"
+                );
+            }
+        }
+        let unicode_boundary = RuleMatcher::new(&[r"\bλ\b"], true).unwrap();
+        assert!(matches!(unicode_boundary.backend, Backend::Nfa(_)));
+    }
+
+    #[test]
+    fn dense_adversarial_tokenization_prunes_failed_configurations() {
+        let matcher = RuleMatcher::new(&["a*b", "a"], true).unwrap();
+        let Backend::Dense(dense) = &matcher.backend else {
+            panic!("expected DFA")
+        };
+        let source = "a".repeat(2048);
+        let mut memo = LexerMemo::default();
+        for offset in 0..source.len() {
+            assert_eq!(
+                matcher.search(&source, offset, &mut memo).selected,
+                Some((PatternID::must(1), offset + 1))
+            );
+        }
+        assert!(dense.work() < 40 * source.len(), "quadratic rescanning");
+        assert!(memo
+            .failures(&matcher.id)
+            .is_some_and(|rows| rows.len() < source.len()));
+    }
 
     #[test]
     fn longest_match_agrees_with_a_prefix_enumerator() {

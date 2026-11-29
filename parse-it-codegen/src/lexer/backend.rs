@@ -4,6 +4,7 @@ use syn::{punctuated::Punctuated, visit_mut::VisitMut};
 
 use crate::{
     lexer::middle::{Action, LexerImpl, Middle},
+    syntax::LexerBackend,
     utils::capture_ident,
 };
 
@@ -12,6 +13,8 @@ pub struct Context {
     lexbuf: syn::Ident,
     debug: bool,
     longest_match: bool,
+    backend: LexerBackend,
+    replay_lexer: bool,
 }
 
 impl Middle {
@@ -22,6 +25,8 @@ impl Middle {
             lexbuf: format_ident!("__lexbuf", span = Span::mixed_site()),
             debug: self.debug,
             longest_match: self.longest_match,
+            backend: self.backend,
+            replay_lexer: self.replay_lexer,
         };
 
         for lexer in self.lexers {
@@ -46,7 +51,7 @@ impl Middle {
 
 impl LexerImpl {
     pub fn expand(self, ctx: &Context) -> Result<TokenStream, TokenStream> {
-        let longest = ctx.longest_match;
+        let replay_lexer = ctx.replay_lexer && !ctx.debug;
         let name = self.name;
         let vis = self.vis;
         let inputs = self.inputs;
@@ -80,6 +85,7 @@ impl LexerImpl {
         }
 
         let crate_name = &ctx.crate_name;
+        let matcher = matcher(ctx, &regexes);
         let lexbuf = &ctx.lexbuf;
         let state_type = quote! { #crate_name::LexerState<'src> };
         // A lex! sublexer must still fail if it runs out of input inside a token.
@@ -106,6 +112,7 @@ impl LexerImpl {
 
                     impl #crate_name::LexIt for #name {
                         type Token<'src> = #ret_ty;
+                        const REPLAYABLE: bool = #replay_lexer;
 
                         fn new() -> Self {
                             Self
@@ -141,9 +148,7 @@ impl LexerImpl {
 
             impl #name {
                 thread_local! {
-                    static MATCHER: #crate_name::lexer::RuleMatcher = #crate_name::lexer::RuleMatcher::new(
-                        &[#(#regexes),*], #longest
-                    ).expect("valid lexer rules");
+                    static MATCHER: #crate_name::lexer::RuleMatcher = #matcher.expect("valid lexer rules");
                 }
 
                 #[allow(
@@ -189,6 +194,62 @@ impl LexerImpl {
             #wrappers
         })
     }
+}
+
+fn matcher(context: &Context, patterns: &[syn::LitStr]) -> TokenStream {
+    let runtime = &context.crate_name;
+    let matcher = quote!(#runtime::lexer::RuleMatcher);
+    let longest = context.longest_match;
+    if longest {
+        match context.backend {
+            LexerBackend::Auto => {}
+            LexerBackend::Nfa => return quote!(#matcher::nfa(&[#(#patterns),*])),
+            LexerBackend::Embedded => {
+                if let Some((little, big)) = embedded_dfa(patterns) {
+                    let little_len = little.value().len();
+                    let big_len = big.value().len();
+                    let aligned = quote!(#runtime::lexer::AlignedDfa);
+                    return quote!({
+                        #[cfg(target_endian = "little")]
+                        static IMAGE: #aligned<#little_len> = #aligned(*#little);
+                        #[cfg(target_endian = "big")]
+                        static IMAGE: #aligned<#big_len> = #aligned(*#big);
+                        #matcher::from_embedded(&[#(#patterns),*], &IMAGE.0)
+                    });
+                }
+                return quote!(#matcher::nfa(&[#(#patterns),*]));
+            }
+        }
+    }
+    quote!(#matcher::new(&[#(#patterns),*], #longest))
+}
+
+fn embedded_dfa(patterns: &[syn::LitStr]) -> Option<(syn::LitByteStr, syn::LitByteStr)> {
+    use regex_automata::{
+        dfa::{dense, StartKind},
+        MatchKind,
+    };
+
+    const SIZE: usize = 64 * 1024;
+    let patterns = patterns.iter().map(syn::LitStr::value).collect::<Vec<_>>();
+    let config = dense::Config::new()
+        .start_kind(StartKind::Anchored)
+        .match_kind(MatchKind::All)
+        .dfa_size_limit(Some(SIZE))
+        .determinize_size_limit(Some(4 * 1024 * 1024));
+    let dfa = dense::Builder::new()
+        .configure(config)
+        .build_many(&patterns)
+        .ok()?;
+    let (little, little_pad) = dfa.to_bytes_little_endian();
+    let (big, big_pad) = dfa.to_bytes_big_endian();
+    if little.len() - little_pad > SIZE || big.len() - big_pad > SIZE {
+        return None;
+    }
+    Some((
+        syn::LitByteStr::new(&little[little_pad..], Span::call_site()),
+        syn::LitByteStr::new(&big[big_pad..], Span::call_site()),
+    ))
 }
 
 struct ExpandLexMacroVisitor {

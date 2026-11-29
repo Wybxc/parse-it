@@ -75,6 +75,8 @@ pub use crate::{
     },
 };
 
+pub use crate::parser::{SyntaxReuse, SyntaxSession};
+
 #[doc(hidden)]
 pub use crate::entry::ParseEntry;
 
@@ -85,6 +87,13 @@ pub type ParseInput<'src, L = CharLexer> = ParserState<'src, L>;
 pub trait LexIt {
     /// The token type, which may borrow from the source.
     type Token<'src>;
+
+    /// Whether syntax sessions can replay this lexer's input-derived decisions.
+    ///
+    /// This requires repeatable tokens and effects when scanning the same prefix
+    /// in a fresh lexer. Source reads must go through the input API. Borrowing
+    /// the full source records a dependency on its end.
+    const REPLAYABLE: bool = false;
 
     /// Create a fresh lexer instance.
     fn new() -> Self;
@@ -167,6 +176,11 @@ pub trait ParseIt {
     fn parse_syntax<'src>(&self, source: &'src str) -> SyntaxTree<'src> {
         let input = ParserState::new(source);
         input.syntax_to_end(|state| self.parse_stream(state).map_err(Failure::from))
+    }
+
+    #[doc(hidden)]
+    fn syntax_in_session<'src>(&self, input: &ParserState<'src, Self::Lexer>) -> SyntaxTree<'src> {
+        self.parse_syntax(input.source())
     }
 
     /// Build a lossless tree with a single strict pass.

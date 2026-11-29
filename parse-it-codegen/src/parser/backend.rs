@@ -23,6 +23,7 @@ struct Context {
     externals: Vec<crate::syntax::External>,
     environment: EnvironmentSpec,
     recursion_groups: Vec<Vec<RuleId>>,
+    deferred: Vec<bool>,
 }
 
 impl Context {
@@ -96,8 +97,14 @@ fn effect_binding(enabled: bool, name: &str) -> TokenStream {
 impl Grammar {
     pub fn expand(self) -> Result<TokenStream, TokenStream> {
         let native = !self.modules.is_empty();
+        let runtime_source = self.crate_name;
+        let alias = runtime_alias();
         let context = Context {
-            crate_name: self.crate_name,
+            crate_name: if native {
+                quote!(#alias)
+            } else {
+                runtime_source.clone()
+            },
             native,
             lexer: if native {
                 generated("__ParseItLexer")
@@ -111,6 +118,7 @@ impl Grammar {
             externals: self.externals,
             environment: self.environment,
             recursion_groups: self.recursion_groups,
+            deferred: self.rules.iter().map(|rule| rule.deferred).collect(),
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
@@ -124,6 +132,11 @@ impl Grammar {
                 } else {
                     let output = &rule.output;
                     quote!(#output)
+                };
+                let output = if rule.deferred {
+                    quote!(#runtime::memo::Derivation<'src, #output>)
+                } else {
+                    output
                 };
                 let table = if rule.recursion_group.is_some() {
                     quote!(GroupMemo)
@@ -148,6 +161,11 @@ impl Grammar {
         let items = self.items;
         let warnings = self.lint_warnings;
         let visibility = context.internal_visibility();
+        let arena = context
+            .deferred
+            .iter()
+            .any(|enabled| *enabled)
+            .then(|| quote!(__derivation_arena: #runtime::memo::DerivationArena<'src>,));
         let prelude = quote! {
             #warnings
             #environment
@@ -156,6 +174,7 @@ impl Grammar {
                 source: ::std::marker::PhantomData<&'src str>,
                 #(#fields)*
                 #(#groups,)*
+                #arena
             }
         };
         if native {
@@ -165,6 +184,7 @@ impl Grammar {
                     name: module,
                     items,
                     modules: self.modules,
+                    runtime_source,
                 },
                 &self.rules,
                 &context,
@@ -182,6 +202,10 @@ impl Grammar {
             }
         })
     }
+}
+
+pub(super) fn runtime_alias() -> Ident {
+    generated("__parse_it_runtime")
 }
 
 pub(super) fn output_alias(name: &Ident) -> Ident {
@@ -315,6 +339,7 @@ impl Rule {
             .map(|param| &param.name)
             .collect::<Vec<_>>();
         let arguments = quote!((#(#argument_types,)*));
+        let materialize = self.deferred.then(|| quote!(.map(|value| value.build())));
         let pattern = quote!((#(#names,)*));
         quote! {
             impl<#lifetimes #(, #argument_lifetimes)*>
@@ -326,7 +351,7 @@ impl Rule {
                     -> Result<Self::Output, #runtime::Failure>
                 {
                     let #memos = #memo_type::default();
-                    #parse_rule(#input, &#memos #(, #names)*)
+                    #parse_rule(#input, &#memos #(, #names)*) #materialize
                 }
 
                 fn recognize_rule(&self, #input: &mut #state_type, #pattern: #arguments)
@@ -373,6 +398,10 @@ impl Rule {
 
                 fn parse_syntax<'src>(&self, source: &'src str) -> #runtime::SyntaxTree<'src> {
                     #runtime::ParseEntry::syntax_input(self, &#runtime::ParserState::new(source), || ())
+                }
+
+                fn syntax_in_session<'src>(&self, input: &#runtime::ParserState<'src, #lexer>) -> #runtime::SyntaxTree<'src> {
+                    #runtime::ParseEntry::syntax_input(self, input, || ())
                 }
 
                 fn parse_syntax_once<'src>(&self, source: &'src str) -> #runtime::SyntaxTree<'src> {
@@ -544,12 +573,17 @@ impl Rule {
             quote!(())
         } else {
             let output = &self.output;
-            quote!(#output)
+            if self.deferred {
+                quote!(#runtime::memo::Derivation<'src, #output>)
+            } else {
+                quote!(#output)
+            }
         };
         let mut emitter = Emitter {
             context,
             next_ident: 0,
             checking,
+            deferred: self.deferred && !checking,
             rule_output: &self.output,
         };
         let parser = if self.iterative_prefix != 0
@@ -673,6 +707,12 @@ impl Rule {
         } else {
             parse
         };
+        let parse = if checking && self.memo.replay_syntax {
+            let id = self.id.0;
+            quote!(#state.replay_syntax_rule(#id, #name, |#state| #parse))
+        } else {
+            quote!(#state.syntax_rule(#name, |#state| #parse))
+        };
         let trace = if context.debug {
             quote! {
                 ::std::eprintln!("{} at byte {}: {}", #name, #state.offset(),
@@ -689,7 +729,7 @@ impl Rule {
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*
             ) -> ::std::result::Result<#output, #runtime::Failure> {
-                let result = #state.syntax_rule(#name, |#state| #parse);
+                let result = #parse;
                 #trace
                 result
             }
@@ -740,6 +780,7 @@ struct Emitter<'a> {
     context: &'a Context,
     next_ident: usize,
     checking: bool,
+    deferred: bool,
     rule_output: &'a syn::Type,
 }
 
@@ -789,9 +830,12 @@ impl Emitter<'_> {
                 let args = arguments
                     .iter()
                     .map(|expr| self.context.with_effects(state, quote!(#expr)));
+                let materialize =
+                    (self.context.deferred[rule.0] && !self.checking && !self.deferred && !silent)
+                        .then(|| quote!(.map(|value| value.build())));
                 let call = quote_spanned! {span=> {
                     #(let #values = #args;)*
-                    #function(#state, #memos #(, #values)*)
+                    #function(#state, #memos #(, #values)*) #materialize
                 }};
                 discard(call, silent && !self.checking)
             }
@@ -1003,6 +1047,9 @@ impl Emitter<'_> {
     }
 
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
+        if self.deferred {
+            return self.construct_derivation(construction, state);
+        }
         let runtime = &self.context.crate_name;
         let checking = self.checking;
         let needs_action = !checking || construction.fallible || construction.recognition_action;
@@ -1069,6 +1116,71 @@ impl Emitter<'_> {
             #verify
             #build
         })()}
+    }
+
+    fn construct_derivation(&mut self, construction: &Construction, state: &Ident) -> TokenStream {
+        let runtime = &self.context.crate_name;
+        let memos = &self.context.memos;
+        let Kind::Sequence(parts) = &construction.body.kind else {
+            unreachable!()
+        };
+        let tasks = self.local("tasks");
+        let finish = self.local("finish");
+        let matched = self.local("matched");
+        let mut parse = Vec::new();
+        let mut prepare = Vec::new();
+        let mut jobs = Vec::new();
+        let mut slots = Vec::new();
+        for part in parts {
+            let child = self.node(part, state, true);
+            if part.captures.is_empty() {
+                parse.push(quote!(#child?;));
+                continue;
+            }
+            let value = self.local("part");
+            parse.push(quote!(let #value = #child?;));
+            match &part.kind {
+                Kind::Call(..) => {
+                    let slot = self.local("slot");
+                    let job = self.local("job");
+                    prepare.push(quote!(let (#slot, #job) = #value.job();));
+                    slots.push(quote!(#slot.take()));
+                    jobs.push(job);
+                }
+                Kind::Bind(inner) if matches!(inner.kind, Kind::Call(..)) => {
+                    let slot = self.local("slot");
+                    let job = self.local("job");
+                    prepare.push(quote!(let (#slot, #job) = #value.job();));
+                    slots.push(quote!(#slot.take()));
+                    jobs.push(job);
+                }
+                _ => slots.push(quote!(#value)),
+            }
+        }
+        jobs.reverse();
+        let aggregate = materialize(slots);
+        let bind = construction.body.captures.bind_action(
+            &matched,
+            construction.uses_aggregate,
+            &construction.used_names,
+            runtime,
+        );
+        let action = &construction.action;
+        quote! { (|| {
+            #(#parse)*
+            Ok::<_, #runtime::Failure>(#runtime::memo::Derivation::new(
+                &#memos.__derivation_arena,
+                move |#tasks, #finish| {
+                    #(#prepare)*
+                    #tasks.finish(move || {
+                        let #matched = #aggregate;
+                        #bind
+                        #finish((|| #action)());
+                    });
+                    #(#tasks.push(#jobs);)*
+                },
+            ))
+        })() }
     }
 
     fn iterate(&mut self, rule: &Rule, state: &Ident) -> TokenStream {
