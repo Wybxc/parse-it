@@ -1,4 +1,6 @@
-//! Markdown lines and backtick fences with a dynamic closing width.
+//! Top-level fenced code blocks from CommonMark 0.31.2, with other lines preserved as text.
+
+use std::borrow::Cow;
 
 use parse_it::parse_it;
 
@@ -11,37 +13,96 @@ pub enum Block<'src> {
     Text(&'src str),
     Code {
         language: &'src str,
-        contents: &'src str,
+        contents: Cow<'src, str>,
     },
+}
+
+struct Fence<'src> {
+    marker: char,
+    width: usize,
+    indent: usize,
+    language: &'src str,
+}
+
+fn code_contents(source: &str, indent: usize) -> Cow<'_, str> {
+    let mut normalized = Cow::Borrowed(source);
+    if source.contains(['\r', '\0']) {
+        normalized = Cow::Owned(
+            source
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\0', "\u{fffd}"),
+        );
+    }
+    let has_indent = indent != 0
+        && normalized
+            .split_inclusive('\n')
+            .any(|line| line.starts_with([' ', '\t']));
+    let needs_final_newline = !normalized.is_empty() && !normalized.ends_with('\n');
+    if !has_indent && !needs_final_newline {
+        return normalized;
+    }
+
+    let mut contents = String::with_capacity(normalized.len());
+    for line in normalized.split_inclusive('\n') {
+        let spaces = line
+            .bytes()
+            .take(indent)
+            .take_while(|&ch| ch == b' ')
+            .count();
+        let mut rest = &line[spaces..];
+        if spaces < indent {
+            if let Some(tail) = rest.strip_prefix('\t') {
+                contents.extend(std::iter::repeat_n(' ', 4 - indent));
+                rest = tail;
+            }
+        }
+        contents.push_str(rest);
+    }
+    if needs_final_newline {
+        contents.push('\n');
+    }
+    Cow::Owned(contents)
 }
 
 parse_it! {
     #[parser]
     mod grammar {
-        use super::{Block, Options};
+        use super::{code_contents, Block, Fence, Options};
         type Lexer = parse_it::CharLexer;
         type Context = Options;
 
         pub Document -> Vec<Block<'src>> { Block* => self, }
 
         Block -> Block<'src> {
-            fence:OpenFence language:Lexeme<(!'\n' ~<char>)*> '\n'
-                contents:Lexeme<(!CloseFence(fence.len()) Line)*> CloseFence(fence.len())
-                => Block::Code { language, contents },
+            open:OpenFence contents:Lexeme<(!CloseFence(open.marker, open.width) Line)*>
+                [~CloseFence(open.marker, open.width) | end]
+                => Block::Code { language: open.language, contents: code_contents(contents, open.indent) },
             Lexeme<Line> => Block::Text(self),
         }
 
-        OpenFence -> &'src str {
-            ticks:Lexeme<'`'+> if context.fences && ticks.len() >= 3 => ticks,
+        OpenFence -> Fence<'src> {
+            indent:Lexeme<' '{0,3}> marks:Lexeme<MarkerRun>
+                info:Lexeme<(!Eol ~<char>)*> [~Eol | end]
+                if context.fences && marks.len() >= 3 && (!marks.starts_with('`') || !info.contains('`'))
+                => Fence {
+                    marker: marks.chars().next().unwrap(),
+                    width: marks.len(),
+                    indent: indent.len(),
+                    language: info.split_ascii_whitespace().next().unwrap_or_default(),
+                },
         }
 
-        CloseFence(width: usize) -> () {
-            ticks:Lexeme<'`'+> ' '* ['\n' | end] if ticks.len() >= width => (),
+        CloseFence(marker: char, width: usize) -> () {
+            ' '{0,3} marks:Lexeme<MarkerRun> [' ' | '\t']* [~Eol | end]
+                if marks.len() >= width && marks.starts_with(marker) => (),
         }
 
+        MarkerRun -> () { ['`'+ | '~'+] => (), }
+        Eol -> () { '\r' '\n'? => (), '\n' => (), }
         Line -> () {
-            (!'\n' ~<char>)* '\n' => (),
-            (!'\n' ~<char>)+ end => (),
+            (!Eol ~<char>)* Eol => (),
+            (!Eol ~<char>)+ end => (),
         }
     }
 }
@@ -55,8 +116,15 @@ fn main() -> Result<(), parse_it::Error> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "json.rs"]
+mod json_fixture;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use parse_it::ParseIt;
+
+    use super::{grammar, json_fixture, Block, Cow, Options};
 
     #[test]
     fn fence_width_is_captured_from_the_opening_and_shorter_fences_are_content() {
@@ -69,7 +137,7 @@ mod tests {
             [
                 Block::Code {
                     language: "rust",
-                    contents: "é\n```\n"
+                    contents: Cow::Borrowed("é\n```\n")
                 },
                 Block::Text("tail"),
             ]
@@ -79,5 +147,105 @@ mod tests {
             .unwrap()
             .iter()
             .all(|block| matches!(block, Block::Text(_))));
+    }
+
+    #[test]
+    fn open_fences_end_at_eof_and_content_handles_line_endings_and_indent() {
+        let source = "  ~~~~rust\r\n\té\r  body";
+        let parser = grammar::Document::default();
+        let options = Options { fences: true };
+        assert_eq!(
+            parser.parse_with_context(source, &options).unwrap(),
+            [Block::Code {
+                language: "rust",
+                contents: Cow::Owned("  é\nbody\n".to_owned()),
+            }]
+        );
+        let tree = parser.parse_syntax_with_context(source, &options);
+        assert!(tree.is_complete());
+        assert!(tree.diagnostics().is_empty());
+        assert_eq!(tree.source(), source);
+    }
+
+    #[test]
+    fn published_commonmark_fenced_blocks() {
+        use json_fixture::JsonValue;
+
+        fn escape(text: &str) -> String {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        }
+
+        let Some(path) = std::env::var_os("PARSE_IT_COMMONMARK_SPEC") else {
+            return;
+        };
+        let corpus = std::fs::read_to_string(path).expect("read CommonMark conformance corpus");
+        let JsonValue::Array(examples) = json_fixture::parser().parse(&corpus).unwrap() else {
+            panic!("expected the CommonMark spec example array");
+        };
+        let options = Options { fences: true };
+        let parser = grammar::Document::default();
+        let mut tested = 0;
+        for example in examples {
+            let JsonValue::Object(fields) = example else {
+                panic!("expected a CommonMark spec example");
+            };
+            let get = |key: &str| &fields.iter().find(|(name, _)| name == key).unwrap().1;
+            let (JsonValue::String(section), JsonValue::Number(number)) =
+                (get("section"), get("example"))
+            else {
+                panic!("expected a section name and example number");
+            };
+            if section != "Fenced code blocks" || *number == "128" {
+                // Example 128 is a fence in a block quote.
+                continue;
+            }
+            let (JsonValue::String(source), JsonValue::String(html)) =
+                (get("markdown"), get("html"))
+            else {
+                panic!("expected Markdown and its reference HTML");
+            };
+            let blocks = parser.parse_with_context(source, &options).unwrap();
+            parser.check_with_context(source, &options).unwrap();
+            let tree = parser.parse_syntax_with_context(source, &options);
+            assert!(
+                tree.is_complete() && tree.diagnostics().is_empty(),
+                "case {number}"
+            );
+            let fenced: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| {
+                    let Block::Code { language, contents } = block else {
+                        return None;
+                    };
+                    let language = if language.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" class=\"language-{}\"", escape(language))
+                    };
+                    Some(format!(
+                        "<pre><code{language}>{}</code></pre>",
+                        escape(contents.as_ref())
+                    ))
+                })
+                .collect();
+            // Example 134 is an indented block, with no fenced block.
+            let expected: Vec<_> = html
+                .match_indices("<pre><code")
+                .filter(|_| *number != "134")
+                .map(|(start, _)| {
+                    let tail = &html[start..];
+                    let close = "</code></pre>";
+                    let end = tail.find(close).expect("reference code block closes") + close.len();
+                    &tail[..end]
+                })
+                .collect();
+            assert_eq!(fenced, expected, "case {number} for {source:?}");
+            tested += 1;
+        }
+        assert_eq!(tested, 28);
+        eprintln!("CommonMark passed {tested} top-level fenced-block cases");
     }
 }

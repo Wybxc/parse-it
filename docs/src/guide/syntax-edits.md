@@ -12,7 +12,7 @@ parse_it! {
     mod grammar {
         type Lexer = parse_it::CharLexer;
         pub Document -> () { Word+ => (), }
-        Word -> () { 'é' | 'a' | 'b' => (), }
+        Word -> () { ['é' | 'a' | 'b'] => (), }
     }
 }
 

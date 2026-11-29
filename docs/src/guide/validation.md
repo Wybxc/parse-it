@@ -6,13 +6,14 @@ The examples exercise features that need more than a single grammar rule.
 | --- | --- |
 | `brainfuck`, `calc` | Captures, recursion and expression precedence |
 | `json`, `toml` | Structured data, reusable list rules, lexer composition and line recovery |
-| `markdown` | Borrowed fenced blocks, context and a closing width derived from the opening |
+| `markdown` | CommonMark top-level fences, context and a closing delimiter derived from the opening |
 | `python` | Stateful indentation, virtual tokens and a grammar fragment |
 | `c_declarations` | Transactional typedef names and left-recursive declarators |
 | `language` | Borrowed AST, bounded recovery, grammar fragments, syntax checking and lossless trees |
 
-Run an example with `cargo run -p parse-it --example python`. These examples cover
-language subsets. The individual source files describe their scope.
+Run an example with `cargo run -p parse-it --example python`. The JSON example
+implements a whole format. For the other examples, each source file describes
+its supported language fragment.
 
 ## Correctness checks
 
@@ -56,7 +57,23 @@ a source to the Rust `&str` parser. Implementation-defined fixtures remain
 outside these two categories. [JSONTestSuite](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a)
 
 ```sh
-PARSE_IT_JSON_TEST_SUITE=/path/to/JSONTestSuite   cargo test --locked -p parse-it --example json published_conformance_corpus
+PARSE_IT_JSON_TEST_SUITE=/path/to/JSONTestSuite \
+  cargo test --locked -p parse-it --example json published_conformance_corpus
+```
+
+## CommonMark fenced blocks
+
+The Markdown example implements top-level fenced code blocks. The opening
+determines the closing marker and minimum width. The example handles
+indentation, both fence markers, line endings, and fences that end at EOF.
+It preserves other lines as raw text, with the language field taken from the
+first raw word of the info string. CI compares its fenced-code projection
+with 28 cases from section 4.5 of CommonMark 0.31.2. The block quote case is
+outside the top-level grammar. [CommonMark fenced code blocks](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)
+
+```sh
+PARSE_IT_COMMONMARK_SPEC=/path/to/spec.json \
+  cargo test --locked -p parse-it --example markdown published_commonmark_fenced_blocks
 ```
 
 ## Benchmarks
