@@ -9,6 +9,7 @@ use std::{
 
 use regex_automata::{Anchored, Input, PatternID};
 
+use matcher::LexerMemo;
 pub use matcher::RuleMatcher;
 pub use regex_automata::meta::Regex;
 
@@ -140,13 +141,26 @@ impl Cursor {
 }
 
 /// Source and current byte position for a lexer invocation.
-#[derive(Clone)]
 pub struct LexerState<'src> {
     start: usize,
     cursor: usize,
     input: &'src str,
     id: usize,
     sublexer_depth: usize,
+    memo: LexerMemo,
+}
+
+impl Clone for LexerState<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            start: self.start,
+            cursor: self.cursor,
+            input: self.input,
+            id: self.id,
+            sublexer_depth: self.sublexer_depth,
+            memo: LexerMemo::default(),
+        }
+    }
 }
 
 /// The source input passed to a lexer.
@@ -177,6 +191,7 @@ impl<'src> LexerState<'src> {
             input,
             id,
             sublexer_depth: 0,
+            memo: LexerMemo::default(),
         }
     }
 
@@ -219,7 +234,7 @@ impl<'src> LexerState<'src> {
 
     #[doc(hidden)]
     pub fn run_rules(&mut self, matcher: &RuleMatcher) -> Option<PatternID> {
-        let (pattern, end) = matcher.search(self.input, self.cursor)?;
+        let (pattern, end) = matcher.search(self.input, self.cursor, &mut self.memo)?;
         self.start = self.cursor;
         self.cursor = end;
         Some(pattern)

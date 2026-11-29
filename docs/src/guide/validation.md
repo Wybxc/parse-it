@@ -55,3 +55,18 @@ allocation calls and peak simultaneously allocated bytes above the warm
 baseline. The process-wide allocation counter also adds measurement overhead.
 Use Cargo's timings output to examine the host macro compiler and downstream
 example builds separately from parse throughput.
+
+The lexer benchmark also scans `a*b` before `a` on all-`a` inputs. Both
+implementations emit one identical short token per byte. A local optimized
+Apple Silicon build gave these averages over 12 iterations per input size.
+
+| Input bytes | Rescanning | Failed-configuration table |
+| ---: | ---: | ---: |
+| 1,024 | 3.075 ms | 0.043 ms |
+| 2,048 | 11.416 ms | 0.082 ms |
+| 4,096 | 45.441 ms | 0.160 ms |
+
+The table used about 139 KB of additional peak allocation at 4,096 bytes.
+The reproducible regression test compares automaton work instead of timing.
+See the [lexer semantics](../semantics/lexer.md) for the supported complexity
+claim.

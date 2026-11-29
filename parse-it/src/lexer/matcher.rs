@@ -1,10 +1,12 @@
-use std::{cell::RefCell, mem};
+use std::{cell::RefCell, mem, sync::Arc};
 
 use regex_automata::{
     nfa::thompson::{State, NFA},
     util::primitives::StateID,
     Anchored, Input, PatternID,
 };
+
+use rustc_hash::FxHashSet;
 
 use super::Regex;
 
@@ -26,20 +28,64 @@ impl RuleMatcher {
         }
     }
 
-    pub(super) fn search(&self, source: &str, from: usize) -> Option<(PatternID, usize)> {
+    pub(super) fn search(
+        &self,
+        source: &str,
+        from: usize,
+        memo: &mut LexerMemo,
+    ) -> Option<(PatternID, usize)> {
         match self {
             Self::Ordered(regex) => {
                 let input = Input::new(source).range(from..).anchored(Anchored::Yes);
                 regex.search_half(&input).map(|m| (m.pattern(), m.offset()))
             }
-            Self::Longest(matcher) => matcher.search(source, from),
+            Self::Longest(matcher) => matcher.search(source, from, Some(memo)),
         }
     }
 }
 
+type Configuration = (usize, StateID);
+
+#[derive(Default)]
+pub(super) struct LexerMemo {
+    // Matchers may share a lexer session through sublexer calls and modes.
+    // The tag is held for the life of this table, so it cannot be reused.
+    by_matcher: Vec<(Arc<()>, FxHashSet<Configuration>)>,
+}
+
+impl LexerMemo {
+    fn failures(&self, matcher: &Arc<()>) -> Option<&FxHashSet<Configuration>> {
+        self.by_matcher
+            .iter()
+            .find(|(tag, _)| Arc::ptr_eq(tag, matcher))
+            .map(|(_, rows)| rows)
+    }
+
+    fn record(&mut self, matcher: &Arc<()>, overrun: &mut Vec<Configuration>) {
+        if overrun.is_empty() {
+            return;
+        }
+        if let Some((_, rows)) = self
+            .by_matcher
+            .iter_mut()
+            .find(|(tag, _)| Arc::ptr_eq(tag, matcher))
+        {
+            rows.extend(overrun.drain(..));
+        } else {
+            self.by_matcher
+                .push((matcher.clone(), overrun.drain(..).collect()));
+        }
+    }
+}
+
+// Short speculative suffixes have a constant cost per token and need no
+// table. This also avoids recording configurations for ordinary accepted runs.
+const RECORD_AFTER_BYTES: usize = 16;
+
 #[doc(hidden)]
 pub struct LongestMatcher {
     nfa: NFA,
+    id: Arc<()>,
     scratch: RefCell<Scratch>,
 }
 
@@ -48,6 +94,9 @@ struct Scratch {
     epoch: usize,
     frontier: Vec<StateID>,
     next: Vec<StateID>,
+    overrun: Vec<Configuration>,
+    #[cfg(test)]
+    expanded: usize,
 }
 
 impl LongestMatcher {
@@ -56,24 +105,37 @@ impl LongestMatcher {
         let size = nfa.states().len();
         Ok(Self {
             nfa,
+            id: Arc::new(()),
             scratch: RefCell::new(Scratch {
                 seen: vec![0; size],
                 epoch: 0,
                 frontier: Vec::new(),
                 next: Vec::new(),
+                overrun: Vec::new(),
+                #[cfg(test)]
+                expanded: 0,
             }),
         })
     }
 
-    fn search(&self, source: &str, start: usize) -> Option<(PatternID, usize)> {
+    fn search(
+        &self,
+        source: &str,
+        start: usize,
+        memo: Option<&mut LexerMemo>,
+    ) -> Option<(PatternID, usize)> {
+        let known = memo.as_deref().and_then(|memo| memo.failures(&self.id));
         let scratch = &mut *self.scratch.borrow_mut();
         let bytes = source.as_bytes();
         scratch.frontier.clear();
         scratch.next.clear();
+        scratch.overrun.clear();
         scratch.frontier.push(self.nfa.start_anchored());
         let mut best = None;
 
         for offset in start..=bytes.len() {
+            let record =
+                memo.is_some() && offset - best.map_or(start, |(_, end)| end) >= RECORD_AFTER_BYTES;
             scratch.epoch = scratch.epoch.wrapping_add(1);
             if scratch.epoch == 0 {
                 scratch.seen.fill(0);
@@ -86,6 +148,14 @@ impl LongestMatcher {
                     continue;
                 }
                 *seen = scratch.epoch;
+                if known.is_some_and(|known| known.contains(&(offset, id))) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    scratch.expanded += 1;
+                }
+                let next_before = scratch.next.len();
 
                 // Epsilon states stay at the same byte. Byte states advance once.
                 match self.nfa.state(id) {
@@ -111,10 +181,14 @@ impl LongestMatcher {
                     State::Dense(trans) => scratch.next.extend(trans.matches(bytes, offset)),
                     State::Fail => {}
                 }
+                if record && scratch.next.len() > next_before {
+                    scratch.overrun.push((offset, id));
+                }
             }
 
             if let Some(pattern) = endpoint.filter(|_| source.is_char_boundary(offset)) {
                 best = Some((pattern, offset));
+                scratch.overrun.clear();
             }
             if scratch.next.is_empty() {
                 break;
@@ -122,6 +196,11 @@ impl LongestMatcher {
             mem::swap(&mut scratch.frontier, &mut scratch.next);
         }
 
+        // Every surviving configuration was reached after the last accepted
+        // endpoint. A match reachable from one would have extended that endpoint.
+        if let Some(memo) = memo {
+            memo.record(&self.id, &mut scratch.overrun);
+        }
         best
     }
 }
@@ -155,23 +234,120 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(matcher.search(text, start), expected, "{text:?} at {start}");
+                assert_eq!(
+                    matcher.search(text, start, None),
+                    expected,
+                    "{text:?} at {start}"
+                );
+            }
+        }
+    }
+
+    fn scan_all(
+        matcher: &LongestMatcher,
+        source: &str,
+        mut memo: Option<&mut LexerMemo>,
+    ) -> Vec<(PatternID, usize)> {
+        let mut offset = 0;
+        let mut tokens = Vec::new();
+        while offset < source.len() {
+            if let Some((pattern, end)) = matcher.search(source, offset, memo.as_deref_mut()) {
+                tokens.push((pattern, end));
+                offset = end;
+            } else {
+                offset += source[offset..].chars().next().unwrap().len_utf8();
+            }
+        }
+        tokens
+    }
+
+    #[test]
+    fn tabulation_preserves_tokens_and_priority_with_real_source_assertions() {
+        let matcher =
+            LongestMatcher::new(&[r"a*b", r"a(?:éa)*b", r"(?m:^a+$)", r"\ba\b", "a", "é", "b"])
+                .unwrap();
+        for text in [
+            "a".repeat(130) + "éa",
+            "a".repeat(120)
+                + "b
+" + &"a".repeat(100)
+                + "!éa",
+            "aé".repeat(30)
+                + "a
+βaé",
+            "🦀 a
+aaaa
+"
+            .repeat(8),
+        ] {
+            let mut memo = LexerMemo::default();
+            let cached = scan_all(&matcher, &text, Some(&mut memo));
+            assert_eq!(cached, scan_all(&matcher, &text, None));
+            for (offset, _) in text.char_indices().rev() {
+                assert_eq!(
+                    matcher.search(&text, offset, Some(&mut memo)),
+                    matcher.search(&text, offset, None)
+                );
             }
         }
     }
 
     #[test]
+    fn repeated_failed_extensions_have_linear_scan_work() {
+        fn work(size: usize, cached: bool) -> usize {
+            let matcher = LongestMatcher::new(&["a*b", "a"]).unwrap();
+            let input = "a".repeat(size);
+            let mut memo = LexerMemo::default();
+            let tokens = scan_all(&matcher, &input, cached.then_some(&mut memo));
+            assert_eq!(tokens.len(), size);
+            for (index, token) in tokens.into_iter().enumerate() {
+                assert_eq!(token, (PatternID::must(1), index + 1));
+            }
+            let evaluated = matcher.scratch.borrow().expanded;
+            evaluated
+        }
+
+        assert!(work(512, false) > 16 * work(512, true));
+        assert!(work(4096, true) < 3 * work(2048, true));
+    }
+
+    #[test]
+    fn memoized_failures_are_private_to_each_compiled_matcher() {
+        let first = RuleMatcher::new(&["a*b", "a"], true).unwrap();
+        let second = RuleMatcher::new(&["a+", "b"], true).unwrap();
+        let text = "a".repeat(128);
+        let mut input = super::super::LexerState::new(&text);
+        let start = input.cursor();
+        assert_eq!(input.run_rules(&first), Some(PatternID::must(1)));
+        input.advance_to_cursor(start);
+        assert_eq!(input.run_rules(&second), Some(PatternID::must(0)));
+        assert_eq!(input.offset(), text.len());
+    }
+
+    #[test]
     fn assertions_use_the_real_source_on_both_sides() {
         let matcher = LongestMatcher::new(&[r"\bif\b", r"\p{Alphabetic}+", r"(?m:^foo$)"]).unwrap();
-        assert_eq!(matcher.search(" if;", 1), Some((PatternID::must(0), 3)));
-        assert_eq!(matcher.search("éif;", 2), Some((PatternID::must(1), 4)));
-        assert_eq!(matcher.search(" ifé;", 1), Some((PatternID::must(1), 5)));
+        assert_eq!(
+            matcher.search(" if;", 1, None),
+            Some((PatternID::must(0), 3))
+        );
+        assert_eq!(
+            matcher.search("éif;", 2, None),
+            Some((PatternID::must(1), 4))
+        );
+        assert_eq!(
+            matcher.search(" ifé;", 1, None),
+            Some((PatternID::must(1), 5))
+        );
 
         let lines = LongestMatcher::new(&[r"(?m:^foo$)", r"[a-z]+"]).unwrap();
         assert_eq!(
-            lines.search("x\nfoo\nbar", 2),
+            lines.search("x\nfoo\nbar", 2, None),
             Some((PatternID::must(0), 5))
         );
-        assert_eq!(lines.search("xfoo\nbar", 1), Some((PatternID::must(1), 4)));
+        assert_eq!(
+            lines.search("xfoo\nbar", 1, None),
+            Some((PatternID::must(1), 4))
+        );
     }
 }

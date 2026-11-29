@@ -12,6 +12,10 @@
 
 - [Grammar semantics](./reference/grammar.md)
 
+# Semantics
+
+- [Lexer selection and effects](./semantics/lexer.md)
+
 # Blog
 
 - [Parser Calculus: Monads, and more](./blog/calculus.md)

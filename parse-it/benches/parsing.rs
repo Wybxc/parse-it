@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use parse_it::{parse_it, ParseIt};
+use parse_it::{parse_it, LexIt, LexerState, ParseIt};
 
 #[allow(dead_code)]
 #[path = "../examples/json.rs"]
@@ -41,6 +41,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 }
 
 parse_it! {
+    #[lexer]
+    mod adversarial {
+        pub Tokens -> bool {
+            r"a*b" => true,
+            "a" => false,
+        }
+    }
+
     #[parser]
     mod grammars {
         type Lexer = parse_it::CharLexer;
@@ -75,6 +83,17 @@ parse_it! {
         #[recover(until(';'), with = false)]
         Statement -> bool { 'a' '=' 'b' ';' => true, }
     }
+}
+
+fn scan_adversarial(source: &str) -> usize {
+    let mut input = LexerState::new(source);
+    let mut lexer = adversarial::Tokens::new();
+    let mut tokens = 0;
+    while let Some(long) = lexer.try_next(&mut input).unwrap() {
+        assert!(!long);
+        tokens += 1;
+    }
+    tokens
 }
 
 fn measure<T>(name: &str, count: usize, mut parse: impl FnMut() -> T) {
@@ -149,4 +168,11 @@ fn main() {
         assert_eq!(report.errors.len(), 300);
         report
     });
+    for size in [1024, 2048, 4096] {
+        let source = "a".repeat(size);
+        measure(&format!("lexer/dead tail {size}"), count, || {
+            let tokens = scan_adversarial(black_box(&source));
+            assert_eq!(tokens, size);
+        });
+    }
 }
