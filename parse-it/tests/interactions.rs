@@ -20,6 +20,14 @@ parse_it! {
             'b' => 2,
         }
 
+        pub DirectDocument -> usize { value:Direct ';' Expect<'!'> end => value, }
+
+        #[recover(before(';'), with = 99)]
+        Direct -> usize {
+            empty lhs:Direct '+' ^ Expect<'a'> => lhs + 1,
+            'a' => 1,
+        }
+
         pub Committed -> usize {
             value:Left ';' end => value,
         }
@@ -99,6 +107,22 @@ fn mutual_nullable_seed_grows_through_a_committed_repair() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_singleton_component_replays_inline_and_rule_recovery() {
+    let parser = recursive::DirectDocument::default();
+    assert_eq!(parser.parse("a+a;!").unwrap(), 2);
+    assert_eq!(parser.parse_recovering("a+a;!").output, Some(2));
+    for (damaged, expected) in [("a+;!", 2), ("x;!", 99)] {
+        assert!(parser.check(damaged).is_err());
+        let recovered = parser.parse_recovering(damaged);
+        assert_eq!(recovered.output, Some(expected), "{recovered:?}");
+        assert_eq!(recovered.errors.len(), 1);
+        let syntax = parser.parse_syntax(damaged);
+        assert!(syntax.is_complete());
+        assert_eq!(syntax.diagnostics(), &[recovered.errors[0].diagnostic()]);
+    }
 }
 
 #[test]

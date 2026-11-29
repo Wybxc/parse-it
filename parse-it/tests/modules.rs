@@ -5,34 +5,34 @@ parse_it! {
     mod grammar {
         type Lexer = parse_it::CharLexer;
 
-        grammar first {
+        mod first {
             pub Rule -> char { Hidden => self, }
             Hidden -> char { @'a' => self, }
 
-            grammar list {
+            pub(super) mod list {
                 pub Many<T; Item: T> -> Vec<T> { Item+ => self, }
             }
         }
 
-        grammar second {
+        mod second {
             pub Rule -> char { Hidden => self, }
             Hidden -> char { @'b' => self, }
 
             pub Count(n: usize) -> usize { 'c'{n} => n, }
         }
 
-        grammar left {
-            import right::Right;
+        mod left {
+            use super::right::Right;
             pub Left -> usize { value:Right 'a' => value + 1, 'x' => 1, }
         }
-        grammar right {
-            import left::Left;
+        mod right {
+            use super::left::Left;
             pub Right -> usize { value:Left 'b' => value + 1, 'y' => 1, }
         }
 
-        import first::{Rule as First, list::Many};
-        import second::{Rule as Second, Count};
-        import left::Left;
+        use first::{Rule as First, list::Many};
+        use second::{Rule as Second, Count};
+        use left::Left;
 
         pub Pair -> (char, char) { First Second => self, }
         pub List -> Vec<char> { Many<First> => self, }
@@ -163,4 +163,119 @@ fn grammar_file_modules_keep_nested_imports_and_public_entries() {
     assert_eq!(from_file::Word::default().parse("c").unwrap(), 'c');
     assert_eq!(files::word::Word::default().parse("x").unwrap(), 'x');
     assert_eq!(files::Pair::default().parse("xy").unwrap(), ('x', 'y'));
+}
+
+mod unaffected_by_extra_scopes {
+    use parse_it::{parse_it, Failure, ParseInput, ParseIt};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Word(char);
+
+    struct Callback;
+    impl Callback {
+        fn read(input: &mut ParseInput<'_>) -> Result<Word, Failure> {
+            input.parse_char('q').map(Word).map_err(Failure::from)
+        }
+    }
+
+    mod public_constants {
+        pub const COUNT: usize = 1;
+    }
+
+    macro_rules! scoped {
+        ($name:ident { $($extra:tt)* }) => {
+            parse_it! {
+                #[parser]
+                mod $name {
+                    use super::{Callback, Word, Word as Value, public_constants};
+                    pub use public_constants::*;
+                    type Lexer = parse_it::CharLexer;
+                    extern parser Other -> Value = Callback::read;
+                    extern parser Relative -> Value = self::Callback::read;
+
+                    $($extra)*
+                    pub mod leaf {
+                        use super::{Other, Relative, Value};
+                        pub(in super::super) CallbackWord -> Value { Other '!' => self, Relative => self, }
+                        pub Inferred { Other => self, }
+                    }
+                    pub Word -> Word { value:@'q'{COUNT} => Word(value[0]), }
+                    #[cfg(any())]
+                    pub mod disabled {
+                        pub Missing -> MissingRustType { 'x' => (), }
+                    }
+                }
+            }
+        };
+    }
+
+    scoped!(plain {});
+    scoped!(extended {
+        mod unrelated {
+            type Word = usize;
+            pub Word -> Word { 'x' => 1, }
+        }
+    });
+
+    #[test]
+    fn a_new_scope_does_not_change_existing_names_or_apis() {
+        let plain = plain::Word::default();
+        let extended = extended::Word::default();
+        for input in ["", "q", "qq", "x"] {
+            assert_eq!(plain.parse_complete(input), extended.parse_complete(input));
+            assert_eq!(plain.check(input), extended.check(input));
+        }
+        assert_eq!(plain.parse("q").unwrap(), Word('q'));
+        assert_eq!(format!("{plain:?}"), "Word { _entry: () }");
+        assert_eq!(format!("{extended:?}"), format!("{plain:?}"));
+        assert_eq!(plain::COUNT, extended::COUNT);
+        assert_eq!(plain::leaf::Inferred::default().parse("q"), Ok(Word('q')));
+        assert_eq!(
+            extended::leaf::CallbackWord::default().parse("q!"),
+            Ok(Word('q'))
+        );
+        assert_eq!(
+            plain::leaf::CallbackWord::default().parse("q"),
+            Ok(Word('q'))
+        );
+        assert_eq!(
+            extended::leaf::CallbackWord::default().parse("q"),
+            Ok(Word('q'))
+        );
+
+        parse_it! {
+            #[parser]
+            #[cfg_attr(all(), cfg(any()))]
+            mod inactive {
+                type Lexer = MissingLexer;
+                pub Invalid -> MissingRustType { empty => (), }
+            }
+
+            #[parser]
+            mod in_function {
+                type Lexer = parse_it::CharLexer;
+                pub Local { @'x' => self, }
+            }
+        }
+        assert_eq!(in_function::Local::default().parse("x"), Ok('x'));
+    }
+}
+
+mod restricted_entry {
+    struct Value;
+
+    parse_it::parse_it! {
+        #[parser]
+        mod grammar {
+            use super::Value;
+            type Lexer = parse_it::CharLexer;
+            pub(super) Restricted -> Value { 'x' => Value, }
+        }
+    }
+
+    #[test]
+    fn the_entry_does_not_publish_its_restricted_output() {
+        use parse_it::ParseIt;
+        let _: Value = grammar::Restricted::default().parse("x").unwrap();
+    }
 }

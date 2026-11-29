@@ -21,6 +21,8 @@ parse_it! {
         pub RequiredList -> Vec<char> { Separated1<Item, ','> => self, }
         pub UntilMarker -> Vec<char> { ManyUntil<Item, '!'> => self, }
         pub Ended -> char { Terminated<Item, '!'> => self, }
+        pub UntilRepair { ManyUntil<Item, Expect<'!'>> => self, }
+        pub ExpandedUntilRepair { (!Expect<'!'> Item)* Expect<'!'> => self, }
         Item -> char { @['a' | 'b'] => self, }
     }
 
@@ -73,7 +75,7 @@ parse_it! {
             ProjectedList<[@('a' 'b') | @('c' 'd')], ','> => self,
         }
 
-        ProjectedList<Item, Sep> -> Vec<Output<Item>> {
+        ProjectedList<Item, Sep> -> Vec<Item::Output> {
             Separated<Item, Sep> => self,
         }
 
@@ -198,6 +200,10 @@ parse_it! {
             ticket:Ticket ':' result:Consume(ticket) => result,
         }
 
+        pub Discarded -> () {
+            ~[((ticket:Ticket) ':' Consume(ticket)) | 'b'] => (),
+        }
+
         pub Borrowing -> Parcel {
             ticket:Ticket ':' ~Inspect(&ticket) => self,
         }
@@ -303,4 +309,74 @@ fn template_projection_infers_the_capture_tuple_of_a_composed_argument() {
     );
     assert!(parser.check("cd,ab").is_ok());
     assert!(parser.check("ab,c").is_err());
+}
+
+parse_it! {
+    #[parser]
+    mod capture_projection {
+        type Lexer = parse_it::CharLexer;
+
+        pub Bare { 'x' => self, }
+        pub Untyped { Forward<'x'> => self, }
+        pub TypedCharacter { Echo<'x'> => self, }
+        pub TypedText { Echo<"x"> => self, }
+        pub ExplicitlySilent { Echo<~'x'> => self, }
+        pub TypedWrapped { Echo<Spanned<(@'x' @'y')?>> => self, }
+        pub PreserveSpan { Spanned<'x'> => self, }
+
+        Forward<Item> { Item => self, }
+        Echo<Item> -> Item::Output { Item => self, }
+    }
+}
+
+#[test]
+fn typed_template_arguments_capture_bare_literals_at_the_parameter_boundary() {
+    assert_eq!(capture_projection::Bare::default().parse("x"), Ok(()));
+    assert_eq!(capture_projection::Untyped::default().parse("x"), Ok(()));
+    assert_eq!(
+        capture_projection::TypedCharacter::default().parse("x"),
+        Ok('x')
+    );
+    assert_eq!(capture_projection::TypedText::default().parse("x"), Ok("x"));
+    assert_eq!(
+        capture_projection::ExplicitlySilent::default().parse("x"),
+        Ok(())
+    );
+    let wrapped = capture_projection::TypedWrapped::default();
+    assert_eq!(wrapped.parse("xy").unwrap().value, Some(('x', 'y')));
+    assert_eq!(wrapped.parse("").unwrap().value, None);
+    let _: () = capture_projection::PreserveSpan::default()
+        .parse("x")
+        .unwrap()
+        .value;
+}
+
+#[test]
+fn erased_values_still_supply_local_recognition_dependencies() {
+    let parser = owned_arguments::Discarded::default();
+    for input in ["a:a", "b"] {
+        assert!(parser.parse(input).is_ok());
+        assert!(parser.check(input).is_ok());
+        let tree = parser.parse_syntax(input);
+        assert!(tree.is_complete());
+        assert_eq!(tree.dependency().consumed.end.get(), input.len());
+    }
+    for input in ["a:b", "a:"] {
+        assert!(parser.parse(input).is_err());
+        assert!(parser.check(input).is_err());
+    }
+}
+
+#[test]
+fn many_until_desugars_to_a_probe_loop_and_a_final_match() {
+    let library = lists::UntilRepair::default();
+    let expanded = lists::ExpandedUntilRepair::default();
+    for input in ["!", "ab!", "ab", "!a", "ax!"] {
+        assert_eq!(library.parse(input), expanded.parse(input));
+        assert_eq!(library.check(input), expanded.check(input));
+        let library = library.parse_recovering(input);
+        let expanded = expanded.parse_recovering(input);
+        assert_eq!(library.output, expanded.output);
+        assert_eq!(library.errors, expanded.errors);
+    }
 }

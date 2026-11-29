@@ -7,24 +7,29 @@ pub use self::derivation::{Derivation, DerivationArena};
 
 pub use self::group::{GroupMemo, RecursionGroup};
 
-use std::{cell::RefCell, hash::Hash};
+use std::{
+    cell::{OnceCell, RefCell},
+    hash::Hash,
+};
 
 use rustc_hash::FxHashMap;
 
 use crate::{
-    effects::Environment, parser::ParseEffects, Checkpoint, Error, ErrorKind, Failure, LexIt,
-    ParserState,
+    effects::Environment, parser::ParseEffects, Checkpoint, Cursor, Error, ErrorKind, Failure,
+    LexIt, ParserState,
 };
 
 /// A generic table associating a parse value and end position with a start position.
 pub struct Memo<P, T> {
     map: RefCell<FxHashMap<P, (T, P)>>,
+    recursion: OnceCell<Box<ParserMemo<T>>>,
 }
 
 impl<P, T> Default for Memo<P, T> {
     fn default() -> Self {
         Self {
             map: RefCell::new(FxHashMap::default()),
+            recursion: OnceCell::new(),
         }
     }
 }
@@ -60,21 +65,44 @@ pub fn memorize<'src, L: LexIt, T: Clone>(
 }
 
 /// Run a handwritten directly left-recursive production in an input session.
-///
 /// Recursive calls should use this same table. Only matches that grow the
 /// current seed produce another iteration. Rules should be free of side effects.
+///
+/// ```
+/// use parse_it::{left_rec, CharLexer, Cursor, Error, Memo, ParserState};
+///
+/// fn word(state: &mut ParserState<'_, CharLexer>, memo: &Memo<Cursor, Option<String>>)
+///     -> Result<String, Error>
+/// {
+///     left_rec(state, memo, |state| {
+///         let mut fork = state.fork();
+///         if let Ok(mut prefix) = word(&mut fork, memo) {
+///             state.advance_to(&fork);
+///             prefix.push(state.parse_char('b')?);
+///             Ok(prefix)
+///         } else {
+///             state.parse_char('a').map(|_| String::from("a"))
+///         }
+///     })
+/// }
+///
+/// assert_eq!(word(&mut ParserState::new("abbbb"), &Memo::default()).unwrap(), "abbbb");
+/// ```
 pub fn left_rec<'src, L: LexIt, T: Clone>(
     state: &mut ParserState<'src, L>,
-    memo: &ParserMemo<T>,
+    memo: &Memo<Cursor, Option<T>>,
     mut parser: impl FnMut(&mut ParserState<'src, L>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    memo.parse(
-        state,
-        false,
-        |fork| parser(fork).map_err(Failure::from),
-        |_, err| Err(err),
-    )
-    .map_err(Failure::into_error)
+    memo.recursion
+        .get_or_init(|| Box::new(ParserMemo::default()))
+        .parse(
+            state,
+            false,
+            |fork| parser(fork).map(Some).map_err(Failure::from),
+            |_, err| Err(err),
+        )
+        .map(|value| value.expect("a handwritten parser only produces populated seeds"))
+        .map_err(Failure::into_error)
 }
 
 /// A failure-only memo for repeated rules whose recognition has no opaque effects.
@@ -217,8 +245,8 @@ type MemoResult<T> = Result<Parsed<T>, Failure>;
 /// The typed seed and final-result table of a recursive rule.
 #[doc(hidden)]
 pub struct ParserMemo<T> {
-    seeds: RefCell<FxHashMap<Key, Option<Parsed<T>>>>,
-    finished: RefCell<FxHashMap<FinishedKey, MemoResult<T>>>,
+    group: RecursionGroup,
+    memo: GroupMemo<T>,
 }
 
 #[derive(Clone)]
@@ -246,8 +274,8 @@ fn can_cache<T, L: LexIt, E: Environment>(
 impl<T> Default for ParserMemo<T> {
     fn default() -> Self {
         Self {
-            seeds: RefCell::new(FxHashMap::default()),
-            finished: RefCell::new(FxHashMap::default()),
+            group: RecursionGroup::default(),
+            memo: GroupMemo::default(),
         }
     }
 }
@@ -258,89 +286,11 @@ impl<T: Clone> ParserMemo<T> {
         &self,
         state: &mut ParserState<'src, L, E>,
         recovery_point: bool,
-        mut parser: impl FnMut(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
+        parser: impl FnMut(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
         recover: impl FnOnce(&mut ParserState<'src, L, E>, Failure) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        assert!(
-            !E::TRANSACTIONAL,
-            "memoized rules require a read-only environment"
-        );
-        let key = Key::new(state);
-        let seeds = self.seeds.borrow();
-        if let Some(seed) = key.active_keys(state).find_map(|key| seeds.get(&key)) {
-            return seed
-                .clone()
-                .map(|parsed| parsed.apply(state))
-                .ok_or_else(|| state.error().into());
-        }
-        drop(seeds);
-
-        let finished = key.completed(state);
-        if let Some(result) = self.finished.borrow().get(&finished).cloned() {
-            return result.map(|parsed| parsed.apply(state));
-        }
-
-        let mut initial = state.rule_fork()?;
-        initial.enter_seed_growth();
-        self.seeds.borrow_mut().insert(key, None);
-        let mut best: Option<Parsed<T>> = None;
-
-        let failure = loop {
-            let mut fork = initial.fork();
-            let value = match parser(&mut fork) {
-                Ok(value) => value,
-                Err(failure) => {
-                    let failure = fork.resolve(failure);
-                    if !matches!(failure, Failure::Mismatch(_)) {
-                        best = None;
-                    }
-                    break Some(failure);
-                }
-            };
-            let end = fork.cursor();
-            if best
-                .as_ref()
-                .is_some_and(|seed| end.token_index() <= seed.end.token_index())
-            {
-                break fork.take_effects().farthest.map(Failure::Mismatch);
-            }
-            let parsed = Parsed {
-                value,
-                end,
-                effects: fork.take_effects(),
-            };
-            self.seeds.borrow_mut().insert(key, Some(parsed.clone()));
-            best = Some(parsed);
-        };
-
-        let result = if let Some(mut parsed) = best {
-            if let Some(Failure::Mismatch(error)) = failure {
-                parsed.effects.note(error);
-            }
-            Ok(parsed)
-        } else {
-            let failure = failure.unwrap_or_else(|| state.error().into());
-            let recovered = if state.is_recovering() && failure.can_synchronize() {
-                recover(&mut initial, failure)
-            } else {
-                Err(if recovery_point && failure.can_synchronize() {
-                    failure.with_recovery_point()
-                } else {
-                    failure
-                })
-            };
-            recovered.map(|value| Parsed {
-                value,
-                end: initial.cursor(),
-                effects: initial.take_effects(),
-            })
-        };
-
-        self.seeds.borrow_mut().remove(&key);
-        if can_cache(state, &result) {
-            self.finished.borrow_mut().insert(finished, result.clone());
-        }
-        result.map(|parsed| parsed.apply(state))
+        self.group
+            .parse_single(state, &self.memo, recovery_point, parser, recover)
     }
 }
 

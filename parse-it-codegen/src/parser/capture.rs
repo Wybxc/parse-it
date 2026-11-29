@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{parse::Parser, punctuated::Punctuated, spanned::Spanned, visit::Visit};
@@ -7,26 +9,141 @@ use crate::{hash::HashSet, utils::capture_ident};
 /// The ordered value slots of an expression. Each slot keeps its own Rust type.
 #[derive(Default, Clone)]
 pub(super) struct CaptureShape {
-    slots: Vec<Option<Box<syn::Pat>>>,
+    slots: Vec<CaptureSlot>,
+}
+
+#[derive(Clone)]
+struct CaptureSlot {
+    ty: TypeExpr,
+    origin: Span,
+    binding: Option<Rc<Binding>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BindingId(pub(super) usize);
+
+struct Binding {
+    id: BindingId,
+    pattern: Box<syn::Pat>,
+    names: Vec<syn::Ident>,
+}
+
+/// Capture types before rustc checks concrete Rust expressions.
+#[derive(Clone, PartialEq)]
+pub(super) enum TypeExpr {
+    Character,
+    Lexeme,
+    Rust(Rc<syn::Type>),
+    Rule(syn::Ident),
+    Tuple(Rc<[TypeExpr]>),
+    Optional(Rc<TypeExpr>),
+    Repeated(Rc<TypeExpr>),
+    Spanned(Rc<TypeExpr>),
+    Choice(Rc<[TypeExpr]>),
+    Unknown,
+}
+
+impl TypeExpr {
+    fn resolve(
+        &self,
+        span: Span,
+        runtime: &TokenStream,
+        rule: &mut impl FnMut(&syn::Ident) -> Option<syn::Type>,
+    ) -> Option<syn::Type> {
+        use syn::parse_quote_spanned as ty;
+        Some(match self {
+            Self::Character => ty!(span=> char),
+            Self::Lexeme => ty!(span=> &'src str),
+            Self::Rust(ty) => (**ty).clone(),
+            Self::Rule(name) => rule(name)?,
+            Self::Tuple(slots) => {
+                let slots = slots
+                    .iter()
+                    .map(|slot| slot.resolve(span, runtime, rule))
+                    .collect::<Option<Vec<_>>>()?;
+                ty!(span=> (#(#slots),*))
+            }
+            Self::Optional(value) => {
+                let value = value.resolve(span, runtime, rule)?;
+                ty!(span=> ::std::option::Option<#value>)
+            }
+            Self::Repeated(value) => {
+                let value = value.resolve(span, runtime, rule)?;
+                ty!(span=> ::std::vec::Vec<#value>)
+            }
+            Self::Spanned(value) => {
+                let value = value.resolve(span, runtime, rule)?;
+                ty!(span=> #runtime::Spanned<#value>)
+            }
+            Self::Choice(alternatives) => {
+                let mut alternatives = alternatives.iter();
+                let first = alternatives.next()?.resolve(span, runtime, rule)?;
+                for alternative in alternatives {
+                    if alternative.resolve(span, runtime, rule)? != first {
+                        return None;
+                    }
+                }
+                first
+            }
+            Self::Unknown => return None,
+        })
+    }
 }
 
 impl CaptureShape {
-    pub(super) fn value() -> Self {
-        Self { slots: vec![None] }
-    }
-
-    pub(super) fn bound(pattern: Box<syn::Pat>) -> Self {
+    pub(super) fn value(ty: TypeExpr, origin: Span) -> Self {
         Self {
-            slots: vec![Some(pattern)],
+            slots: vec![CaptureSlot {
+                ty,
+                origin,
+                binding: None,
+            }],
         }
     }
 
-    pub(super) fn from_names(names: &[syn::Ident]) -> Self {
-        let slots = names
-            .iter()
-            .map(|name| Some(Box::new(syn::parse_quote!(#name))))
-            .collect();
-        Self { slots }
+    pub(super) fn bound(&self, pattern: Box<syn::Pat>, id: BindingId) -> Self {
+        let origin = pattern.span();
+        let names = bindings_of(&pattern);
+        Self {
+            slots: vec![CaptureSlot {
+                ty: self.materialized(),
+                origin,
+                binding: Some(Rc::new(Binding { id, pattern, names })),
+            }],
+        }
+    }
+
+    pub(super) fn materialized(&self) -> TypeExpr {
+        match &self.slots[..] {
+            [slot] => slot.ty.clone(),
+            slots => TypeExpr::Tuple(slots.iter().map(|slot| slot.ty.clone()).collect()),
+        }
+    }
+
+    pub(super) fn rust_type(
+        &self,
+        span: Span,
+        runtime: &TokenStream,
+        rule: &mut impl FnMut(&syn::Ident) -> Option<syn::Type>,
+    ) -> Option<syn::Type> {
+        self.materialized().resolve(
+            self.slots.first().map_or(span, |slot| slot.origin),
+            runtime,
+            rule,
+        )
+    }
+
+    pub(super) fn repeated(&self, optional: bool, origin: Span) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        let value = Rc::new(self.materialized());
+        let ty = if optional {
+            TypeExpr::Optional(value)
+        } else {
+            TypeExpr::Repeated(value)
+        };
+        Self::value(ty, origin)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -41,25 +158,45 @@ impl CaptureShape {
         self.slots.extend(other.slots.iter().cloned());
     }
 
-    pub(super) fn anonymous(&self) -> Self {
-        Self {
-            slots: vec![None; self.len()],
+    pub(super) fn choice(branches: &[super::core::Node]) -> Self {
+        let mut shape = branches[0].captures.clone();
+        for (index, slot) in shape.slots.iter_mut().enumerate() {
+            slot.binding = None;
+            let alternatives = branches
+                .iter()
+                .map(|branch| &branch.captures.slots[index].ty);
+            if !alternatives.clone().all(|ty| *ty == slot.ty) {
+                slot.ty = TypeExpr::Choice(alternatives.cloned().collect());
+            }
         }
+        shape
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = syn::Ident> + '_ {
         self.slots
             .iter()
-            .flatten()
-            .flat_map(|pattern| bindings_of(pattern))
+            .filter_map(|slot| slot.binding.as_ref())
+            .flat_map(|binding| binding.names.iter().cloned())
     }
 
-    pub(super) fn needed_by(&self, references: &References) -> bool {
-        self.slots.iter().flatten().any(|pattern| {
-            bindings_of(pattern)
-                .iter()
-                .any(|name| references.contains(name))
-        })
+    pub(super) fn take_bindings(&self, references: &mut References) -> HashSet<BindingId> {
+        let mut needed = HashSet::default();
+        if references.is_empty() {
+            return needed;
+        }
+        for binding in self
+            .slots
+            .iter()
+            .rev()
+            .filter_map(|slot| slot.binding.as_ref())
+        {
+            for name in &binding.names {
+                if references.remove(name) {
+                    needed.insert(binding.id);
+                }
+            }
+        }
+        needed
     }
 
     pub(super) fn bind_sequence(
@@ -72,20 +209,21 @@ impl CaptureShape {
         let mut setup = TokenStream::new();
         let mut values = Vec::new();
         for (slot, temp) in self.slots.iter().zip(storage) {
-            let desired = slot.as_ref().filter(|pattern| {
-                bindings_of(pattern).iter().any(|name| {
-                    scope.later.contains(name)
-                        || (!scope.materialize
-                            && scope.action.is_some_and(|uses| uses.contains(name)))
-                })
+            let desired = slot.binding.as_ref().filter(|binding| {
+                scope.later.contains(&binding.id)
+                    || scope
+                        .boundary
+                        .iter()
+                        .any(|bindings| bindings.contains(&binding.id))
             });
-            let Some(pattern) = desired else {
+            let Some(binding) = desired else {
                 patterns.push(quote!(#temp));
                 if scope.materialize {
                     values.push(quote!(#temp));
                 }
                 continue;
             };
+            let pattern = &binding.pattern;
             if !scope.materialize {
                 patterns.push(quote!(#pattern));
             } else if let Some(name) = reusable_owner(pattern, scope.shadowed) {
@@ -113,46 +251,30 @@ impl CaptureShape {
         references: &References,
         runtime: &TokenStream,
     ) -> TokenStream {
-        if !aggregate {
-            let patterns = self
-                .slots
-                .iter()
-                .map(|slot| match slot {
-                    Some(pattern)
-                        if bindings_of(pattern)
-                            .iter()
-                            .any(|name| references.contains(name)) =>
-                    {
-                        quote!(#pattern)
-                    }
-                    _ => quote!(_),
-                })
-                .collect();
-            let pattern = materialize(patterns);
-            return quote! { let #pattern = #parsed; };
-        }
-
         let whole = capture_ident();
+        let target = if aggregate { &whole } else { parsed };
+        let needed = self.take_bindings(&mut references.clone());
         let bindings = self.slots.iter().enumerate().filter_map(|(i, slot)| {
-            let pattern = slot.as_ref()?;
-            if !bindings_of(pattern)
-                .iter()
-                .any(|name| references.contains(name))
-            {
+            let binding = slot.binding.as_ref()?;
+            if !needed.contains(&binding.id) {
                 return None;
             }
+            let pattern = &binding.pattern;
             let field = if self.len() == 1 {
-                quote!(#whole)
+                quote!(#target)
             } else {
                 let index = syn::Index::from(i);
-                quote!(#whole.#index)
+                quote!(#target.#index)
             };
-            Some(quote_spanned! { pattern.span() =>
-                let #pattern = #runtime::parser::copy_named_capture(&#field);
+            Some(if aggregate {
+                quote_spanned! { pattern.span()=> let #pattern = #runtime::parser::copy_named_capture(&#field); }
+            } else {
+                quote_spanned! { pattern.span()=> let #pattern = #field; }
             })
         });
+        let bind_self = aggregate.then(|| quote!(let #whole = #parsed;));
         quote! {
-            let #whole = #parsed;
+            #bind_self
             #(#bindings)*
         }
     }
@@ -160,8 +282,8 @@ impl CaptureShape {
 
 pub(super) struct SequenceScope<'a> {
     pub(super) materialize: bool,
-    pub(super) later: &'a References,
-    pub(super) action: Option<&'a References>,
+    pub(super) later: &'a HashSet<BindingId>,
+    pub(super) boundary: &'a [&'a HashSet<BindingId>],
     pub(super) shadowed: &'a HashSet<syn::Ident>,
 }
 
@@ -228,6 +350,11 @@ impl References {
 
     pub(super) fn contains_name(&self, name: &str) -> bool {
         self.names.contains(name.strip_prefix("r#").unwrap_or(name))
+    }
+
+    fn remove(&mut self, name: &syn::Ident) -> bool {
+        let name = name.to_string();
+        self.names.remove(name.strip_prefix("r#").unwrap_or(&name))
     }
 
     fn remember(&mut self, name: &str) {

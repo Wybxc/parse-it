@@ -20,7 +20,6 @@ mod keyword {
 
 #[derive(Default)]
 pub(super) struct GrammarItems {
-    pub(super) items: Vec<syn::Item>,
     pub(super) parsers: Vec<Parser>,
     pub(super) externals: Vec<External>,
     pub(super) modules: Vec<RustModule>,
@@ -28,7 +27,6 @@ pub(super) struct GrammarItems {
 
 #[derive(Default)]
 struct Modules {
-    items: Vec<syn::Item>,
     scopes: Vec<Scope>,
     paths: HashMap<Vec<Ident>, usize>,
     modules: Vec<RustModule>,
@@ -40,14 +38,11 @@ struct Scope {
     externals: Vec<External>,
     imports: Vec<Import>,
     uses: Vec<ItemUse>,
-    rust_scope: usize,
-    legacy: bool,
 }
 
 struct Import {
     path: Vec<Ident>,
     local: Ident,
-    native: bool,
 }
 
 #[derive(Clone)]
@@ -73,7 +68,7 @@ pub(super) fn read_fragments(fragments: Fragments, directory: &Path) -> syn::Res
         }],
         ..Modules::default()
     };
-    modules.read_scope(Vec::new(), fragments, directory, 0, false)?;
+    modules.read_scope(Vec::new(), fragments, directory)?;
     modules.resolve()
 }
 
@@ -83,8 +78,6 @@ impl Modules {
         path: Vec<Ident>,
         fragments: Fragments,
         directory: &Path,
-        rust_scope: usize,
-        legacy: bool,
     ) -> syn::Result<()> {
         let id = self.scopes.len();
         if self.paths.insert(path.clone(), id).is_some() {
@@ -100,120 +93,89 @@ impl Modules {
             externals: Vec::new(),
             imports: Vec::new(),
             uses: Vec::new(),
-            rust_scope,
-            legacy,
         });
-        self.items.extend(fragments.dependencies);
+        self.modules[0].items.extend(fragments.dependencies);
         for chunk in fragments.chunks {
             let source = chunk.source;
             let parsed = (|input: syn::parse::ParseStream| {
                 while !input.is_empty() {
                     if input.peek(keyword::grammar) && input.peek2(Ident) {
-                        input.parse::<keyword::grammar>()?;
-                        let name = input.parse()?;
-                        let nested;
-                        syn::braced!(nested in input);
-                        let mut child = path.clone();
-                        child.push(name);
-                        self.read_scope(
-                            child,
-                            Fragments::nested(
+                        return Err(input.error("use `mod name { ... }` for a grammar module"));
+                    }
+                    if input.peek(keyword::import)
+                        && (input.peek2(Ident)
+                            || input.peek2(Token![self])
+                            || input.peek2(Token![super]))
+                    {
+                        return Err(input.error("use `use path::Rule;` to import grammar rules"));
+                    }
+                    let fork = input.fork();
+                    let attrs = fork.call(Attribute::parse_outer)?;
+                    if fork.peek(Token![extern]) && fork.peek2(Ident) {
+                        let mut external = External::parse(input, attrs)?;
+                        external.scope = id;
+                        self.scopes[id].externals.push(external);
+                    } else if module_declaration(&fork) {
+                        let mut attrs = input.call(Attribute::parse_outer)?;
+                        let vis: Visibility = input.parse()?;
+                        let mod_token = input.parse::<Token![mod]>()?;
+                        let name: Ident = input.parse()?;
+                        let (fragment, child_directory) = if input.peek(syn::token::Brace) {
+                            let nested;
+                            syn::braced!(nested in input);
+                            let fragment = Fragments::nested(
                                 nested.parse()?,
                                 source.clone(),
                                 chunk.stack.clone(),
-                            )?,
-                            directory,
-                            rust_scope,
-                            true,
-                        )?;
-                    } else if input.peek(keyword::import)
-                        && (input.peek2(Ident)
-                            || input.peek2(Token![self])
-                            || input.peek2(Token![super])
-                            || input.peek2(syn::token::Brace)
-                            || input.peek2(Token![*]))
-                    {
-                        input.parse::<keyword::import>()?;
-                        let tree: UseTree = input.parse()?;
-                        input.parse::<Token![;]>()?;
-                        import_tree(tree, &mut Vec::new(), &mut self.scopes[id].imports)?;
-                    } else {
-                        let fork = input.fork();
-                        let attrs = fork.call(Attribute::parse_outer)?;
-                        if fork.peek(Token![extern]) && fork.peek2(Ident) {
-                            let mut external = External::parse(input, attrs)?;
-                            external.scope = rust_scope;
-                            self.scopes[id].externals.push(external);
-                        } else if !legacy && module_declaration(&fork) {
-                            let mut attrs = input.call(Attribute::parse_outer)?;
-                            let vis: Visibility = input.parse()?;
-                            let mod_token = input.parse::<Token![mod]>()?;
-                            let name: Ident = input.parse()?;
-                            let (fragment, child_directory) = if input.peek(syn::token::Brace) {
-                                let nested;
-                                syn::braced!(nested in input);
-                                let fragment = Fragments::nested(
-                                    nested.parse()?,
-                                    source.clone(),
-                                    chunk.stack.clone(),
-                                )?;
-                                (fragment, directory.join(name.to_string()))
-                            } else {
-                                let semi = input.parse::<Token![;]>()?;
-                                let Some(module) = Fragments::module(
-                                    directory,
-                                    &name,
-                                    &mut attrs,
-                                    chunk.stack.clone(),
-                                )?
-                                else {
-                                    self.modules[rust_scope].items.push(Item::Mod(syn::ItemMod {
-                                        attrs,
-                                        vis,
-                                        unsafety: None,
-                                        mod_token,
-                                        ident: name,
-                                        content: None,
-                                        semi: Some(semi),
-                                    }));
-                                    continue;
-                                };
-                                module
-                            };
-                            let mut child = path.clone();
-                            child.push(name);
-                            let child_id = self.modules.len();
-                            self.modules.push(RustModule {
-                                path: child.clone(),
-                                vis,
-                                attrs,
-                                items: Vec::new(),
-                            });
-                            self.read_scope(child, fragment, &child_directory, child_id, false)?;
-                        } else if !legacy && {
-                            let probe = fork.fork();
-                            probe.parse::<Visibility>().is_ok() && probe.peek(Token![use])
-                        } {
-                            self.scopes[id].uses.push(input.parse()?);
-                        } else if fork.parse::<Visibility>().is_ok()
-                            && fork.parse::<Ident>().is_ok()
-                            && (fork.peek(Token![->])
-                                || fork.peek(syn::token::Paren)
-                                || fork.peek(syn::token::Brace)
-                                || fork.peek(Token![<]))
-                        {
-                            let mut raw = RawParser::parse(input)?;
-                            raw.parser.origin = source
-                                .as_ref()
-                                .map(|source| source.origin(Some(&raw.parser.name)));
-                            self.scopes[id].rules.push(raw);
-                        } else if !legacy {
-                            self.modules[rust_scope].items.push(input.parse()?);
+                            )?;
+                            (fragment, directory.join(name.to_string()))
                         } else {
-                            return Err(
-                                input.error("place Rust items in the enclosing parser module")
-                            );
-                        }
+                            let semi = input.parse::<Token![;]>()?;
+                            let Some(module) = Fragments::module(
+                                directory,
+                                &name,
+                                &mut attrs,
+                                chunk.stack.clone(),
+                            )?
+                            else {
+                                self.modules[id].items.push(Item::Mod(syn::ItemMod {
+                                    attrs,
+                                    vis,
+                                    unsafety: None,
+                                    mod_token,
+                                    ident: name,
+                                    content: None,
+                                    semi: Some(semi),
+                                }));
+                                continue;
+                            };
+                            module
+                        };
+                        let mut child = path.clone();
+                        child.push(name);
+                        self.modules.push(RustModule {
+                            path: child.clone(),
+                            vis,
+                            attrs,
+                            items: Vec::new(),
+                        });
+                        self.read_scope(child, fragment, &child_directory)?;
+                    } else if use_declaration(&fork) {
+                        self.scopes[id].uses.push(input.parse()?);
+                    } else if fork.parse::<Visibility>().is_ok()
+                        && fork.parse::<Ident>().is_ok()
+                        && (fork.peek(Token![->])
+                            || fork.peek(syn::token::Paren)
+                            || fork.peek(syn::token::Brace)
+                            || fork.peek(Token![<]))
+                    {
+                        let mut raw = RawParser::parse(input)?;
+                        raw.parser.origin = source
+                            .as_ref()
+                            .map(|source| source.origin(Some(&raw.parser.name)));
+                        self.scopes[id].rules.push(raw);
+                    } else {
+                        self.modules[id].items.push(input.parse()?);
                     }
                 }
                 Ok(())
@@ -228,27 +190,13 @@ impl Modules {
     }
 
     fn resolve(mut self) -> syn::Result<GrammarItems> {
-        let scoped =
-            self.scopes.len() > 1 || self.scopes.iter().any(|scope| !scope.imports.is_empty());
-        let declarations = self.declare(scoped)?;
+        let declarations = self.declare()?;
         for id in 0..self.scopes.len() {
-            for mut item in std::mem::take(&mut self.scopes[id].uses) {
-                self.classify_use(id, &declarations, &mut item)?;
+            for item in std::mem::take(&mut self.scopes[id].uses) {
+                self.classify_use(id, &declarations, item)?;
             }
         }
-        let mut items = std::mem::take(&mut self.items);
-        items.append(&mut self.modules[0].items);
-        let root_collision = self.scopes[0].rules.iter().any(|raw| {
-            !matches!(raw.parser.vis, Visibility::Inherited)
-                && items
-                    .iter()
-                    .any(|item| rust_binding(item, &raw.parser.name))
-        });
-        let native = self.modules.len() > 1 || root_collision;
-        let mut result = GrammarItems {
-            items,
-            ..GrammarItems::default()
-        };
+        let mut result = GrammarItems::default();
 
         // Resolve all imports before parsing any rule bodies. A call can therefore
         // refer to a template or parameterized rule declared in another namespace.
@@ -300,30 +248,23 @@ impl Modules {
                     })
                     .collect();
                 let mut rule = raw.finish(&signatures)?;
-                rule.scope = scope.rust_scope;
-                if native && !scope.legacy && !matches!(rule.vis, Visibility::Inherited) {
+                rule.scope = id;
+                if !matches!(rule.vis, Visibility::Inherited) {
                     rule.entry_name = Some(rule.name.clone());
                 }
-                if scoped {
-                    for index in 0..rule.rules.len() {
-                        resolve_production(&mut rule.rules[index].production, names, &parameters)
-                            .map_err(|error| rule.contextualize(error))?;
-                    }
+                for index in 0..rule.rules.len() {
+                    resolve_production(&mut rule.rules[index].production, names, &parameters)
+                        .map_err(|error| rule.contextualize(error))?;
                 }
-                if !scope.path.is_empty() {
-                    let qualified = scope
-                        .path
-                        .iter()
-                        .map(Ident::to_string)
-                        .chain([rule.name.to_string()])
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    rule.display_name = Some(syn::LitStr::new(&qualified, rule.name.span()));
-                    if scope.legacy {
-                        rule.vis = Visibility::Inherited;
-                    }
-                    rule.name = names[&rule.name].internal.clone();
-                }
+                let qualified = scope
+                    .path
+                    .iter()
+                    .map(Ident::to_string)
+                    .chain([rule.name.to_string()])
+                    .collect::<Vec<_>>()
+                    .join("::");
+                rule.display_name = Some(syn::LitStr::new(&qualified, rule.name.span()));
+                rule.name = names[&rule.name].internal.clone();
                 result.parsers.push(rule);
             }
             for mut external in scope.externals {
@@ -331,9 +272,7 @@ impl Modules {
                 result.externals.push(external);
             }
         }
-        if native {
-            result.modules = self.modules;
-        }
+        result.modules = self.modules;
         Ok(result)
     }
 
@@ -341,12 +280,10 @@ impl Modules {
         &mut self,
         id: usize,
         declarations: &[Names],
-        item: &mut ItemUse,
+        mut item: ItemUse,
     ) -> syn::Result<()> {
-        if item.leading_colon.is_some() || self.scopes.len() == 1 {
-            self.modules[self.scopes[id].rust_scope]
-                .items
-                .push(Item::Use(item.clone()));
+        if item.leading_colon.is_some() {
+            self.modules[id].items.push(Item::Use(item));
             return Ok(());
         }
         let tree = split_use(item.tree.clone(), &mut Vec::new(), &mut |path, local| {
@@ -356,26 +293,21 @@ impl Modules {
             let import = Import {
                 path: path.to_vec(),
                 local,
-                native: true,
             };
             let Ok((target, _)) = self.resolve_import(declarations, &self.scopes[id], &import)
             else {
                 return Ok(false);
             };
-            if self.modules[self.scopes[target].rust_scope]
-                .items
-                .iter()
-                .any(|item| {
-                    rust_binding(item, path.last().unwrap())
-                        && self.can_see_rule(
-                            id,
-                            target,
-                            rust_item_visibility(item).unwrap_or(&Visibility::Inherited),
-                        )
-                })
-            {
+            if self.modules[target].items.iter().any(|item| {
+                rust_binding(item, path.last().unwrap())
+                    && self.can_see_rule(
+                        id,
+                        target,
+                        rust_item_visibility(item).unwrap_or(&Visibility::Inherited),
+                    )
+            }) {
                 return Err(syn::Error::new(import.local.span(),
-                    "ambiguous use of a Rust name and a grammar rule; use an explicit grammar import or a Rust-qualified path"));
+                    "ambiguous use of a Rust name and a grammar rule; give the Rust item or grammar rule a distinct name"));
             }
             if !matches!(item.vis, Visibility::Inherited) || !item.attrs.is_empty() {
                 return Err(syn::Error::new(
@@ -388,21 +320,12 @@ impl Modules {
         })?;
         if let Some(tree) = tree {
             item.tree = tree;
-            self.modules[self.scopes[id].rust_scope]
-                .items
-                .push(Item::Use(item.clone()));
+            self.modules[id].items.push(Item::Use(item));
         }
         Ok(())
     }
 
-    fn declare(&self, scoped: bool) -> syn::Result<Vec<Names>> {
-        let mut reserved = HashSet::default();
-        for raw in &self.scopes[0].rules {
-            reserved.insert(raw.parser.name.clone());
-        }
-        for external in &self.scopes[0].externals {
-            reserved.insert(external.name.clone());
-        }
+    fn declare(&self) -> syn::Result<Vec<Names>> {
         let mut next = 0_usize;
         self.scopes
             .iter()
@@ -417,21 +340,12 @@ impl Modules {
                     .iter()
                     .map(|rule| (&rule.name, Visibility::Inherited, None));
                 for (name, visibility, call) in rules.chain(externals) {
-                    let internal = if scope.path.is_empty() {
-                        name.clone()
-                    } else {
-                        loop {
-                            let candidate = format_ident!(
-                                "__ParseItGrammar{}",
-                                next,
-                                span = name.span().resolved_at(Span::mixed_site())
-                            );
-                            next += 1;
-                            if reserved.insert(candidate.clone()) {
-                                break candidate;
-                            }
-                        }
-                    };
+                    let internal = format_ident!(
+                        "__ParseItGrammar{}",
+                        next,
+                        span = name.span().resolved_at(Span::mixed_site())
+                    );
+                    next += 1;
                     if names
                         .insert(
                             name.clone(),
@@ -442,7 +356,6 @@ impl Modules {
                             },
                         )
                         .is_some()
-                        && scoped
                     {
                         return Err(syn::Error::new(
                             name.span(),
@@ -458,15 +371,12 @@ impl Modules {
     fn can_see_rule(&self, caller: usize, target: usize, visibility: &Visibility) -> bool {
         let origin = &self.scopes[caller].path;
         let target = &self.scopes[target];
-        if target.legacy {
-            return !matches!(visibility, Visibility::Inherited);
-        }
         visible_from(visibility, &target.path, origin)
     }
 
     fn can_see_module(&self, caller: usize, target: usize) -> bool {
         let caller = &self.scopes[caller].path;
-        let path = &self.modules[self.scopes[target].rust_scope].path;
+        let path = &self.modules[target].path;
         self.modules
             .iter()
             .filter(|module| !module.path.is_empty() && path.starts_with(&module.path))
@@ -481,16 +391,11 @@ impl Modules {
     ) -> syn::Result<(usize, &'a Declaration)> {
         let (rule, prefix) = import.path.split_last().expect("imports name a rule");
         let mut relative = prefix;
-        let mut path = if import.native {
-            scope.path.clone()
-        } else {
-            Vec::new()
-        };
+        let mut path = scope.path.clone();
         if prefix
             .first()
             .is_some_and(|name| name == "self" || name == "super")
         {
-            path = scope.path.clone();
             if prefix[0] == "self" {
                 relative = &prefix[1..];
             } else {
@@ -537,6 +442,11 @@ fn module_declaration(input: syn::parse::ParseStream) -> bool {
         && fork.parse::<Token![mod]>().is_ok()
         && fork.parse::<Ident>().is_ok()
         && (fork.peek(syn::token::Brace) || fork.peek(Token![;]))
+}
+
+fn use_declaration(input: syn::parse::ParseStream) -> bool {
+    let fork = input.fork();
+    fork.parse::<Visibility>().is_ok() && fork.peek(Token![use])
 }
 
 fn split_use(
@@ -650,50 +560,6 @@ fn rust_binding(item: &Item, name: &Ident) -> bool {
     }
 }
 
-fn import_tree(
-    tree: UseTree,
-    prefix: &mut Vec<Ident>,
-    imports: &mut Vec<Import>,
-) -> syn::Result<()> {
-    match tree {
-        UseTree::Path(path) => {
-            prefix.push(path.ident);
-            import_tree(*path.tree, prefix, imports)?;
-            prefix.pop();
-        }
-        UseTree::Name(name) => {
-            let mut path = prefix.clone();
-            path.push(name.ident.clone());
-            imports.push(Import {
-                path,
-                local: name.ident,
-                native: false,
-            });
-        }
-        UseTree::Rename(rename) => {
-            let mut path = prefix.clone();
-            path.push(rename.ident);
-            imports.push(Import {
-                path,
-                local: rename.rename,
-                native: false,
-            });
-        }
-        UseTree::Group(group) => {
-            for child in group.items {
-                import_tree(child, prefix, imports)?;
-            }
-        }
-        UseTree::Glob(glob) => {
-            return Err(syn::Error::new(
-                glob.star_token.span,
-                "name the grammar rules to import",
-            ))
-        }
-    }
-    Ok(())
-}
-
 fn resolve_production(
     production: &mut Production,
     names: &Names,
@@ -714,7 +580,7 @@ fn resolve_atom(atom: &mut Atom, names: &Names, parameters: &HashSet<Ident>) -> 
         let declaration = names.get(name).ok_or_else(|| {
             syn::Error::new(
                 name.span(),
-                format!("Parser `{name}` is not declared or imported in this grammar module"),
+                format!("Parser `{name}` not found in this grammar module"),
             )
         })?;
         *name = declaration.internal.clone();
@@ -737,8 +603,8 @@ fn resolve_atom(atom: &mut Atom, names: &Names, parameters: &HashSet<Ident>) -> 
                 resolve_production(branch, names, parameters)?;
             }
         }
-        Atom::Library(_, args, _) => {
-            for body in args {
+        Atom::List { args, .. } => {
+            for body in args.iter_mut() {
                 resolve_production(body, names, parameters)?;
             }
         }
@@ -768,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn native_imports_diagnose_private_rules_and_ambiguous_exports() {
+    fn imports_diagnose_private_rules_and_ambiguous_exports() {
         let private = read(quote! {
             mod child { Hidden { @'a' => self, } }
             use child::Hidden;
@@ -790,18 +656,39 @@ mod tests {
     }
 
     #[test]
+    fn development_only_spellings_report_their_current_replacements() {
+        let cases = [
+            (quote! { grammar child {} }, "use `mod name { ... }`"),
+            (quote! { import child::Item; }, "use `use path::Rule;`"),
+            (
+                quote! { Take<Item> -> Output<Item> { Item => self, } },
+                "use Item::Output",
+            ),
+        ];
+        for (source, replacement) in cases {
+            let error = read(source).err().expect("old spellings are rejected");
+            assert!(error.to_string().contains(replacement), "{error}");
+        }
+        assert!(read(quote! {
+            struct Output<T>(T);
+            Rule -> Output<char> { @'a' => Output(self), }
+        })
+        .is_ok());
+    }
+
+    #[test]
     fn namespace_errors_point_to_the_import_or_missing_name() {
         let cases = [
             (
-                quote! { grammar child { Private -> () { 'a' => (), } } import child::Private; },
+                quote! { mod child { Private -> () { 'a' => (), } } use child::Private; },
                 "requires a public rule",
             ),
             (
-                quote! { grammar child { pub Public -> () { Missing => (), } } Missing -> () { 'a' => (), } },
-                "is not declared or imported",
+                quote! { mod child { pub Public -> () { Missing => (), } } Missing -> () { 'a' => (), } },
+                "not found in this grammar module",
             ),
             (
-                quote! { grammar child { pub Public -> () { 'a' => (), } } import child::Public; import child::Public; },
+                quote! { mod child { pub Public -> () { 'a' => (), } } use child::Public; use child::Public; },
                 "duplicate grammar binding",
             ),
         ];

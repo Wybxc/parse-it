@@ -2,10 +2,7 @@
 
 use crate::hash::HashMap;
 
-use super::{
-    core::{Bounds, Construction, Grammar, Kind, Node, RuleId, Terminal},
-    frontend::literal_bound,
-};
+use super::core::{literal_bound, Bounds, Construction, Grammar, Kind, Node, RuleId, Terminal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
@@ -66,7 +63,7 @@ impl<'a> Interpreter<'a> {
         let id = grammar
             .rules
             .iter()
-            .find(|rule| rule.name == name)
+            .find(|rule| rule.display_name.value() == name)
             .unwrap()
             .id;
         let mut interpreter = Self {
@@ -98,7 +95,8 @@ impl<'a> Interpreter<'a> {
         }
 
         assert!(
-            rule.recursion_group.is_none(),
+            rule.recursion_group
+                .is_none_or(|(group, _)| self.grammar.recursion_groups[group].len() == 1),
             "use a direct recursive model entry"
         );
         if rule.left_recursive {
@@ -270,6 +268,10 @@ impl<'a> Interpreter<'a> {
                 }))
             }
             Kind::Bind(body) => Ok(vec![aggregate(self.eval(body, position)?)]),
+            Kind::Erase(body) => {
+                self.eval(body, position)?;
+                Ok(Vec::new())
+            }
             Kind::Construct(action) => {
                 let values = self.eval(&action.body, position)?;
                 Ok(vec![execute(action, values)?])
@@ -562,7 +564,7 @@ mod tests {
             grammar
                 .rules
                 .iter()
-                .find(|rule| rule.name == name)
+                .find(|rule| rule.display_name.value() == name)
                 .unwrap()
                 .memo
         };

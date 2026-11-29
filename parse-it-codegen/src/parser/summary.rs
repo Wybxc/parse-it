@@ -2,14 +2,17 @@
 
 use std::collections::VecDeque;
 
+use proc_macro2::Span;
 use syn::visit::Visit;
 
 use crate::syntax::External;
 
 use super::{
     capture::References,
-    core::{Bounds, EnvironmentSpec, Kind, Node, RuleId, Terminal},
-    frontend::literal_bound,
+    core::{
+        literal_bound, sequence_demands, Bounds, Construction, EnvironmentSpec, Kind, Node, RuleId,
+        Terminal,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +98,8 @@ impl EffectSet {
 struct Possibilities {
     productive: bool,
     nullable: bool,
+    // An upper bound on successful consumption, independent of nullability.
+    progress: bool,
     effects: Effects,
 }
 
@@ -102,10 +107,12 @@ impl Possibilities {
     const EMPTY: Self = Self {
         productive: true,
         nullable: true,
+        progress: false,
         effects: Effects::NONE,
     };
     const TOKEN: Self = Self {
         nullable: false,
+        progress: true,
         ..Self::EMPTY
     };
 
@@ -113,6 +120,7 @@ impl Possibilities {
         Self {
             productive: self.productive && other.productive,
             nullable: self.nullable && other.nullable,
+            progress: self.progress || other.progress,
             effects: self.effects.union(other.effects),
         }
     }
@@ -121,6 +129,7 @@ impl Possibilities {
         Self {
             productive: self.productive || other.productive,
             nullable: self.nullable || other.nullable,
+            progress: self.progress || other.progress,
             effects: self.effects.union(other.effects),
         }
     }
@@ -131,6 +140,12 @@ enum AtEnd {
     Matches,
     Mismatch,
     Unknown,
+}
+
+pub(super) struct LeftCall {
+    pub(super) target: RuleId,
+    pub(super) span: Span,
+    pub(super) in_lookahead: bool,
 }
 
 pub(super) struct Analysis<'a> {
@@ -221,31 +236,142 @@ impl<'a> Analysis<'a> {
         self.call_counts[id.0]
     }
 
+    pub(super) fn rules(&self) -> &'a [Node] {
+        self.rules
+    }
+
+    pub(super) fn left_calls(&self, node: &Node) -> Vec<LeftCall> {
+        let mut calls = Vec::new();
+        self.collect_left_calls(node, false, &mut calls);
+        calls
+    }
+
+    fn collect_left_calls(&self, node: &Node, in_lookahead: bool, calls: &mut Vec<LeftCall>) {
+        match &node.kind {
+            Kind::Call(target, _) => calls.push(LeftCall {
+                target: *target,
+                span: node.span,
+                in_lookahead,
+            }),
+            Kind::Sequence(parts) => {
+                for part in parts {
+                    self.collect_left_calls(part, in_lookahead, calls);
+                    let nullable = match part.kind {
+                        Kind::Call(id, _) => self.nullable(id) != Approximation::Impossible,
+                        _ => self.possibilities(part).nullable,
+                    };
+                    if !nullable {
+                        break;
+                    }
+                }
+            }
+            Kind::Choice { branches, .. } => {
+                for (index, branch) in branches.iter().enumerate() {
+                    if !self.shadowed(&branches[..index], branch) {
+                        self.collect_left_calls(branch, in_lookahead, calls);
+                    }
+                }
+            }
+            Kind::Repeat { body, bounds } if bounds.maximum() != Some(0) => {
+                self.collect_left_calls(body, in_lookahead, calls);
+            }
+            Kind::Erase(body)
+            | Kind::Bind(body)
+            | Kind::WithSpan { body, .. }
+            | Kind::List { item: body, .. } => {
+                self.collect_left_calls(body, in_lookahead, calls);
+            }
+            Kind::Lookahead { body, .. } => self.collect_left_calls(body, true, calls),
+            Kind::Construct(action) => self.collect_left_calls(&action.body, in_lookahead, calls),
+            _ => {}
+        }
+    }
+
+    pub(super) fn shadowed(&self, previous: &[Node], branch: &Node) -> bool {
+        previous.iter().any(|earlier| {
+            let operand = match &earlier.kind {
+                Kind::Construct(action) if action.predicate.is_some() || action.fallible => {
+                    return false
+                }
+                Kind::Construct(action) => &action.body,
+                _ => earlier,
+            };
+            if !failure_modes(operand).mismatch {
+                return true;
+            }
+            let later = match &branch.kind {
+                Kind::Construct(action) => &action.body,
+                _ => branch,
+            };
+            if self.possibilities(operand).effects.emit.0 != 0 {
+                return false;
+            }
+            let (Kind::Sequence(before), Kind::Sequence(after)) = (&operand.kind, &later.kind)
+            else {
+                return false;
+            };
+            before.len() <= after.len() && before.iter().zip(after).all(|(a, b)| same_match(a, b))
+        })
+    }
+
     pub(super) fn check_repetitions(&self) -> Result<(), (RuleId, syn::Error)> {
         for (index, rule) in self.rules.iter().enumerate() {
             let mut invalid = None;
             rule.walk(&mut |node| {
+                if invalid.is_some() {
+                    return;
+                }
                 let operand = match &node.kind {
                     Kind::Repeat {
                         body,
                         bounds: Bounds::Unbounded(_),
-                    } => body,
+                    } => {
+                        let message = if !failure_modes(body).mismatch {
+                            Some("a repeated expression must be able to fail")
+                        } else if !self.possibilities(body).progress {
+                            Some("a repeated expression must be able to consume input")
+                        } else { None };
+                        if let Some(message) = message {
+                            invalid = Some((body.span, message));
+                            return;
+                        }
+                        body
+                    }
                     Kind::List { item, .. } => item,
                     _ => return,
                 };
-                if invalid.is_none()
-                    && at_end(operand, &mut |id| self.eof[id.0].unwrap()) == AtEnd::Matches
+                if at_end(operand, &mut |id| self.eof[id.0].unwrap()) == AtEnd::Matches
                 {
-                    invalid = Some(operand.span);
+                    invalid = Some((operand.span,
+                        "an unbounded repetition operand can succeed without consuming tokens at end of input"));
                 }
             });
-            if let Some(span) = invalid {
-                let error = syn::Error::new(span,
-                    "an unbounded repetition operand can succeed without consuming tokens at end of input");
+            if let Some((span, message)) = invalid {
+                let error = syn::Error::new(span, message);
                 return Err((RuleId(index), error));
             }
         }
         Ok(())
+    }
+
+    fn sequence_possibilities(
+        &self,
+        parts: &[Node],
+        action: Option<&Construction>,
+    ) -> Possibilities {
+        let mut demands = None;
+        let mut result = Possibilities::EMPTY;
+        for (index, part) in parts.iter().enumerate() {
+            let mut facts = self.possibilities(part);
+            if !part.captures.is_empty() && facts.effects.emit != facts.effects.check {
+                let demands = demands.get_or_insert_with(|| sequence_demands(parts, action));
+                if demands[index].recognition {
+                    facts.effects.check = facts.effects.check.union(facts.effects.emit);
+                }
+            }
+            result = result.sequence(facts);
+        }
+        result
     }
 
     fn possibilities(&self, node: &Node) -> Possibilities {
@@ -281,9 +407,7 @@ impl<'a> Analysis<'a> {
                 }
                 facts
             }
-            Kind::Sequence(parts) => parts.iter().fold(Possibilities::EMPTY, |facts, part| {
-                facts.sequence(self.possibilities(part))
-            }),
+            Kind::Sequence(parts) => self.sequence_possibilities(parts, None),
             Kind::Choice { branches, .. } => branches
                 .iter()
                 .fold(Possibilities::default(), |facts, part| {
@@ -294,6 +418,7 @@ impl<'a> Analysis<'a> {
                 match bounds {
                     Bounds::Optional | Bounds::Unbounded(0) => Possibilities {
                         effects: body.effects,
+                        progress: body.progress,
                         ..Possibilities::EMPTY
                     },
                     Bounds::Unbounded(_) => Possibilities {
@@ -320,6 +445,7 @@ impl<'a> Analysis<'a> {
                         if literal.unwrap_or(0) == 0 {
                             Possibilities {
                                 effects,
+                                progress: body.progress && bounds.maximum() != Some(0),
                                 ..Possibilities::EMPTY
                             }
                         } else {
@@ -338,6 +464,7 @@ impl<'a> Analysis<'a> {
                 Possibilities {
                     productive: !required || item.productive,
                     nullable: !required,
+                    progress: item.progress,
                     effects: item.effects.union(self.possibilities(separator).effects),
                 }
             }
@@ -347,12 +474,18 @@ impl<'a> Analysis<'a> {
                 Possibilities {
                     productive,
                     nullable: productive,
+                    progress: false,
                     effects: body.effects,
                 }
             }
-            Kind::WithSpan { body, .. } | Kind::Bind(body) => self.possibilities(body),
+            Kind::WithSpan { body, .. } | Kind::Erase(body) | Kind::Bind(body) => {
+                self.possibilities(body)
+            }
             Kind::Construct(action) => {
-                let mut body = self.possibilities(&action.body);
+                let Kind::Sequence(parts) = &action.body.kind else {
+                    unreachable!("an action is attached to a production sequence");
+                };
+                let mut body = self.sequence_possibilities(parts, Some(action));
                 let mut construction = EffectSet::expression(&action.action, self.environment);
                 if action.fallible {
                     construction = construction.union(EffectSet::USER_FAILURE);
@@ -386,6 +519,173 @@ impl<'a> Analysis<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Failures {
+    mismatch: bool,
+    committed: bool,
+    fatal: bool,
+    cuts: bool,
+}
+
+impl Failures {
+    fn union(self, other: Self) -> Self {
+        Self {
+            mismatch: self.mismatch || other.mismatch,
+            committed: self.committed || other.committed,
+            fatal: self.fatal || other.fatal,
+            cuts: self.cuts || other.cuts,
+        }
+    }
+}
+
+// Upper bounds on failure before any enclosing choice handles it. For a call
+// the seed, user effects and resource state may be opaque. No proof of
+// fallthrough or guaranteed success relies on inspecting an inactive seed.
+fn failure_modes(node: &Node) -> Failures {
+    match &node.kind {
+        Kind::Empty => Failures::default(),
+        Kind::Cut => Failures {
+            cuts: true,
+            ..Failures::default()
+        },
+        Kind::Terminal(_) | Kind::End | Kind::Expect { .. } => Failures {
+            mismatch: true,
+            fatal: true,
+            ..Failures::default()
+        },
+        Kind::Call(..) | Kind::External(_) => Failures {
+            mismatch: true,
+            fatal: true,
+            committed: true,
+            ..Failures::default()
+        },
+        Kind::Sequence(parts) => {
+            let mut failures = parts
+                .iter()
+                .map(failure_modes)
+                .fold(Failures::default(), Failures::union);
+            failures.committed |= failures.mismatch && failures.cuts;
+            failures
+        }
+        Kind::Choice { branches, .. } => branches.iter().map(failure_modes).fold(
+            Failures {
+                mismatch: true,
+                ..Failures::default()
+            },
+            |before, after| Failures {
+                mismatch: before.mismatch && after.mismatch,
+                cuts: false,
+                ..before.union(after)
+            },
+        ),
+        Kind::Repeat { body, bounds } => {
+            let body = failure_modes(body);
+            Failures {
+                mismatch: bounds.minimum() != Some(0) && body.mismatch,
+                fatal: true,
+                ..body
+            }
+        }
+        Kind::Lookahead { body, positive } => Failures {
+            mismatch: true,
+            fatal: !*positive || failure_modes(body).fatal,
+            ..Failures::default()
+        },
+        Kind::List {
+            item,
+            separator,
+            required,
+            ..
+        } => {
+            let item = failure_modes(item);
+            let separator = failure_modes(separator);
+            Failures {
+                mismatch: *required && item.mismatch,
+                fatal: true,
+                ..item.union(separator)
+            }
+        }
+        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => failure_modes(body),
+        Kind::Construct(action) => {
+            let body = failure_modes(&action.body);
+            Failures {
+                mismatch: body.mismatch || action.predicate.is_some(),
+                committed: body.committed || (body.cuts && action.predicate.is_some()),
+                fatal: body.fatal || action.fallible,
+                ..body
+            }
+        }
+    }
+}
+
+fn same_match(left: &Node, right: &Node) -> bool {
+    fn all_match(a: &[Node], b: &[Node]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_match(a, b))
+    }
+
+    match (&left.kind, &right.kind) {
+        (Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. }, _) => {
+            same_match(body, right)
+        }
+        (_, Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. }) => {
+            same_match(left, body)
+        }
+        (Kind::Empty, Kind::Empty) | (Kind::End, Kind::End) => true,
+        (Kind::Terminal(Terminal::Character(a)), Kind::Terminal(Terminal::Character(b))) => {
+            a.value() == b.value()
+        }
+        (Kind::Terminal(Terminal::Literal(a)), Kind::Terminal(Terminal::Literal(b))) => {
+            a.value() == b.value()
+        }
+        (Kind::Terminal(Terminal::Character(ch)), Kind::Terminal(Terminal::Literal(text)))
+        | (Kind::Terminal(Terminal::Literal(text)), Kind::Terminal(Terminal::Character(ch))) => {
+            let text = text.value();
+            text.len() == ch.value().len_utf8() && text.starts_with(ch.value())
+        }
+        (Kind::Terminal(Terminal::Pattern(a, _)), Kind::Terminal(Terminal::Pattern(b, _))) => {
+            a == b
+        }
+        (Kind::Call(a, a_args), Kind::Call(b, b_args)) => a == b && a_args == b_args,
+        (Kind::Sequence(a), Kind::Sequence(b))
+        | (Kind::Choice { branches: a, .. }, Kind::Choice { branches: b, .. }) => all_match(a, b),
+        (
+            Kind::Repeat {
+                body: a,
+                bounds: a_bound,
+            },
+            Kind::Repeat {
+                body: b,
+                bounds: b_bound,
+            },
+        ) => a_bound == b_bound && same_match(a, b),
+        (
+            Kind::Lookahead {
+                body: a,
+                positive: a_kind,
+            },
+            Kind::Lookahead {
+                body: b,
+                positive: b_kind,
+            },
+        ) => a_kind == b_kind && same_match(a, b),
+        (
+            Kind::List {
+                item: a,
+                separator: a_sep,
+                required: ar,
+                trailing: at,
+            },
+            Kind::List {
+                item: b,
+                separator: b_sep,
+                required: br,
+                trailing: bt,
+            },
+        ) => ar == br && at == bt && same_match(a, b) && same_match(a_sep, b_sep),
+        _ => false,
+    }
+}
+
 fn trivial(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Lit(_) => true,
@@ -414,7 +714,7 @@ fn at_end(node: &Node, callee: &mut impl FnMut(RuleId) -> AtEnd) -> AtEnd {
             .map(|part| at_end(part, callee))
             .find(|result| *result != Mismatch)
             .unwrap_or(Mismatch),
-        Kind::Bind(body) | Kind::WithSpan { body, .. } => at_end(body, callee),
+        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => at_end(body, callee),
         Kind::Lookahead { body, positive } => match (at_end(body, callee), positive) {
             (Matches, false) => Mismatch,
             (Mismatch, false) => Matches,
@@ -474,7 +774,7 @@ fn literal_head(node: &Node) -> Option<&Terminal> {
     match &node.kind {
         Kind::Terminal(term @ (Terminal::Character(_) | Terminal::Literal(_))) => Some(term),
         Kind::Sequence(parts) => literal_head(parts.first()?),
-        Kind::Bind(body) | Kind::WithSpan { body, .. } => literal_head(body),
+        Kind::Erase(body) | Kind::Bind(body) | Kind::WithSpan { body, .. } => literal_head(body),
         Kind::Construct(action) => literal_head(&action.body),
         _ => None,
     }

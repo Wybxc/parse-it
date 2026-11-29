@@ -2,35 +2,9 @@
 
 use std::collections::VecDeque;
 
-use super::{
-    capture::References,
-    core::{sequence_reads, Construction, EnvironmentSpec, Kind, Node, Rule, RuleId, Terminal},
+use super::core::{
+    sequence_demands, Construction, EnvironmentSpec, Kind, Node, Rule, RuleId, Terminal,
 };
-
-pub(super) struct CaptureDemand {
-    pub(super) reads: References,
-    pub(super) recognition: bool,
-    pub(super) output: bool,
-}
-
-pub(super) fn demands(parts: &[Node], action: Option<&Construction>) -> Vec<CaptureDemand> {
-    let predicate_reads = action
-        .and_then(|action| action.predicate.as_ref())
-        .map(|predicate| predicate.used_names.clone())
-        .unwrap_or_default();
-    parts
-        .iter()
-        .zip(sequence_reads(parts, predicate_reads))
-        .map(|(part, reads)| CaptureDemand {
-            recognition: part.captures.needed_by(&reads),
-            output: !part.captures.is_empty()
-                && action.is_none_or(|action| {
-                    action.uses_aggregate || part.captures.needed_by(&action.used_names)
-                }),
-            reads,
-        })
-        .collect()
-}
 
 pub(super) fn select(rules: &mut [Rule], environment: EnvironmentSpec) {
     let mut dependents = vec![Vec::new(); rules.len()];
@@ -111,19 +85,9 @@ fn supports_sequence(
     environment: EnvironmentSpec,
     calls: &mut Vec<RuleId>,
 ) -> bool {
-    // The eager emitter already handles shadowing while executing a sequence.
-    // A deferred action binds all its retained names at a single boundary.
-    let mut names = crate::hash::HashSet::default();
-    if parts
-        .iter()
-        .flat_map(|part| part.captures.names())
-        .any(|name| !names.insert(name))
-    {
-        return false;
-    }
     parts
         .iter()
-        .zip(demands(parts, action))
+        .zip(sequence_demands(parts, action))
         .all(|(part, demand)| {
             !demand.output || (!demand.recognition && supports(part, rule, environment, calls))
         })

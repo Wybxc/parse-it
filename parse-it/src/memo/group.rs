@@ -6,7 +6,7 @@ use crate::{effects::Environment, Failure, LexIt, ParserState};
 
 use super::{can_cache, FinishedKey, Key, MemoResult, Parsed};
 
-/// Growth shared by the mutually left-recursive rules of one component.
+/// Seed growth for a left-recursive component, including a single recursive rule.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct RecursionGroup {
@@ -29,7 +29,11 @@ pub struct Growth<'a> {
 
 impl Growth<'_> {
     pub fn needs(&self, member: usize) -> bool {
-        self.group.active.borrow()[&self.key].demanded[member]
+        self.group.active.borrow()[&self.key]
+            .demanded
+            .get(member)
+            .copied()
+            .unwrap_or(true)
     }
 
     fn count(&self) -> usize {
@@ -51,8 +55,57 @@ impl RecursionGroup {
         member: usize,
         members: usize,
         memo: &GroupMemo<T>,
+        grow: impl FnMut(&mut ParserState<'src, L, E>, &Growth<'_>) -> bool,
+        cleanup: impl FnOnce(&Growth<'_>),
+    ) -> Result<T, Failure> {
+        self.run(state, (member, members, memo), grow, cleanup, |_, error| {
+            Err(error)
+        })
+    }
+
+    pub fn parse_single<'src, L: LexIt, E: Environment, T: Clone>(
+        &self,
+        state: &mut ParserState<'src, L, E>,
+        memo: &GroupMemo<T>,
+        recovery_point: bool,
+        mut parser: impl FnMut(&mut ParserState<'src, L, E>) -> Result<T, Failure>,
+        recover: impl FnOnce(&mut ParserState<'src, L, E>, Failure) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.run(
+            state,
+            (0, 1, memo),
+            |state, growth| memo.grow(state, growth, &mut parser),
+            |_| {},
+            |state, failure| {
+                if !failure.can_synchronize() {
+                    return Err(failure);
+                }
+                if !state.is_recovering() {
+                    return Err(if recovery_point {
+                        failure.with_recovery_point()
+                    } else {
+                        failure
+                    });
+                }
+                // Keep recovery at the same rule depth as a growth candidate.
+                let mut fork = state.rule_fork()?;
+                fork.enter_seed_growth();
+                recover(&mut fork, failure).map(|value| Parsed {
+                    value,
+                    end: fork.cursor(),
+                    effects: fork.take_effects(),
+                })
+            },
+        )
+    }
+
+    fn run<'src, L: LexIt, E: Environment, T: Clone>(
+        &self,
+        state: &mut ParserState<'src, L, E>,
+        (member, members, memo): (usize, usize, &GroupMemo<T>),
         mut grow: impl FnMut(&mut ParserState<'src, L, E>, &Growth<'_>) -> bool,
         cleanup: impl FnOnce(&Growth<'_>),
+        on_failure: impl FnOnce(&mut ParserState<'src, L, E>, Failure) -> MemoResult<T>,
     ) -> Result<T, Failure> {
         assert!(
             !E::TRANSACTIONAL,
@@ -62,9 +115,11 @@ impl RecursionGroup {
         let mut active = self.active.borrow_mut();
         if let Some(active_key) = key.active_keys(state).find(|key| active.contains_key(key)) {
             let active = active.get_mut(&active_key).unwrap();
-            if !active.demanded[member] {
-                active.demanded[member] = true;
-                active.count += 1;
+            if let Some(demanded) = active.demanded.get_mut(member) {
+                if !*demanded {
+                    *demanded = true;
+                    active.count += 1;
+                }
             }
             let id = active.id;
             return memo.replay(state, id);
@@ -78,8 +133,14 @@ impl RecursionGroup {
 
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        let mut demanded = vec![false; members];
-        demanded[member] = true;
+        // The singleton has no demand tracking other than its entry rule.
+        let demanded = if members == 1 {
+            Vec::new()
+        } else {
+            let mut demanded = vec![false; members];
+            demanded[member] = true;
+            demanded
+        };
         self.active.borrow_mut().insert(
             key,
             Active {
@@ -94,8 +155,8 @@ impl RecursionGroup {
             id,
         };
         while !memo.is_sealed(id) {
-            let count = growth.count();
-            if !grow(state, &growth) && growth.count() == count {
+            let count = if members == 1 { 1 } else { growth.count() };
+            if !grow(state, &growth) && (members == 1 || growth.count() == count) {
                 break;
             }
         }
@@ -104,6 +165,7 @@ impl RecursionGroup {
             .borrow_mut()
             .remove(&id)
             .unwrap_or_else(|| Err(state.error().into()));
+        let result = result.or_else(|failure| on_failure(state, failure));
         cleanup(&growth);
         self.active.borrow_mut().remove(&key);
         if can_cache(state, &result) {

@@ -7,12 +7,11 @@ use syn::{visit_mut::VisitMut, Ident};
 use crate::syntax::{Recovery, RepairStrategy};
 
 use super::{
-    capture::{generated, materialize, References, SequenceScope},
+    capture::{generated, materialize, SequenceScope},
     core::{
-        sequence_reads, Bounds, Construction, EnvironmentSpec, Grammar, Kind, Node, Rule, RuleId,
-        Terminal,
+        sequence_demands, Bounds, Construction, EnvironmentSpec, ExternalId, Grammar, Kind, Node,
+        Rule, RuleId, Terminal,
     },
-    derivation::demands,
     summary::disjoint_literal_heads,
 };
 
@@ -20,7 +19,6 @@ struct Context {
     crate_name: TokenStream,
     debug: bool,
     optimize: bool,
-    native: bool,
     lexer: Ident,
     memo_type: Ident,
     memos: Ident,
@@ -28,14 +26,29 @@ struct Context {
     environment: EnvironmentSpec,
     recursion_groups: Vec<Vec<RuleId>>,
     deferred: Vec<bool>,
+    scope_depths: Vec<usize>,
 }
 
 impl Context {
-    fn internal_visibility(&self) -> TokenStream {
-        if self.native {
-            quote!(pub(crate))
+    fn external_path(&self, id: ExternalId, scope: usize) -> TokenStream {
+        let external = &self.externals[id.0];
+        let function = &external.function;
+        let first = &function.segments[0];
+        if scope == external.scope || function.leading_colon.is_some() || first.ident == "crate" {
+            return quote!(#function);
+        }
+        let depth = self.scope_depths[scope] - self.scope_depths[external.scope];
+        let up = (0..depth).map(|_| quote!(super::));
+        if first.ident == "super" {
+            return quote!(#(#up)* #function);
+        }
+        let tail = function.segments.iter().skip(1);
+        if first.ident == "self" {
+            quote!(#(#up)* #(#tail)::* )
         } else {
-            TokenStream::new()
+            let prefix = external_prefix(id);
+            let arguments = &first.arguments;
+            quote!(#(#up)* #prefix #arguments #( :: #tail )*)
         }
     }
 
@@ -100,21 +113,11 @@ fn effect_binding(enabled: bool, name: &str) -> TokenStream {
 
 impl Grammar {
     pub fn expand(self) -> Result<TokenStream, TokenStream> {
-        let native = !self.modules.is_empty();
         let runtime_source = self.crate_name;
         let alias = runtime_alias();
         let context = Context {
-            crate_name: if native {
-                quote!(#alias)
-            } else {
-                runtime_source.clone()
-            },
-            native,
-            lexer: if native {
-                generated("__ParseItLexer")
-            } else {
-                Ident::new("Lexer", Span::call_site())
-            },
+            crate_name: quote!(#alias),
+            lexer: generated("__ParseItLexer"),
             debug: self.debug,
             optimize: self.optimize && !self.environment.transactional(),
             memo_type: generated("__ParseItMemos"),
@@ -123,31 +126,26 @@ impl Grammar {
             environment: self.environment,
             recursion_groups: self.recursion_groups,
             deferred: self.rules.iter().map(|rule| rule.deferred).collect(),
+            scope_depths: self
+                .modules
+                .iter()
+                .map(|module| module.path.len())
+                .collect(),
         };
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
         let fields = self.rules.iter().map(|rule| {
             let emit = memo_field(rule.id, false);
             let check = memo_field(rule.id, true);
-            if rule.left_recursive && rule.iterative_prefix == 0 {
-                let output = if native {
-                    let alias = output_alias(&rule.name);
-                    quote!(#alias<'src>)
-                } else {
-                    let output = &rule.output;
-                    quote!(#output)
-                };
+            if rule.recursion_group.is_some() {
+                let alias = output_alias(&rule.name);
+                let output = quote!(#alias<'src>);
                 let output = if rule.deferred {
                     quote!(#runtime::memo::Derivation<'src, #output>)
                 } else {
                     output
                 };
-                let table = if rule.recursion_group.is_some() {
-                    quote!(GroupMemo)
-                } else {
-                    quote!(ParserMemo)
-                };
-                quote! { #emit: #runtime::memo::#table<#output>, #check: #runtime::memo::#table<()>, }
+                quote! { #emit: #runtime::memo::GroupMemo<#output>, #check: #runtime::memo::GroupMemo<()>, }
             } else {
                 let emit = rule.memo.emit_failures.then(|| quote!(#emit: #runtime::memo::FailureMemo,));
                 let check = rule.memo.check_results.then(|| quote!(#check: #runtime::memo::CheckMemo,));
@@ -162,9 +160,7 @@ impl Grammar {
         let environment = context.environment_declaration();
         let attrs = self.attrs;
         let module = self.mod_name;
-        let items = self.items;
         let warnings = self.lint_warnings;
-        let visibility = context.internal_visibility();
         let arena = context
             .deferred
             .iter()
@@ -174,37 +170,24 @@ impl Grammar {
             #warnings
             #environment
             #[derive(Default)]
-            #visibility struct #memo_type<'src> {
+            pub(crate) struct #memo_type<'src> {
                 source: ::std::marker::PhantomData<&'src str>,
                 #(#fields)*
                 #(#groups,)*
                 #arena
             }
         };
-        if native {
-            return Ok(scopes::emit(
-                scopes::Surface {
-                    attrs,
-                    name: module,
-                    items,
-                    modules: self.modules,
-                    runtime_source,
-                },
-                &self.rules,
-                &context,
-                prelude,
-            ));
-        }
-        let rules = self.rules.iter().map(|rule| rule.emit(&context));
-        Ok(quote! {
-            #[allow(non_snake_case, unused_parens, clippy::double_parens, clippy::redundant_closure)]
-            #(#attrs)*
-            mod #module {
-                #(#items)*
-                #prelude
-                #(#rules)*
-            }
-        })
+        Ok(scopes::emit(
+            scopes::Surface {
+                attrs,
+                name: module,
+                modules: self.modules,
+                runtime_source,
+            },
+            &self.rules,
+            &context,
+            prelude,
+        ))
     }
 }
 
@@ -247,6 +230,10 @@ fn group_field(group: usize, checking: bool) -> Ident {
     )
 }
 
+fn external_prefix(id: ExternalId) -> Ident {
+    format_ident!("__parse_it_external_{}", id.0, span = Span::mixed_site())
+}
+
 fn candidate_function(id: RuleId, checking: bool) -> Ident {
     let id = id.0;
     let mode = if checking { "check" } else { "parse" };
@@ -259,30 +246,13 @@ fn candidate_function(id: RuleId, checking: bool) -> Ident {
 }
 
 impl Rule {
-    fn entry_ident(&self, context: &Context) -> Ident {
-        if context.native {
-            entry_ident(self.id)
-        } else {
-            self.name.clone()
-        }
-    }
-
-    fn entry_visibility(&self, context: &Context) -> syn::Visibility {
-        if context.native {
-            syn::parse_quote!(pub)
-        } else {
-            self.vis.clone()
-        }
-    }
-
     fn emit(&self, context: &Context) -> TokenStream {
-        let name = self.entry_ident(context);
+        let name = entry_ident(self.id);
         let emit = self.method(context, false);
         let check = self.method(context, true);
         if matches!(self.vis, syn::Visibility::Inherited) {
             return quote!(#emit #check);
         }
-        let vis = self.entry_visibility(context);
 
         let (argument_types, argument_lifetimes) = self.entry_arguments();
         let entry = self.entry_impl(context, &argument_types, &argument_lifetimes);
@@ -292,11 +262,23 @@ impl Rule {
             let methods = self.entry_methods(context, &argument_types, &argument_lifetimes);
             quote!(impl #name { #methods })
         };
+        let authored_name = self
+            .entry_name
+            .as_ref()
+            .expect("public rules have an entry name")
+            .to_string();
+        let debug_name = authored_name.strip_prefix("r#").unwrap_or(&authored_name);
+        let visibility = scopes::entry_visibility(&self.vis, context.scope_depths[self.scope]);
         quote! {
             #emit
             #check
-            #[derive(Debug, Default, Clone, Copy)]
-            #vis struct #name { _entry: () }
+            #[derive(Default, Clone, Copy)]
+            #visibility struct #name { _entry: () }
+            impl ::std::fmt::Debug for #name {
+                fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    formatter.debug_struct(#debug_name).field("_entry", &self._entry).finish()
+                }
+            }
             #entry
             #convenience
         }
@@ -323,7 +305,7 @@ impl Rule {
     ) -> TokenStream {
         let runtime = &context.crate_name;
         let memo_type = &context.memo_type;
-        let name = self.entry_ident(context);
+        let name = entry_ident(self.id);
         let lexer = &context.lexer;
         let output = &self.output;
         let parse_rule = rule_function(self.id, false);
@@ -370,7 +352,7 @@ impl Rule {
 
     fn parse_it_impl(&self, context: &Context) -> TokenStream {
         let runtime = &context.crate_name;
-        let name = self.entry_ident(context);
+        let name = entry_ident(self.id);
         let lexer = &context.lexer;
         let output = &self.output;
         quote! {
@@ -422,7 +404,6 @@ impl Rule {
         argument_lifetimes: &[syn::Lifetime],
     ) -> TokenStream {
         let runtime = &context.crate_name;
-        let vis = self.entry_visibility(context);
         let output = &self.output;
         let env = context.environment;
         let (lifetimes, state_type) = context.parser_state();
@@ -476,7 +457,7 @@ impl Rule {
                 });
             }
             quote! {
-                #vis fn #session<#lifetimes>(&self, #source: &'src str #(, #env_params)*)
+                pub fn #session<#lifetimes>(&self, #source: &'src str #(, #env_params)*)
                     -> #state_type
                 {
                     let environment = #env_type::with_slots(#(#slots),*);
@@ -507,43 +488,43 @@ impl Rule {
         quote! {
             #session_method
 
-            #vis fn #parse<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
+            pub fn #parse<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> Result<#output, #runtime::Error>
             {
                 #runtime::ParseEntry::parse_complete_input(self, &mut #create_input, #arguments)
             }
 
-            #vis fn #prefix<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
+            pub fn #prefix<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> Result<#runtime::Prefix<#output>, #runtime::Error>
             {
                 #runtime::ParseEntry::parse_prefix_input(self, &mut #create_input, #arguments)
             }
 
-            #vis fn #stream<#lifetimes>(&self, #input: &mut #state_type #(, #args)*)
+            pub fn #stream<#lifetimes>(&self, #input: &mut #state_type #(, #args)*)
                 -> Result<#output, #runtime::Error>
             {
                 #runtime::ParseEntry::parse_input(self, #input, #arguments)
             }
 
-            #vis fn #check<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
+            pub fn #check<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> Result<(), #runtime::Error>
             {
                 #runtime::ParseEntry::check_input(self, &#create_input, #arguments)
             }
 
-            #vis fn #recover<#lifetimes #(, #argument_lifetimes)*>(
+            pub fn #recover<#lifetimes #(, #argument_lifetimes)*>(
                 &self, #source: &'src str #(, #env_params)* #(, #replay)*
             ) -> #runtime::ParseReport<#output> {
                 #runtime::ParseEntry::recover_input(self, &mut #create_input, #replay_arguments)
             }
 
-            #vis fn #syntax<#lifetimes #(, #argument_lifetimes)*>(
+            pub fn #syntax<#lifetimes #(, #argument_lifetimes)*>(
                 &self, #source: &'src str #(, #env_params)* #(, #replay)*
             ) -> #runtime::SyntaxTree<'src> {
                 #runtime::ParseEntry::syntax_input(self, &#create_input, #replay_arguments)
             }
 
-            #vis fn #syntax_once<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
+            pub fn #syntax_once<#lifetimes>(&self, #source: &'src str #(, #env_params)* #(, #args)*)
                 -> #runtime::SyntaxTree<'src>
             {
                 #runtime::ParseEntry::syntax_once_input(self, &#create_input, #arguments)
@@ -569,7 +550,6 @@ impl Rule {
         let name = &self.display_name;
         let state = generated("__parse_it_state");
         let method = rule_function(self.id, checking);
-        let visibility = context.internal_visibility();
         let parameters = self.parameter_declarations();
         let allow_unused_parameters = checking.then(|| quote!(#[allow(unused_variables)]));
         let (lifetimes, state_type) = context.parser_state();
@@ -594,6 +574,7 @@ impl Rule {
                 EmitMode::Value
             },
             rule_output: &self.output,
+            scope: self.scope,
         };
         let parser = if self.iterative_prefix != 0
             && checking
@@ -602,7 +583,7 @@ impl Rule {
         {
             let parse_rule = rule_function(self.id, false);
             return quote! {
-                #visibility fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                pub(crate) fn #method<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
                     -> Result<(), #runtime::Failure>
                 {
                     #parse_rule(#state, #memos).map(|_| ())
@@ -645,20 +626,27 @@ impl Rule {
         };
         let mut candidate_declaration = TokenStream::new();
         let parse = if let Some((group, member)) = self.recursion_group {
-            let candidate = candidate_function(self.id, checking);
-            candidate_declaration = quote! {
-                #visibility fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
-                    -> Result<#output, #runtime::Failure>
-                {
-                    #parser
-                }
-            };
             let group_field = group_field(group, checking);
             let table = memo_field(self.id, checking);
             let members = &context.recursion_groups[group];
             let len = members.len();
-            let growth = generated("__parse_it_growth");
-            let additions = members.iter().enumerate().map(|(index, &id)| {
+            if len == 1 {
+                quote! {
+                    #memos.#group_field.parse_single(
+                        #state, &#memos.#table, #recovery_point, |#state| #parser, #recover,
+                    )
+                }
+            } else {
+                let candidate = candidate_function(self.id, checking);
+                candidate_declaration = quote! {
+                    pub(crate) fn #candidate<#lifetimes>(#state: &mut #state_type, #memos: &#memo_type<'src>)
+                        -> Result<#output, #runtime::Failure>
+                    {
+                        #parser
+                    }
+                };
+                let growth = generated("__parse_it_growth");
+                let additions = members.iter().enumerate().map(|(index, &id)| {
                 let table = memo_field(id, checking);
                 let candidate = candidate_function(id, checking);
                 quote! {
@@ -667,32 +655,30 @@ impl Rule {
                     }
                 }
             });
-            let tables = members.iter().map(|&id| memo_field(id, checking));
-            let driver = quote! {
-                #memos.#group_field.parse(
-                    #state, #member, #len, &#memos.#table,
-                    |#state, #growth| {
-                        let mut advanced = false;
-                        #(#additions)*
-                        advanced
-                    },
-                    |#growth| { #(#memos.#tables.clear(#growth);)* },
-                )
-            };
-            if recovery_point {
-                quote! {
-                    if #memos.#group_field.is_active(#state) {
-                        #driver
-                    } else {
-                        #state.rule(true, |#state| #driver, #recover)
+                let tables = members.iter().map(|&id| memo_field(id, checking));
+                let driver = quote! {
+                    #memos.#group_field.parse(
+                        #state, #member, #len, &#memos.#table,
+                        |#state, #growth| {
+                            let mut advanced = false;
+                            #(#additions)*
+                            advanced
+                        },
+                        |#growth| { #(#memos.#tables.clear(#growth);)* },
+                    )
+                };
+                if recovery_point {
+                    quote! {
+                        if #memos.#group_field.is_active(#state) {
+                            #driver
+                        } else {
+                            #state.rule(true, |#state| #driver, #recover)
+                        }
                     }
+                } else {
+                    driver
                 }
-            } else {
-                driver
             }
-        } else if self.left_recursive && self.iterative_prefix == 0 {
-            let field = memo_field(self.id, checking);
-            quote! { #memos.#field.parse(#state, #recovery_point, |#state| #parser, #recover) }
         } else {
             quote! { #state.rule(#recovery_point, |#state| #parser, #recover) }
         };
@@ -733,7 +719,7 @@ impl Rule {
         quote! {
             #candidate_declaration
             #allow_unused_parameters
-            #visibility fn #method<#lifetimes>(
+            pub(crate) fn #method<#lifetimes>(
                 #state: &mut #state_type,
                 #memos: &#memo_type<'src>,
                 #(#parameters,)*
@@ -805,6 +791,16 @@ struct Emitter<'a> {
     next_ident: usize,
     mode: EmitMode,
     rule_output: &'a syn::Type,
+    scope: usize,
+}
+
+#[derive(Default)]
+struct SequenceCode {
+    parse: Vec<TokenStream>,
+    slots: Vec<TokenStream>,
+    prepare: Vec<TokenStream>,
+    unpack: Vec<TokenStream>,
+    jobs: Vec<Ident>,
 }
 
 impl Emitter<'_> {
@@ -895,10 +891,11 @@ impl Emitter<'_> {
             }
             Kind::External(id) => {
                 let external = &self.context.externals[id.0];
-                let function = &external.function;
+                let function = self.context.external_path(*id, self.scope);
                 let consumes = external.consumes;
-                let callback = if let Some(output) = &external.output {
-                    quote!(|input| -> Result<#output, #runtime::Failure> { #function(input) })
+                let callback = if external.output.is_some() {
+                    let output = output_alias(&external.name);
+                    quote!(|input| -> Result<#output<'src>, #runtime::Failure> { #function(input) })
                 } else {
                     quote!(|input| #function(input))
                 };
@@ -1051,41 +1048,51 @@ impl Emitter<'_> {
                 })()}
             }
             Kind::Bind(body) => self.node(body, state, true),
+            Kind::Erase(body) => self.node_in(
+                if checking {
+                    EmitMode::Check
+                } else {
+                    EmitMode::Discard
+                },
+                body,
+                state,
+                true,
+            ),
             Kind::Construct(action) => self.construct(action, state, span),
         }
     }
 
     fn sequence(&mut self, parts: &[Node], state: &Ident, span: Span) -> TokenStream {
         if self.mode == EmitMode::Plan {
-            return match parts {
-                [part] => self.node(part, state, true),
-                _ => self.plan_sequence(parts, state, None),
-            };
+            if let [part] = parts {
+                return self.node(part, state, true);
+            }
         }
         let runtime = &self.context.crate_name;
-        let (bindings, slots) = self.sequence_parts(parts, state, !self.mode.omits_values(), None);
-        let output = materialize(slots);
-        quote_spanned! {span=> (|| {
-            #(#bindings)*
-            Ok::<_, #runtime::Failure>(#output)
-        })()}
+        let mut code = self.sequence_parts(parts, state, None, self.mode == EmitMode::Value, false);
+        let value = materialize(std::mem::take(&mut code.slots));
+        let output = if self.mode == EmitMode::Plan {
+            value
+        } else {
+            quote!(Ok::<_, #runtime::Failure>(#value))
+        };
+        self.finish_sequence(code, span, None, TokenStream::new(), output)
     }
 
     fn sequence_parts(
         &mut self,
         parts: &[Node],
         state: &Ident,
+        construction: Option<&Construction>,
         materialize_values: bool,
-        action: Option<&References>,
-    ) -> (Vec<TokenStream>, Vec<TokenStream>) {
+        bind_action_names: bool,
+    ) -> SequenceCode {
         let runtime = &self.context.crate_name;
-        let mut bindings = Vec::with_capacity(parts.len());
-        let mut slots = Vec::new();
-        let following = action
-            .filter(|_| self.mode.omits_values() && !materialize_values)
-            .cloned()
-            .unwrap_or_default();
-        let live_after = sequence_reads(parts, following);
+        let planning = self.mode == EmitMode::Plan;
+        let mut code = SequenceCode {
+            parse: Vec::with_capacity(parts.len()),
+            ..Default::default()
+        };
         let mut shadowed = crate::hash::HashSet::default();
         if materialize_values {
             let mut seen = crate::hash::HashSet::default();
@@ -1095,41 +1102,66 @@ impl Emitter<'_> {
                 }
             }
         }
-
-        for (part, later) in parts.iter().zip(&live_after) {
-            let need_binding = part.captures.needed_by(later);
-            let mode = if self.mode.omits_values() && need_binding {
-                EmitMode::Value
-            } else {
-                self.mode
+        for (part, demand) in parts.iter().zip(sequence_demands(parts, construction)) {
+            let mode = match self.mode {
+                EmitMode::Plan if demand.output => EmitMode::Plan,
+                EmitMode::Plan | EmitMode::Discard if !demand.recognition => EmitMode::Discard,
+                EmitMode::Check if !demand.recognition => EmitMode::Check,
+                _ => EmitMode::Value,
             };
             let child = self.node_in(mode, part, state, true);
-            let width = if mode.omits_values() {
-                0
-            } else {
-                part.captures.len()
-            };
-            if width == 0 {
-                bindings.push(quote!(#child?;));
-            } else {
-                let storage = (0..width).map(|_| self.local("value")).collect();
-                let scope = SequenceScope {
-                    materialize: materialize_values,
-                    later,
-                    action,
-                    shadowed: &shadowed,
-                };
-                let captured = part.captures.bind_sequence(storage, &scope, runtime);
-                let pattern = captured.pattern;
-                let setup = captured.setup;
-                bindings.push(quote! {
-                    let #pattern = #child?;
-                    #setup
-                });
-                slots.extend(captured.values);
+            let width = part.captures.len();
+            if mode == EmitMode::Plan {
+                debug_assert!(
+                    !demand.recognition,
+                    "overlapping demand requires eager execution"
+                );
+                let plan = self.local("part");
+                let slot = self.local("slot");
+                let job = self.local("job");
+                code.parse.push(quote!(let #plan = #child?;));
+                code.prepare.push(quote!(let (#slot, #job) = #plan.job();));
+                if width == 1 {
+                    code.slots.push(quote!(#slot.take()));
+                } else {
+                    let values = (0..width).map(|_| self.local("field")).collect::<Vec<_>>();
+                    code.slots.extend(values.iter().map(|value| quote!(#value)));
+                    let pattern = materialize(values.iter().map(|value| quote!(#value)).collect());
+                    code.unpack.push(quote!(let #pattern = #slot.take();));
+                }
+                code.jobs.push(job);
+                continue;
             }
+            if planning {
+                // The action addresses the original slots. Undemanded slots
+                // need no value or type in the continuation.
+                code.slots.extend((0..width).map(|_| quote!(())));
+            }
+            if mode.omits_values() || width == 0 {
+                code.parse.push(quote!(#child?;));
+                continue;
+            }
+            let boundary = [&demand.predicate, &demand.action];
+            let scope = SequenceScope {
+                materialize: materialize_values && !planning,
+                later: &demand.later,
+                boundary: &boundary[..if materialize_values && !planning {
+                    0
+                } else if bind_action_names && !planning {
+                    2
+                } else {
+                    1
+                }],
+                shadowed: &shadowed,
+            };
+            let storage = (0..width).map(|_| self.local("value")).collect();
+            let captured = part.captures.bind_sequence(storage, &scope, runtime);
+            let pattern = captured.pattern;
+            let setup = captured.setup;
+            code.parse.push(quote! { let #pattern = #child?; #setup });
+            code.slots.extend(captured.values);
         }
-        (bindings, slots)
+        code
     }
 
     fn construct(&mut self, construction: &Construction, state: &Ident, span: Span) -> TokenStream {
@@ -1137,10 +1169,8 @@ impl Emitter<'_> {
         let Kind::Sequence(parts) = &construction.body.kind else {
             unreachable!("an action is attached to a production sequence");
         };
-        if self.mode == EmitMode::Plan {
-            return self.plan_sequence(parts, state, Some(construction));
-        }
         let checking = self.mode == EmitMode::Check;
+        let planning = self.mode == EmitMode::Plan;
         let needs_action = !checking || construction.fallible || construction.recognition_action;
         let (uses_aggregate, used_names) = if needs_action {
             construction.capture_reads()
@@ -1149,165 +1179,104 @@ impl Emitter<'_> {
         } else {
             return self.node(&construction.body, state, true);
         };
-        let source_span = self.local("action_start");
-        let mode = if !needs_action && !uses_aggregate {
-            EmitMode::Check
-        } else {
-            EmitMode::Value
-        };
-        let previous = std::mem::replace(&mut self.mode, mode);
-        let (bindings, slots) =
-            self.sequence_parts(parts, state, uses_aggregate, Some(&used_names));
-        self.mode = previous;
-        let action = &construction.action;
+        let mut code = self.sequence_parts(
+            parts,
+            state,
+            Some(construction),
+            uses_aggregate,
+            needs_action,
+        );
+        let start = self.local("action_start");
         let checkpoint = (construction.predicate.is_some() || construction.fallible)
-            .then(|| quote!(let #source_span = #state.cursor();));
-        let bind = uses_aggregate.then(|| {
+            .then(|| quote!(let #start = #state.cursor();));
+        let bind = (planning || uses_aggregate).then(|| {
             let matched = self.local("matched");
-            let aggregate = materialize(slots);
-            let bind = construction
-                .body
-                .captures
-                .bind_action(&matched, true, &used_names, runtime);
+            let aggregate = materialize(std::mem::take(&mut code.slots));
+            let names = if planning {
+                &construction.used_names
+            } else {
+                &used_names
+            };
+            let bind =
+                construction
+                    .body
+                    .captures
+                    .bind_action(&matched, uses_aggregate, names, runtime);
             quote!(let #matched = #aggregate; #bind)
         });
         let verify = construction.predicate.as_ref().map(|predicate| {
             let expression = &predicate.expression;
-            let predicate = self.context.with_effects(state, quote!((|| #expression)()));
-            quote! {
-                if !(#predicate) {
-                    return Err(#state.reject_predicate(#source_span));
-                }
-            }
-        });
-        let action = self.context.with_effects(state, quote!((|| #action)()));
-        let build = if construction.fallible {
-            let value = quote! {
-                #action.map_err(|error| #runtime::Failure::semantic(#state.span_since(#source_span), error))
-            };
-            if checking {
-                let output = self.rule_output;
-                quote! { let _: #output = #value?; Ok::<(), #runtime::Failure>(()) }
-            } else {
-                value
-            }
-        } else if checking {
-            if construction.recognition_action {
-                let output = self.rule_output;
-                quote! { let _: #output = #action; Ok::<(), #runtime::Failure>(()) }
-            } else {
-                quote!(Ok::<(), #runtime::Failure>(()))
-            }
-        } else {
-            quote!(Ok::<_, #runtime::Failure>(#action))
-        };
-        quote_spanned! {span=> (|| {
-            #checkpoint
-            #(#bindings)*
-            #bind
-            #verify
-            #build
-        })()}
-    }
-
-    fn plan_sequence(
-        &mut self,
-        parts: &[Node],
-        state: &Ident,
-        construction: Option<&Construction>,
-    ) -> TokenStream {
-        let runtime = &self.context.crate_name;
-        let arena = self.arena();
-        let tasks = self.local("tasks");
-        let finish = self.local("finish");
-        let checkpoint = self.local("predicate_start");
-        let mut parse = Vec::new();
-        let mut prepare = Vec::new();
-        let mut unpack = Vec::new();
-        let mut jobs = Vec::new();
-        let mut slots = Vec::new();
-        for (part, demand) in parts.iter().zip(demands(parts, construction)) {
-            let width = part.captures.len();
-            if demand.output {
-                let child = self.node(part, state, true);
-                let plan = self.local("part");
-                let slot = self.local("slot");
-                let job = self.local("job");
-                parse.push(quote!(let #plan = #child?;));
-                prepare.push(quote!(let (#slot, #job) = #plan.job();));
-                if width == 1 {
-                    slots.push(quote!(#slot.take()));
-                } else {
-                    // Unpack an anonymous group without packing its slots into
-                    // a single capture for the enclosing sequence.
-                    let values = (0..width).map(|_| self.local("field")).collect::<Vec<_>>();
-                    slots.extend(values.iter().map(|value| quote!(#value)));
-                    let pattern = materialize(values.iter().map(|value| quote!(#value)).collect());
-                    unpack.push(quote!(let #pattern = #slot.take();));
-                }
-                jobs.push(job);
-            } else {
-                if demand.recognition {
-                    let child = self.node_in(EmitMode::Value, part, state, true);
-                    let storage = (0..width).map(|_| self.local("immediate")).collect();
-                    let scope = SequenceScope {
-                        materialize: false,
-                        later: &demand.reads,
-                        action: None,
-                        shadowed: &Default::default(),
-                    };
-                    let binding = part.captures.bind_sequence(storage, &scope, runtime);
-                    let pattern = binding.pattern;
-                    parse.push(quote!(let #pattern = #child?;));
-                } else {
-                    let child = self.node_in(EmitMode::Discard, part, state, true);
-                    parse.push(quote!(#child?;));
-                }
-                slots.extend((0..width).map(|_| quote!(())));
-            }
-        }
-        jobs.reverse();
-        let aggregate = materialize(slots);
-        let action = if let Some(construction) = construction {
-            let matched = self.local("matched");
-            let bind = construction.body.captures.bind_action(
-                &matched,
-                construction.uses_aggregate,
-                &construction.used_names,
-                runtime,
-            );
-            let expression = &construction.action;
-            quote!({ let #matched = #aggregate; #bind (|| #expression)() })
-        } else {
-            aggregate
-        };
-        let predicate = construction.and_then(|construction| construction.predicate.as_ref());
-        let start = predicate.map(|_| quote!(let #checkpoint = #state.cursor();));
-        let verify = predicate.map(|predicate| {
-            let expression = &predicate.expression;
             let test = self.context.with_effects(state, quote!((|| #expression)()));
             quote! {
                 if !(#test) {
-                    return Err(#state.reject_predicate(#checkpoint));
+                    return Err(#state.reject_predicate(#start));
                 }
             }
         });
-        quote! { (|| {
-            #start
+        let action = &construction.action;
+        if planning {
+            let build = quote!({ #bind (|| #action)() });
+            return self.finish_sequence(code, span, checkpoint, quote!(#verify), build);
+        }
+        let action = self.context.with_effects(state, quote!((|| #action)()));
+        let build = if construction.fallible {
+            quote! { #action.map_err(|error| #runtime::Failure::semantic(#state.span_since(#start), error)) }
+        } else {
+            quote!(Ok::<_, #runtime::Failure>(#action))
+        };
+        let build = if checking {
+            let output = self.rule_output;
+            let evaluate = needs_action.then(|| quote!(let _: #output = #build?;));
+            quote!(#evaluate Ok::<(), #runtime::Failure>(()))
+        } else {
+            build
+        };
+        self.finish_sequence(code, span, checkpoint, quote!(#bind #verify), build)
+    }
+
+    fn finish_sequence(
+        &mut self,
+        code: SequenceCode,
+        span: Span,
+        checkpoint: Option<TokenStream>,
+        after_parse: TokenStream,
+        output: TokenStream,
+    ) -> TokenStream {
+        let SequenceCode {
+            parse,
+            prepare,
+            unpack,
+            mut jobs,
+            ..
+        } = code;
+        let output = if self.mode == EmitMode::Plan {
+            let runtime = &self.context.crate_name;
+            let arena = self.arena();
+            let tasks = self.local("tasks");
+            let finish = self.local("finish");
+            jobs.reverse();
+            quote! {
+                Ok::<_, #runtime::Failure>(#runtime::memo::Derivation::new(
+                    #arena,
+                    move |#tasks, #finish| {
+                        #(#prepare)*
+                        #tasks.finish(move || {
+                            #(#unpack)*
+                            #finish(#output);
+                        });
+                        #(#tasks.push(#jobs);)*
+                    },
+                ))
+            }
+        } else {
+            output
+        };
+        quote_spanned! {span=> (|| {
+            #checkpoint
             #(#parse)*
-            #verify
-            Ok::<_, #runtime::Failure>(#runtime::memo::Derivation::new(
-                #arena,
-                move |#tasks, #finish| {
-                    #(#prepare)*
-                    #tasks.finish(move || {
-                        #(#unpack)*
-                        #finish(#action);
-                    });
-                    #(#tasks.push(#jobs);)*
-                },
-            ))
-        })() }
+            #after_parse
+            #output
+        })()}
     }
 
     fn iterate(&mut self, rule: &Rule, state: &Ident) -> TokenStream {

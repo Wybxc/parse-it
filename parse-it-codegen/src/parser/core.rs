@@ -2,9 +2,10 @@
 
 use proc_macro2::{Span, TokenStream};
 
+use crate::hash::HashSet;
 use crate::syntax::{External, Parameter, Recovery, RepairStrategy};
 
-use super::capture::{CaptureShape, References};
+use super::capture::{BindingId, CaptureShape, References};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RuleId(pub(super) usize);
@@ -48,7 +49,6 @@ pub struct Grammar {
     pub(super) attrs: Vec<syn::Attribute>,
     pub(super) crate_name: TokenStream,
     pub(super) mod_name: syn::Ident,
-    pub(super) items: Vec<syn::Item>,
     pub(super) modules: Vec<crate::syntax::RustModule>,
     pub(super) rules: Vec<Rule>,
     pub(super) recursion_groups: Vec<Vec<RuleId>>,
@@ -108,6 +108,14 @@ impl Node {
         Self::new(Kind::Sequence(parts), shape, span)
     }
 
+    pub(super) fn erase(self) -> Self {
+        if self.captures.is_empty() {
+            return self;
+        }
+        let span = self.span;
+        Self::new(Kind::Erase(Box::new(self)), CaptureShape::default(), span)
+    }
+
     pub(super) fn walk(&self, visit: &mut impl FnMut(&Self)) {
         visit(self);
         match &self.kind {
@@ -122,6 +130,7 @@ impl Node {
             Kind::Repeat { body, .. }
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
+            | Kind::Erase(body)
             | Kind::Bind(body) => body.walk(visit),
             Kind::List {
                 item, separator, ..
@@ -143,7 +152,11 @@ impl Node {
         )
     }
 
-    pub(super) fn iterative_prefix(&self, rule: RuleId) -> usize {
+    pub(super) fn iterative_prefix(
+        &self,
+        rule: RuleId,
+        analysis: &super::summary::Analysis<'_>,
+    ) -> usize {
         let Kind::Choice { branches, .. } = &self.kind else {
             return 0;
         };
@@ -153,9 +166,12 @@ impl Node {
             .count();
         if prefix == 0
             || prefix == branches.len()
-            || branches[prefix..]
-                .iter()
-                .any(|branch| branch.may_call_at_start(rule))
+            || branches[prefix..].iter().any(|branch| {
+                analysis
+                    .left_calls(branch)
+                    .iter()
+                    .any(|call| call.target == rule)
+            })
         {
             return 0;
         }
@@ -221,7 +237,10 @@ impl Node {
                     part.runtime_references(references);
                 }
             }
-            Kind::Lookahead { body, .. } | Kind::WithSpan { body, .. } | Kind::Bind(body) => {
+            Kind::Lookahead { body, .. }
+            | Kind::WithSpan { body, .. }
+            | Kind::Erase(body)
+            | Kind::Bind(body) => {
                 body.runtime_references(references);
             }
             Kind::List {
@@ -245,49 +264,12 @@ impl Node {
             Kind::Repeat { body, .. }
             | Kind::Lookahead { body, .. }
             | Kind::WithSpan { body, .. }
+            | Kind::Erase(body)
             | Kind::Bind(body) => body.calls(searched),
             Kind::List {
                 item, separator, ..
             } => item.calls(searched) || separator.calls(searched),
             Kind::Construct(action) => action.body.calls(searched),
-            _ => false,
-        }
-    }
-
-    fn may_call_at_start(&self, searched: RuleId) -> bool {
-        match &self.kind {
-            Kind::Call(rule, _) => *rule == searched,
-            Kind::Sequence(parts) => {
-                for part in parts {
-                    if part.may_call_at_start(searched) {
-                        return true;
-                    }
-                    if part.requires_token() {
-                        break;
-                    }
-                }
-                false
-            }
-            Kind::Choice { branches, .. } => branches
-                .iter()
-                .any(|branch| branch.may_call_at_start(searched)),
-            Kind::Repeat { body, .. }
-            | Kind::Lookahead { body, .. }
-            | Kind::WithSpan { body, .. }
-            | Kind::Bind(body) => body.may_call_at_start(searched),
-            Kind::List { item, .. } => item.may_call_at_start(searched),
-            Kind::Construct(action) => action.body.may_call_at_start(searched),
-            _ => false,
-        }
-    }
-
-    fn requires_token(&self) -> bool {
-        match &self.kind {
-            Kind::Terminal(_) => true,
-            Kind::Sequence(parts) => parts.iter().any(Self::requires_token),
-            Kind::Choice { branches, .. } => branches.iter().all(Self::requires_token),
-            Kind::Bind(body) | Kind::WithSpan { body, .. } => body.requires_token(),
-            Kind::Construct(action) => action.body.requires_token(),
             _ => false,
         }
     }
@@ -302,6 +284,7 @@ pub(super) enum Terminal {
 
 /// The same repeat operation serves optional, variable- and fixed-length matches.
 /// The optional spelling keeps its distinct materialization and strict probe.
+#[derive(PartialEq)]
 pub(super) enum Bounds {
     Optional,
     Unbounded(usize),
@@ -309,6 +292,35 @@ pub(super) enum Bounds {
         min: Box<syn::Expr>,
         max: Option<Box<syn::Expr>>,
     },
+}
+
+impl Bounds {
+    pub(super) fn minimum(&self) -> Option<usize> {
+        match self {
+            Self::Optional => Some(0),
+            Self::Unbounded(min) => Some(*min),
+            Self::Bounded { min, .. } => literal_bound(min),
+        }
+    }
+
+    pub(super) fn maximum(&self) -> Option<usize> {
+        match self {
+            Self::Optional => Some(1),
+            Self::Unbounded(_) => None,
+            Self::Bounded { min, max } => literal_bound(max.as_ref().unwrap_or(min)),
+        }
+    }
+}
+
+pub(super) fn literal_bound(expr: &syn::Expr) -> Option<usize> {
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(literal),
+        ..
+    }) = expr
+    else {
+        return None;
+    };
+    literal.base10_parse().ok()
 }
 
 pub(super) enum Kind {
@@ -347,6 +359,7 @@ pub(super) enum Kind {
         lexeme: bool,
     },
     Bind(Box<Node>),
+    Erase(Box<Node>),
     Construct(Construction),
 }
 
@@ -372,15 +385,51 @@ impl Construction {
     }
 }
 
-/// Names read by subsequent grammar operations or by the enclosing predicate.
-pub(super) fn sequence_reads(parts: &[Node], mut later: References) -> Vec<References> {
-    let mut reads = Vec::with_capacity(parts.len());
+/// Recognition and output are separate uses. Only the lowering chooses when
+/// to compute a value, and it retains lexical binding identity at that point.
+pub(super) struct CaptureDemand {
+    pub(super) recognition: bool,
+    pub(super) output: bool,
+    pub(super) later: HashSet<BindingId>,
+    pub(super) predicate: HashSet<BindingId>,
+    pub(super) action: HashSet<BindingId>,
+}
+
+pub(super) fn sequence_demands(
+    parts: &[Node],
+    construction: Option<&Construction>,
+) -> Vec<CaptureDemand> {
+    let predicate = construction.and_then(|action| action.predicate.as_ref());
+    let mut predicate_reads = predicate.map(|p| p.used_names.clone()).unwrap_or_default();
+    let mut action_reads = construction
+        .map(|action| action.used_names.clone())
+        .unwrap_or_default();
+    let predicate_aggregate = predicate.is_some_and(|p| p.uses_aggregate);
+    let action_aggregate = construction.is_none_or(|action| action.uses_aggregate);
+    let action_recognizes =
+        construction.is_some_and(|action| action.fallible || action.recognition_action);
+    let mut subsequent = References::default();
+    let mut demands = Vec::with_capacity(parts.len());
     for part in parts.iter().rev() {
-        reads.push(later.clone());
-        part.runtime_references(&mut later);
+        let later = part.captures.take_bindings(&mut subsequent);
+        let predicate = part.captures.take_bindings(&mut predicate_reads);
+        let action = part.captures.take_bindings(&mut action_reads);
+        let has_value = !part.captures.is_empty();
+        let output = has_value && (action_aggregate || !action.is_empty());
+        demands.push(CaptureDemand {
+            recognition: !later.is_empty()
+                || !predicate.is_empty()
+                || (has_value && predicate_aggregate)
+                || (action_recognizes && output),
+            output,
+            later,
+            predicate,
+            action,
+        });
+        part.runtime_references(&mut subsequent);
     }
-    reads.reverse();
-    reads
+    demands.reverse();
+    demands
 }
 
 pub(super) struct Predicate {

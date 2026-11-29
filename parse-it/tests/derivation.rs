@@ -118,6 +118,8 @@ macro_rules! staged_variants {
                     [(@'x' @'y') | (@'y' @'x')] Item? Lexeme<';'> => self,
                 }
                 pub List -> Vec<Owned> { SeparatedTrailing<Item, ','> => self, }
+                pub Shadowed -> Owned { item:Item ~Use(item) item:Item => item, }
+                Use(item: Owned) -> () { ':' if item.0 == 1 => (), }
             }
         }
     };
@@ -174,4 +176,15 @@ fn staged_sequences_preserve_captures_recognition_and_repair() {
         deferred::List::default().parse("a,b,").unwrap(),
         eager::List::default().parse("a,b,").unwrap()
     );
+}
+
+#[test]
+fn deferred_output_and_owned_recognition_can_use_distinct_shadowing_bindings() {
+    let eager = eager::Shadowed::default();
+    let deferred = deferred::Shadowed::default();
+    for input in ["a:b", "a:a", "b:a", "a:", "a:b!"] {
+        assert_eq!(deferred.parse(input), eager.parse(input));
+        assert_eq!(deferred.check(input), eager.check(input));
+    }
+    assert_eq!(deferred.parse("a:b"), Ok(Owned(2)));
 }

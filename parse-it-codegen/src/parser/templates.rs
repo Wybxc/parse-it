@@ -8,7 +8,7 @@ use syn::{parse_quote, visit_mut::VisitMut};
 
 use crate::{
     hash::{HashMap, HashSet},
-    syntax::{Atom, Capture, Library, Parser, ParserMod, Production, Rule, Template},
+    syntax::{Atom, Capture, Parser, ParserMod, Production, Rule, Template},
 };
 
 pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
@@ -20,16 +20,8 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
         return Ok(());
     }
 
-    let runtime = if module.modules.is_empty() {
-        module
-            .config
-            .crate_name
-            .as_ref()
-            .map_or_else(|| quote::quote!(::parse_it), |name| quote::quote!(#name))
-    } else {
-        let alias = super::backend::runtime_alias();
-        quote::quote!(#alias)
-    };
+    let alias = super::backend::runtime_alias();
+    let runtime = quote::quote!(#alias);
     let mut engine = Engine {
         runtime,
         ..Engine::default()
@@ -37,6 +29,7 @@ pub(super) fn instantiate(module: &mut ParserMod) -> syn::Result<()> {
     for external in &module.externals {
         engine.names.insert(external.name.clone());
         engine.externals.insert(external.name.clone());
+        engine.scopes.insert(external.name.clone(), external.scope);
         if let Some(output) = &external.output {
             engine.outputs.insert(external.name.clone(), output.clone());
         }
@@ -147,7 +140,7 @@ impl Engine {
                 rest.iter_mut()
                     .try_for_each(|body| self.expand_production(body, scope))
             }
-            Atom::Library(_, args, _) => args
+            Atom::List { args, .. } => args
                 .iter_mut()
                 .try_for_each(|body| self.expand_production(body, scope)),
             Atom::Repeat(body)
@@ -226,13 +219,7 @@ impl Engine {
                 let helper = self.new_name(name.span());
                 self.argument_origins.insert(helper.clone(), value.clone());
                 self.scopes.insert(helper.clone(), parser.scope);
-                let mut production = value.clone();
-                if production.parts.1.is_empty()
-                    && matches!(production.parts.0.part, Atom::Terminal(_))
-                    && matches!(production.parts.0.capture, Capture::NotSpecified)
-                {
-                    production.parts.0.capture = Capture::Loud;
-                }
+                let production = typed_argument(value).into_owned();
                 self.outputs.insert(helper.clone(), ty.clone());
                 self.generated.push(Parser {
                     vis: syn::Visibility::Inherited,
@@ -339,7 +326,7 @@ impl Engine {
             {
                 return None;
             }
-            let ty = packed_type(self.production_types(&rule.production, false, parser.scope)?);
+            let ty = self.capture_output(&rule.production, parser.scope)?;
             if output.as_ref().is_some_and(|old| old != &ty) {
                 return None;
             }
@@ -349,114 +336,27 @@ impl Engine {
     }
 
     fn output_of(&mut self, production: &Production, scope: usize) -> Option<syn::Type> {
-        let literal = production.parts.1.is_empty()
-            && matches!(production.parts.0.capture, Capture::NotSpecified)
-            && matches!(production.parts.0.part, Atom::Terminal(_));
-        let slots = self.production_types(production, literal, scope)?;
-        Some(packed_type(slots))
+        self.capture_output(&typed_argument(production), scope)
     }
 
-    fn production_types(
-        &mut self,
-        production: &Production,
-        loud: bool,
-        scope: usize,
-    ) -> Option<Vec<syn::Type>> {
-        let mut slots = Vec::new();
-        for part in production.parts() {
-            match part.capture {
-                Capture::Silent => {}
-                Capture::Loud => slots.extend(self.atom_types(&part.part, true, scope)?),
-                Capture::NotSpecified => slots.extend(self.atom_types(&part.part, loud, scope)?),
-                Capture::Named(_, explicit) => {
-                    let mut value = self.atom_types(&part.part, loud || explicit, scope)?;
-                    if value.is_empty() && !loud && !explicit {
-                        value = self.atom_types(&part.part, true, scope)?;
-                    }
-                    if value.is_empty() {
-                        return None;
-                    }
-                    slots.push(packed_type(value));
-                }
-            }
-        }
-        Some(slots)
-    }
-
-    fn atom_types(&mut self, atom: &Atom, loud: bool, scope: usize) -> Option<Vec<syn::Type>> {
-        let scalar = match atom {
-            Atom::Terminal(syn::Lit::Char(_)) if loud => parse_quote!(char),
-            Atom::Terminal(syn::Lit::Str(_)) if loud => parse_quote!(&'src str),
-            Atom::TypePterminal(ty) => ty.clone(),
-            Atom::NonTerminal(name) | Atom::ValueCall(name, _) => {
+    fn capture_output(&mut self, production: &Production, scope: usize) -> Option<syn::Type> {
+        let captures = super::frontend::project_captures(production)?;
+        let runtime = self.runtime.clone();
+        captures.rust_type(
+            production.parts.0.part.first_token_span(),
+            &runtime,
+            &mut |name| {
                 let output = self.inferred_output(name)?;
                 if self.scopes.get(name).is_some_and(|origin| *origin != scope)
                     && !scope_independent(&output)
                 {
                     let alias = super::backend::output_alias(name);
-                    parse_quote!(#alias<'src>)
+                    Some(parse_quote!(#alias<'src>))
                 } else {
-                    output
+                    Some(output)
                 }
-            }
-            Atom::Sub(production) => return self.production_types(production, loud, scope),
-            Atom::Choice(first, rest) => {
-                let slots = self.production_types(first, loud, scope)?;
-                for branch in rest {
-                    if self.production_types(branch, loud, scope)? != slots {
-                        return None;
-                    }
-                }
-                return Some(slots);
-            }
-            Atom::Repeat(body)
-            | Atom::Repeat1(body)
-            | Atom::Bounded(body, ..)
-            | Atom::Optional(body) => {
-                let item = self.atom_types(body, loud, scope)?;
-                if item.is_empty() {
-                    return Some(item);
-                }
-                let output = packed_type(item);
-                if matches!(atom, Atom::Optional(_)) {
-                    parse_quote!(::std::option::Option<#output>)
-                } else {
-                    parse_quote!(::std::vec::Vec<#output>)
-                }
-            }
-            Atom::Library(library, arguments, _) => {
-                let item = match library {
-                    Library::Delimited => return self.production_types(&arguments[1], loud, scope),
-                    Library::Terminated => {
-                        return self.production_types(&arguments[0], loud, scope)
-                    }
-                    Library::Separated { .. } | Library::ManyUntil => {
-                        self.production_types(&arguments[0], loud, scope)?
-                    }
-                };
-                if item.is_empty() {
-                    return Some(item);
-                }
-                let output = packed_type(item);
-                parse_quote!(::std::vec::Vec<#output>)
-            }
-            Atom::SpanCapture(_, true, _) => parse_quote!(&'src str),
-            Atom::SpanCapture(body, false, _) => {
-                let value = packed_type(self.production_types(body, loud, scope)?);
-                // Resolve through the runtime facade even when the macro crate is renamed.
-                let runtime = &self.runtime;
-                parse_quote!(#runtime::Spanned<#value>)
-            }
-            Atom::Empty(_)
-            | Atom::End(_)
-            | Atom::Cut(_)
-            | Atom::Expect(..)
-            | Atom::LookAhead(_)
-            | Atom::LookAheadNot(_)
-            | Atom::Terminal(_) => return Some(Vec::new()),
-            _ => return None,
-        };
-        Some(vec![scalar])
+            },
+        )
     }
 
     fn key(&self, production: &Production) -> String {
@@ -508,8 +408,13 @@ impl Engine {
                     .collect::<Vec<_>>();
                 format!("choice {keys:?}")
             }
-            Atom::Library(library, args, _) => format!(
-                "{library:?} {:?}",
+            Atom::List {
+                args,
+                required,
+                trailing,
+                ..
+            } => format!(
+                "list {required} {trailing} {:?}",
                 args.iter().map(|body| self.key(body)).collect::<Vec<_>>()
             ),
             Atom::Repeat(body) => format!("zero or more {}", self.atom_key(body)),
@@ -582,7 +487,10 @@ fn argument_uses_rust_scope(production: &Production, externals: &HashSet<syn::Id
                         .iter()
                         .any(|body| argument_uses_rust_scope(body, externals))
             }
-            Atom::Library(_, args, _) | Atom::TemplateCall(_, _, args) => args
+            Atom::List { args, .. } => args
+                .iter()
+                .any(|body| argument_uses_rust_scope(body, externals)),
+            Atom::TemplateCall(_, _, args) => args
                 .iter()
                 .any(|body| argument_uses_rust_scope(body, externals)),
             Atom::Repeat(body)
@@ -667,11 +575,18 @@ fn parts_mut(production: &mut Production) -> impl Iterator<Item = &mut crate::sy
     std::iter::once(&mut production.parts.0).chain(&mut production.parts.1)
 }
 
-fn packed_type(mut slots: Vec<syn::Type>) -> syn::Type {
-    if slots.len() == 1 {
-        slots.pop().unwrap()
+// A typed grammar argument denotes a parser that returns its value. A
+// single bare literal at that boundary is shorthand for its captured form.
+fn typed_argument(production: &Production) -> std::borrow::Cow<'_, Production> {
+    if production.parts.1.is_empty()
+        && matches!(production.parts.0.part, Atom::Terminal(_))
+        && matches!(production.parts.0.capture, Capture::NotSpecified)
+    {
+        let mut captured = production.clone();
+        captured.parts.0.capture = Capture::Loud;
+        std::borrow::Cow::Owned(captured)
     } else {
-        parse_quote!((#(#slots,)*))
+        std::borrow::Cow::Borrowed(production)
     }
 }
 
@@ -702,7 +617,7 @@ impl Substitution<'_> {
                     self.production(body);
                 }
             }
-            Atom::Library(_, args, _) => args.iter_mut().for_each(|body| self.production(body)),
+            Atom::List { args, .. } => args.iter_mut().for_each(|body| self.production(body)),
             Atom::TemplateCall(_, types, args) => {
                 types.iter_mut().for_each(|ty| self.visit_type_mut(ty));
                 args.iter_mut().for_each(|body| self.production(body));

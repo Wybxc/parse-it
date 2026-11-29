@@ -94,6 +94,11 @@ parse_it! {
             'a' => 1,
         }
 
+        pub SeededChain -> usize {
+            empty lhs:SeededChain '+' 'a' => lhs + 1,
+            'a' => 1,
+        }
+
         pub Backtrack -> () {
             Probe 'c' => (),
             Probe 'd' => (),
@@ -173,6 +178,7 @@ fn main() {
     );
     let json = json::parser();
     let chain = "a+".repeat(99_999) + "a";
+    let seeded_chain = "a+".repeat(1_023) + "a";
     let backtrack = "a".repeat(8_192);
     let nested = "(".repeat(60) + "a" + &")".repeat(60);
     let text = ["aaaaaaaaaaaaaaaa"; 4_096].join(",");
@@ -246,6 +252,13 @@ fn main() {
     });
     measure("operator chain", count, || {
         grammars::Chain::default().parse(black_box(&chain)).unwrap()
+    });
+    measure("singleton seed loop", count, || {
+        let length = grammars::SeededChain::default()
+            .parse(black_box(&seeded_chain))
+            .unwrap();
+        assert_eq!(length, 1_024);
+        length
     });
     measure("cached mismatch", count, || {
         grammars::Backtrack::default()

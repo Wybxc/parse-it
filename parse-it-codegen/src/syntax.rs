@@ -309,6 +309,7 @@ pub(crate) struct RustModule {
 pub struct ParserMod {
     pub attrs: Vec<syn::Attribute>,
     pub mod_name: syn::Ident,
+    /// Rust items declared in the root grammar scope.
     pub items: Vec<syn::Item>,
     pub parsers: Vec<Parser>,
     pub externals: Vec<External>,
@@ -325,15 +326,15 @@ impl ParserMod {
         let (config, common_attrs) = ModuleConfig::parse(attrs)?;
 
         let modules::GrammarItems {
-            items,
             parsers,
             externals,
-            modules,
+            mut modules,
         } = grammar;
+        let items = std::mem::take(&mut modules[0].items);
         Ok(Self {
             attrs: common_attrs,
-            items,
             mod_name,
+            items,
             parsers,
             externals,
             config,
@@ -519,7 +520,6 @@ impl Template {
 
         struct Projections<'a> {
             arguments: &'a mut [Parameter],
-            legacy: bool,
             generated: Vec<syn::Ident>,
             error: Option<syn::Error>,
         }
@@ -535,22 +535,30 @@ impl Template {
                     syn::visit_mut::visit_type_mut(self, ty);
                     return;
                 }
-                let legacy = self.legacy && segments.len() == 1 && segments[0].ident == "Output";
-                let name = if legacy {
-                    match &segments[0].arguments {
-                        syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
-                            match &args.args[0] {
-                                syn::GenericArgument::Type(syn::Type::Path(parameter))
-                                    if parameter.qself.is_none() =>
-                                {
-                                    parameter.path.get_ident()
+                if segments.len() == 1 && segments[0].ident == "Output" {
+                    if let syn::PathArguments::AngleBracketed(args) = &segments[0].arguments {
+                        if let Some(syn::GenericArgument::Type(syn::Type::Path(parameter))) =
+                            args.args.first().filter(|_| args.args.len() == 1)
+                        {
+                            if let Some(name) = parameter
+                                .path
+                                .get_ident()
+                                .filter(|_| parameter.qself.is_none())
+                            {
+                                if self.arguments.iter().any(|argument| argument.name == *name) {
+                                    self.error = Some(syn::Error::new_spanned(
+                                        &*path,
+                                        format!(
+                                            "use {name}::Output for the grammar parameter's output"
+                                        ),
+                                    ));
+                                    return;
                                 }
-                                _ => None,
                             }
                         }
-                        _ => None,
                     }
-                } else if segments.len() == 2
+                }
+                let name = if segments.len() == 2
                     && segments[1].ident == "Output"
                     && segments.iter().all(|segment| segment.arguments.is_empty())
                 {
@@ -574,11 +582,6 @@ impl Template {
                         self.generated.push(placeholder);
                     }
                     *ty = parameter.ty.clone();
-                } else if legacy {
-                    self.error = Some(syn::Error::new_spanned(
-                        path,
-                        "Output<Rule> needs a declared grammar parameter",
-                    ));
                 } else {
                     syn::visit_mut::visit_type_mut(self, ty);
                 }
@@ -587,7 +590,6 @@ impl Template {
 
         let mut projections = Projections {
             arguments: &mut self.arguments,
-            legacy: self.projected,
             generated: Vec::new(),
             error: None,
         };
@@ -1025,7 +1027,7 @@ impl Part {
 /// Terminal ::= Literal | Pat | '<' Type '>'
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Library {
+enum Library {
     Separated { required: bool, trailing: bool },
     Delimited,
     Terminated,
@@ -1061,6 +1063,56 @@ impl Library {
             2
         }
     }
+
+    fn expand(self, args: Vec<Production>, span: proc_macro2::Span) -> Atom {
+        if let Self::Separated { required, trailing } = self {
+            return Atom::List {
+                args: Box::new(args.try_into().expect("list arity was checked")),
+                required,
+                trailing,
+                span,
+            };
+        }
+
+        fn group(body: Production) -> Atom {
+            Atom::Sub(Box::new(body))
+        }
+        fn part(part: Atom) -> Part {
+            Part {
+                part,
+                capture: Capture::NotSpecified,
+            }
+        }
+        fn silent(body: Production) -> Part {
+            Part {
+                part: group(body),
+                capture: Capture::Silent,
+            }
+        }
+        fn sequence(first: Part, rest: Vec<Part>) -> Atom {
+            group(Production {
+                parts: (first, rest),
+            })
+        }
+
+        let mut args = args.into_iter();
+        let first = args.next().expect("library arity was checked");
+        let second = args.next().expect("library arity was checked");
+        match self {
+            Self::Delimited => sequence(
+                silent(first),
+                vec![part(group(second)), silent(args.next().expect("delimiter"))],
+            ),
+            Self::Terminated => sequence(part(group(first)), vec![silent(second)]),
+            Self::ManyUntil => {
+                let probe = Atom::LookAheadNot(Box::new(group(second.clone())));
+                let item = sequence(part(probe), vec![part(group(first))]);
+                let repeat = Atom::Repeat(Box::new(item));
+                sequence(part(repeat), vec![silent(second)])
+            }
+            Self::Separated { .. } => unreachable!(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1069,7 +1121,12 @@ pub enum Atom {
     End(proc_macro2::Span),
     Cut(proc_macro2::Span),
     Expect(syn::Lit, RepairStrategy),
-    Library(Library, Vec<Production>, proc_macro2::Span),
+    List {
+        args: Box<[Production; 2]>,
+        required: bool,
+        trailing: bool,
+        span: proc_macro2::Span,
+    },
     SpanCapture(Box<Production>, bool, proc_macro2::Span),
     Bounded(Box<Atom>, Box<syn::Expr>, Option<Box<syn::Expr>>),
     Terminal(syn::Lit),
@@ -1181,7 +1238,7 @@ impl Atom {
                         format!("{ident} expects {} grammar arguments", library.arity()),
                     ));
                 }
-                return Ok(Atom::Library(library, args, ident.span()));
+                return Ok(library.expand(args, ident.span()));
             }
             if ident == "Expect" && peek.peek(Token![<]) {
                 input.advance_to(&peek);
