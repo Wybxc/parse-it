@@ -17,7 +17,7 @@ They can observe different outputs.
 A speculative branch opens a transaction. Accepting it commits into the
 enclosing transaction. Abandoning it restores managed state. A complete
 entry commits only after its end check. Checking and syntax entrypoints
-keep their caller's state unchanged by rolling back the entry transaction.
+roll back their entry transaction according to the configured state policy.
 
 The compiler propagates separate value and recognition summaries through
 rule calls. It tracks opaque Rust, declared environment slots, user failure,

@@ -2,6 +2,9 @@
 resolver = "2"
 members = ["parse-it", "parse-it-macros", "parse-it-codegen"]
 
+[workspace.package]
+rust-version = "1.87"
+
 [workspace.dependencies]
 proc-macro2 = "1.0.93"
 quote = "1.0.38"

@@ -255,7 +255,7 @@ needed during recognition and rolls back its session when it finishes.
 ## Static analysis and automatic optimization
 
 The compiler computes rule facts for productivity, zero-width matches and
-opaque operations. It rejects unbounded repetition when it can prove the
+separate effects in value and recognition modes. It rejects unbounded repetition when it can prove the
 operand succeeds at end of input without consuming a token. Unknown cases
 keep the runtime progress check. Finite repetition permits consecutive empty
 matches up to `ResourceLimits::max_empty_iterations`.
@@ -264,8 +264,8 @@ Alternatives with distinct required literal heads can dispatch directly on
 the first token. The generated recognizer preserves the grammar's choice
 order, cuts and expected tokens. Repeated calls without opaque effects can
 reuse a strict mismatch at the same input position and rule depth. Failure
-tables never hold output values. Check-only tables can also replay a
-successful cursor and its diagnostic hints. Each entrypoint creates its own
+tables never hold output values. Recognition tables can also replay a
+successful cursor, diagnostic hints, and syntax events when tracing. Each entrypoint creates its own
 tables for the supplied context. Mutable environments keep this automatic
 caching disabled. Set `#[parse_it(optimize = false)]` to disable automatic
 dispatch and memoization.
@@ -286,13 +286,14 @@ cannot finish, it retains the unparsed tail and its terminal diagnostic.
 Original text can be reconstructed by concatenating the leaves' source
 slices. Inserted leaves have empty spans.
 
-Tree construction uses the grammar's normal recognition and may evaluate
-semantic actions. Managed syntax methods roll back their state changes when
-the tree is returned. Retrying syntax entries obtain fresh arguments on each pass. A single
-strict pass is also available for already-owned arguments.
+Generated entries trace strict recognition for the initial syntax pass.
+Operations needed by recognition still run. The recovery pass evaluates
+typed fallbacks and custom repairs. Managed syntax methods roll back
+transactional state changes when the tree is returned. Retrying entries
+obtain fresh arguments for each pass. A single strict pass accepts
+already-owned arguments.
 
 The tree and its rule nodes report consumed and inspected event ranges.
 Lookahead, unsuccessful alternatives, and EOF checks can extend the inspected
-range. These ranges support editor integrations and future incremental
-invalidation. Each call
-currently parses the source in a new session.
+range. Use [syntax edits](../guide/syntax-edits.md) to preserve token identities
+and share unchanged prefix nodes across source versions.

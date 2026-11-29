@@ -6,6 +6,7 @@
 
 - [Getting Started](./getting-started.md)
 - [Migrating from 0.3 to 0.4](./guide/migration.md)
+- [Updating an existing 0.4 grammar](./guide/development-migration.md)
 - [Updating a syntax tree after an edit](./guide/syntax-edits.md)
 - [Examples and validation](./guide/validation.md)
 

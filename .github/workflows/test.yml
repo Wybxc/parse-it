@@ -9,18 +9,28 @@ on:
 
 jobs:
   test:
-    name: cargo test
+    name: Rust ${{ matrix.toolchain }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolchain: stable
+            components: rustfmt, clippy
+          - toolchain: "1.87.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: rustfmt, clippy
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.components }}
       - name: Check formatting
+        if: matrix.toolchain == 'stable'
         run: cargo fmt --all -- --check
       - name: Lint the workspace
+        if: matrix.toolchain == 'stable'
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Check out the JSON conformance corpus
         uses: actions/checkout@v4
@@ -29,9 +39,26 @@ jobs:
           ref: 1ef36fa01286573e846ac449e8683f8833c5b26a
           path: target/json-testsuite
           persist-credentials: false
+      - name: Download the CommonMark 0.31.2 conformance corpus
+        run: |
+          curl --fail --retry 3 --silent --show-error \
+            https://spec.commonmark.org/0.31.2/spec.json -o target/commonmark-spec.json
+          sha256sum --check <<'CHECKSUM'
+          d431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20  target/commonmark-spec.json
+          CHECKSUM
       - name: Run tests and examples
         env:
+          PARSE_IT_COMMONMARK_SPEC: ${{ github.workspace }}/target/commonmark-spec.json
           PARSE_IT_JSON_TEST_SUITE: ${{ github.workspace }}/target/json-testsuite
         run: cargo test --locked --workspace --all-features --all-targets
+      - name: Compare another grammar seed and 20,000 UTF-8 edits
+        if: matrix.toolchain == 'stable'
+        env:
+          PARSE_IT_GRAMMAR_SEED: 8921
+          PARSE_IT_FUZZ_SEED: 1254
+          PARSE_IT_FUZZ_CASES: 20000
+        run: |
+          cargo test --locked -p parse-it-codegen --lib compile_sampled_grammars
+          cargo test --locked -p parse-it --example language fuzz_utf8
       - name: Run documentation tests
         run: cargo test --locked --workspace --all-features --doc

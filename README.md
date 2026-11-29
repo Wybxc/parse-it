@@ -4,7 +4,9 @@
 
 See the [grammar reference](docs/src/reference/grammar.md) and
 [validation guide](docs/src/guide/validation.md) for the runnable grammar
-examples, syntax trees, and benchmark commands.
+examples, syntax trees, and benchmark commands. Parse It supports Rust 1.87
+and later. See the [development migration guide](docs/src/guide/development-migration.md)
+for changes to parameterized entries.
 
 ## Example
 
