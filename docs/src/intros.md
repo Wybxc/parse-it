@@ -67,4 +67,4 @@ If you are migrating from a released 0.3 version, start with [Migrating from 0.3
 
 ## Version of this book
 
-This edition follows the 0.4 development API at repository revision `defa024` and requires Rust 1.87 or later. The first tutorial pins that revision to keep its examples reproducible.
+This edition follows the 0.4 development API at repository revision `6ae6feb` and requires Rust 1.87 or later. The first tutorial pins that revision to keep its examples reproducible.

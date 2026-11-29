@@ -23,7 +23,7 @@ cargo run -p parse-it --example calc
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/defa024/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/6ae6feb/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -221,6 +221,35 @@ computations separately from tree sharing.
 ```sh
 cargo test --locked -p parse-it --test lex_backends --test incremental --test derivation
 ```
+
+### Architecture convergence comparison
+
+The same benchmark harness, including a singleton seed-growth workload,
+was built against the pre-convergence revision `2d99d07` and the new
+compiler. On arm64 macOS with Rust 1.95.0, five alternating process trials
+ran 60 measured operations per workload. The table reports the median
+from baseline to current, with additional live heap bytes at the peak.
+
+| Workload | ms/op | Allocations/op | Peak bytes |
+| --- | ---: | ---: | ---: |
+| Mutual recursion, eager | 1.226 → 1.252 | 46,371 → 46,371 | 57,230 → 57,230 |
+| Mutual recursion, deferred | 0.087 → 0.087 | 1,844 → 1,844 | 84,400 → 84,400 |
+| Dependent list, eager | 0.255 → 0.255 | 2,078 → 2,078 | 241,844 → 241,844 |
+| Singleton seed growth | 0.170 → 0.158 | 15 → 16 | 197,652 → 197,856 |
+| Loop-lowered operator chain | 5.472 → 5.492 | 19 → 19 | 25,166,024 → 25,166,024 |
+| JSON parse | 3.058 → 3.082 | 16,419 → 16,419 | 1,737,306 → 1,737,306 |
+| JSON check | 4.138 → 4.134 | 20,532 → 20,532 | 5,294,834 → 5,294,834 |
+| Relocated syntax edit | 1.242 → 1.312 | 20,583 → 20,583 | 3,277,856 → 3,277,856 |
+| Borrowed list output | 2.933 → 3.155 | 4,126 → 4,126 | 12,648,672 → 12,648,672 |
+
+Three alternating clean `cargo build --offline --locked -p parse-it
+--examples` runs per version, with four build jobs, had medians of 6.938 s
+and 7.546 s. The clean build, relocated edit and borrowed-list timing
+were higher in this comparison. The directly loop-lowered chain and JSON
+were within one percent. Run the parser benchmark with
+`PARSE_IT_BENCH_CASES=60` to repeat the measurements on another machine.
+The [pre-convergence revision](https://github.com/Wybxc/parse-it/commit/2d99d07)
+is the baseline for this comparison.
 
 ### Machine-checked grammar model
 

@@ -87,6 +87,11 @@ Lexical errors are no longer ordinary mismatches that alternatives, optional exp
 
 If your grammar produces multiple errors, compare both the output and diagnostic spans after migration. A recovered value is not proof that the source was valid. See [Reporting and recovering from errors](errors.md).
 
+Handwritten direct left recursion can still use `left_rec` with
+`Memo<Cursor, Option<T>>`. Create a memo for the input session and pass the
+same memo to recursive calls. The [runtime reference](../reference/runtime.md)
+describes the shared parser protocol for generated rules.
+
 ## 7. Choose the new execution modes deliberately
 
 `check` can skip AST construction. `parse_syntax` produces a lossless tree. Neither is a substitute for a required semantic side effect. Use predicates, fallible actions, and RecognitionState for decisions that determine acceptance. Use a transactional construction state for managed effects, with the policy that matches your application.

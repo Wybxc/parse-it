@@ -105,6 +105,6 @@ This is often useful for identifiers and raw literals. The original string must 
 
 A lexer rule can include another named lexer or call a sublexer through `lex!(Rule)` or `lex_one!(Rule)`. This is useful for a quoted string, where the rules inside the quotes differ from those outside. A handwritten lexer can implement `LexIt` directly, maintain a mode stack, or emit virtual tokens for indentation. The parser buffers its input events so a speculative alternative does not run the lexer again for the same event.
 
-For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/defa024/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
+For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/6ae6feb/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
 
 Next: [Recursive grammars and expression trees](expressions.md).

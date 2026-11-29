@@ -84,7 +84,7 @@ A memo table reuses the result of an earlier computation. That is valid only if 
 
 For a pure rule the token position and invocation conditions may suffice. A context-dependent rule can also depend on its environment or arguments. Replaying a successful recognition-state mutation would require replaying its effects, not just moving the cursor. Even in a pure parser, a depth limit or tracked lookahead range can be observable.
 
-The code generator propagates separate effect sets for value and recognition modes through the rule graph. It distinguishes opaque Rust, context, construction state, recognition state, user failure, dependent operations, cut and repair. These are conservative syntactic summaries; they do not prove the purity of arbitrary Rust. A literal value argument may permit caching when its called rule is otherwise eligible.
+The code generator propagates separate effect sets for value and recognition modes through the rule graph. It distinguishes opaque Rust, context, construction state, recognition state, user failure, dependent operations, cut and repair. These are conservative syntactic summaries; they do not prove the purity of arbitrary Rust. A literal value argument may permit caching when its called rule is otherwise eligible. When recognition needs a captured value, the summary includes the effects of computing that value along the ordinary path.
 
 Within an invocation, ordinary value mode can reuse safe strict mismatches. Recognition mode can reuse successful end positions with diagnostic hints, inspected extents and syntax events when tracing. A mutable environment disables automatic rule memoization.
 
@@ -92,7 +92,7 @@ Within an invocation, ordinary value mode can reuse safe strict mismatches. Reco
 
 ## 7. Recursive growth and repair
 
-A general left-recursive group cannot commit each intermediate result as if it were final. The compiler identifies rules that may call one another before consuming an event. An active invocation records requested members and grows their typed seeds. A first success, even at zero width, initializes the seed. Only a success consuming more tokens replaces it; committed or fatal failure can seal a member. Final entries distinguish relevant invocation conditions such as depth.
+A general left-recursive group cannot commit each intermediate result as if it were final. The compiler identifies rules that may call one another before consuming an event. An active invocation records requested members and grows their typed seeds. A singleton grows through the same driver with its candidate inlined and no member demand vector. A first success, even at zero width, initializes the seed. Only a success consuming more tokens replaces it; committed or fatal failure can seal a member. Final entries distinguish relevant invocation conditions such as depth.
 
 Recovery makes the choice of candidate particularly important. A strict probe during a recovery growth round may use an active recovery seed without performing another repair. Without this distinction, a repair in an earlier alternative could replace a perfectly valid derivation because some unrelated later token was damaged. The interaction tests cover that case and nullable seed growth through a committed insertion.
 

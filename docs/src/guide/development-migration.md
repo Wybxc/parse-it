@@ -72,11 +72,12 @@ If your editor already uses `SyntaxTree::reparse_with`, that method still suppor
 
 Existing fragments can move into nested `mod` blocks. Mark shared rules or templates `pub` and import them with `use`.
 
-| Earlier DSL | Preferred spelling |
+| Removed spelling | Replacement |
 | --- | --- |
 | `grammar expression { ... }` | `mod expression { ... }` |
 | `import expression::{Expr, Atom};` | `use expression::{Expr, Atom};` |
 | `Output<Item>` in a template's result type | `Item::Output` |
-| `Wrapper -> Type { Inner => self, }` | `Wrapper { Inner => self, }` when the capture type is inferable |
 
-The legacy forms remain available. An unqualified path in a legacy `import` starts at the grammar root. When converting an import inside a nested module, use `self::` or `super::` to name the target from the new lexical scope. See [Reusable and modular grammars](composition.md).
+`use` paths are relative to the current grammar module. When moving an import that used to start at the grammar root, use `super::` to reach the appropriate ancestor. Use `self::` to make a local module path explicit. If a Rust item and a grammar rule give one import path two possible meanings, rename one declaration or qualify the Rust item's original path. A forwarding rule can still spell out its result type or let the compiler infer it. See [Reusable and modular grammars](composition.md).
+
+`ManyUntil<P, End>` now shares the validation applied to ordinary repetition. If `P` has no possible consuming match, use a consuming operand or match the end expression directly.

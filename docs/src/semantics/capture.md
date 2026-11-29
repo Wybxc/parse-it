@@ -65,8 +65,19 @@ Theorem silent_instantiation_preserves_recognition {A R}
 Proof. apply capture_erasure. Qed.
 ```
 
-The Rust compiler specializes template instances before computing effects.
-A parameter's output may describe a flat tuple, and the instantiated rule
-inherits the effects of the supplied grammar expression. The model
-expresses the typing and erasure principles. The runtime's pattern
-bindings, opaque actions and effect checks have their own tests.
+The grammar compiler specializes templates before computing effects. A
+single capture elaborator assigns each slot a symbolic type and an origin.
+Named slots also carry the identity of the Rust pattern that binds them.
+Both template projection and generated Rust consume this shape. A captured
+rule result is one slot, even if its Rust type is a tuple. A sequence of
+independent captures is flattened before it is packed at a value boundary.
+Rust checks destructuring, ownership and concrete type equality.
+
+A typed argument and its `Item::Output` use the same elaboration. A single
+bare literal is treated as an explicit capture at that boundary. Untyped
+arguments use their ordinary spelling, including literal silence. An
+explicit `~` still removes visible slots. Internally, an erased expression
+can retain a named value long enough to pass it to a later rule or bound.
+
+The Rocq model covers the pure capture laws above. The generated Rust tests
+exercise these boundaries directly. [Composition tests](https://github.com/Wybxc/parse-it/blob/6ae6feb/parse-it/tests/composition.rs).

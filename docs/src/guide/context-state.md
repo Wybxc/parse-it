@@ -154,7 +154,7 @@ TypeName -> &'src str {
 }
 ```
 
-Recognition state has a snapshot identity and participates in transactions. It may affect later matches, unlike ordinary construction state. Use `parse_with_recognition(source, &mut names)` to pass it to the entry. `check_with_recognition` must perform the changes needed to recognize the later tokens, then roll them back according to the state policy. See the complete [C declaration example](https://github.com/Wybxc/parse-it/blob/defa024/parse-it/examples/c_declarations.rs).
+Recognition state has a snapshot identity and participates in transactions. It may affect later matches, unlike ordinary construction state. Use `parse_with_recognition(source, &mut names)` to pass it to the entry. `check_with_recognition` must perform the changes needed to recognize the later tokens, then roll them back according to the state policy. See the complete [C declaration example](https://github.com/Wybxc/parse-it/blob/6ae6feb/parse-it/examples/c_declarations.rs).
 
 ## Which mechanism should I use?
 

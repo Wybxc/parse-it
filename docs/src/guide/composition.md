@@ -55,6 +55,8 @@ assert_eq!(grammar::Letters::default().parse("a,b").unwrap(), vec!['a', 'b']);
 
 `Item` is a grammar parameter. In a template's result type, `Item::Output` projects the materialized capture type of the supplied grammar expression. Here `Letter` supplies a `char`, so `CommaItems<Letter>` returns `Vec<char>`. `Letters` forwards that value as `self` and inherits its result type. The compiler instantiates the template before analyzing the resulting grammar.
 
+A single bare literal given to a typed parameter also supplies a value. `Echo<'x'>` gives `Item::Output` the type `char` if the template projects `Item::Output`. An untyped forwarding template preserves the ordinary capture rules, so `'x'` is silent there unless written `@'x'`. Write capture markers inside a grouped argument to select its slots.
+
 If the output is more complicated, you can declare an explicit Rust type parameter:
 
 ```rust,ignore

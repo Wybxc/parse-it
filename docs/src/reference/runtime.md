@@ -56,7 +56,7 @@ assert!(rule.check_input(&input, (2,)).is_err());
 assert_eq!(input.offset(), 0);
 ```
 
-See [entry.rs](https://github.com/Wybxc/parse-it/blob/defa024/parse-it/src/entry.rs) for the full trait.
+See [entry.rs](https://github.com/Wybxc/parse-it/blob/6ae6feb/parse-it/src/entry.rs) for the full trait.
 
 ## Input positions and handwritten parsers
 

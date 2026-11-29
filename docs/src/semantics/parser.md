@@ -102,7 +102,17 @@ The full runtime can distinguish at least the following observations:
 
 An optimization must specify which observations it preserves and its assumptions. For instance, duplicating a pure prefix may preserve recognition but duplicate a side effect; collapsing a choice may remove diagnostic information. Cut belongs to an active choice, so choice reassociation can change the choice that owns it. Lookahead discards its local transaction and trace and does not commit an enclosing branch; fatal errors can still propagate. See [Effects and execution modes](effects.md) for these additional operations.
 
-Left recursion is outside the simple structural evaluation above. General recursive components use a specified seed-growth strategy: the first successful derivation creates a seed, and strictly longer successes replace it; equal-width candidates retain the earlier result. Ordered alternatives and commitment matter. Do not equate this operational strategy with arbitrary CFG fixed-point semantics. The [grammar reference](../reference/grammar.md) states the supported restrictions and loop-lowering conditions.
+General left recursion uses seed growth over components of the left-corner graph. The first successful derivation creates a seed. Strictly longer successes replace it, and equal-width candidates retain the earlier result. A directly recursive rule can use a singleton component. Ordered choice and commitment govern which candidates are available. The [grammar reference](../reference/grammar.md) states the supported restrictions and loop-lowering conditions.
+
+The compiler computes its static facts on resolved Core Grammar. In strict
+mode, productivity and nullability are separate upper bounds. A false
+nullability bound rules out an empty success. A true bound can still mean
+unknown. Token progress tracks possible consuming success separately, and
+an EOF check can prove particular empty successes. Failure summaries track
+ordinary mismatch, commitment and fatal failures separately. Left corners
+follow possibly empty prefixes and skip preempted alternatives when the
+prior choice is provably decisive. Opaque calls, predicates and effects
+limit these conclusions. Repetition retains a runtime progress guard.
 
 ## 7. How the model is tested
 

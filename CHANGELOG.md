@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parse` requires complete input. Use `parse_prefix` to accept a prefix.
 - The lexer and parser use input sessions, fallible lexing, and outputs that can borrow from the source.
 - Sequence captures are flat. Typed terminals capture by default. Lexers default to longest match.
+- Grammar modules use one scope-aware compiler path. Template inference and all execution modes share typed capture analysis.
+- General direct and mutual left recursion share seed growth. `Delimited`, `Terminated`, and `ManyUntil` lower to ordinary grammar operations.
 - Ordinary parsing and loop-lowered left recursion support move-only outputs. Eager seed growth uses cloneable outputs, and eligible rules can defer construction to return move-only values.
 - Generated syntax entries trace strict recognition and run typed recovery actions when needed.
 - The workspace supports Rust 1.87 and verifies it in CI.
@@ -35,8 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
 - CommonMark ATX heading checks and optional Rocq checking from the semantics chapters.
 
+### Removed
+
+- The development-only DSL spellings `grammar name { ... }`, `import path::Rule`, and `Output<Item>` were replaced by `mod`, `use`, and `Item::Output`.
+
 ### Fixed
 
+- Erased captures still supply values needed by recognition inside the erased expression.
+- The published `left_rec` interface accepts `Memo<Cursor, Option<T>>`.
 - Strict choices and bounded repair compose during recursive seed growth.
 - Memo hits preserve depth limits, diagnostics, and tracked syntax reads.
 - Overlapping fork commits leave each byte of the original source in a lossless tree once.

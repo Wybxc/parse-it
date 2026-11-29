@@ -28,15 +28,20 @@ assert_eq!(parser.parse("2:xx").unwrap(), ['x', 'x']);
 assert!(parser.check("2:x").is_err());
 ```
 
-The compiler follows references from later rule arguments, dynamic
-bounds and predicates back to captured values. It also follows output
-references in the action. For a supported sequence, immediate demand
-materializes the named value as the sequence runs, output demand retains
-a typed derivation, and unused results can be discarded while matching.
-A capture demanded by both phases, or a captured typed terminal that
-cannot be reconstructed from its plan, uses the eager path. Fallible
-actions and transactional state keep their recognition work in the
-ordinary execution path.
+The compiler resolves each read to the visible capture binding, working
+backward through the sequence. Later rule arguments, dynamic bounds,
+predicates and actions that can affect recognition all contribute
+recognition demand. The final value action contributes output demand.
+A name reused later in a production refers to the new binding there.
+
+The sequence and action lowering use these demands in eager, recognition,
+discard and deferred execution. Eager parsing can retain immediately
+computed values through construction. Recognition evaluates just the
+values needed to decide the match. Deferred parsing computes recognition
+dependencies as it goes and keeps plans for eligible output-only slots.
+A capture needed by both phases uses eager evaluation. Typed terminal
+conversions without a reusable plan, fallible actions and mutable
+environments also keep their ordinary execution paths.
 [Modular Semantic Actions](https://ohmjs.org/pubs/dls2016/modular-semantic-actions.pdf),
 [Fast, Flexible, and Declarative Construction of Abstract Syntax Trees with PEGs](https://www.jstage.jst.go.jp/article/ipsjjip/24/1/24_123/_pdf).
 
