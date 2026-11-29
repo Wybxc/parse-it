@@ -33,6 +33,30 @@ A value parameter is an ordinary Rust value available while a rule runs. It can 
 
 Names from earlier matches are available in later call arguments. The ownership rules are Rust's: `Rule(value)` moves or copies, `Rule(&value)` borrows, and `Rule(value.clone())` explicitly clones. If an action still needs the original value, use a borrow or otherwise preserve it. Destructuring an early capture while keeping its whole value in `self` may still require `Copy`. Use one production for a rule that consumes a move-only argument; speculative alternatives can share borrowed arguments.
 
+This rule borrows a captured `String` to check the following character, then returns the same string:
+
+```rust
+use parse_it::{parse_it, ParseIt};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+        pub Field -> String {
+            label:Label ':' ~Confirm(&label) => label,
+        }
+        Label -> String { @['a' | 'b'] => self.to_string(), }
+        Confirm(label: &str) -> () {
+            ch:<char> if label.starts_with(ch) => (),
+        }
+    }
+}
+
+let parser = grammar::Field::default();
+assert_eq!(parser.parse("a:a").unwrap(), "a");
+assert!(parser.check("a:b").is_err());
+```
+
 ## Share read-only context
 
 Suppose a language can optionally enable a syntax extension. Passing a boolean through every rule would be tedious. Define a grammar-level `Context` instead:
@@ -130,12 +154,12 @@ TypeName -> &'src str {
 }
 ```
 
-Recognition state has a snapshot identity and participates in transactions. It may affect later matches, unlike ordinary construction state. Use `parse_with_recognition(source, &mut names)` to pass it to the entry. `check_with_recognition` must perform the changes needed to recognize the later tokens, then roll them back according to the state policy. See the complete [C declaration example](https://github.com/Wybxc/parse-it/blob/117a662/parse-it/examples/c_declarations.rs).
+Recognition state has a snapshot identity and participates in transactions. It may affect later matches, unlike ordinary construction state. Use `parse_with_recognition(source, &mut names)` to pass it to the entry. `check_with_recognition` must perform the changes needed to recognize the later tokens, then roll them back according to the state policy. See the complete [C declaration example](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/examples/c_declarations.rs).
 
 ## Which mechanism should I use?
 
 Choose a value parameter for one local dependency; Context for fixed shared configuration; State for output construction; and RecognitionState only when a managed update changes later matching behavior. This keeps the grammar readable and gives the compiler more opportunities to omit construction work during `check` or to cache results safely.
 
-The advanced environment types have limitations: automatic value caching is disabled for mutable environments, and general seed-growing left recursion rejects them. Ordinary supported loop-lowered recursive grammars remain useful. Arbitrary Rust side effects outside the managed state are not transactional.
+A mutable environment disables automatic rule memoization. In that setting, left recursion must lower to a loop. Transaction policies apply to managed state. Keep unrelated Rust side effects outside speculative actions.
 
 Next: [Reporting and recovering from errors](errors.md).

@@ -46,14 +46,14 @@ parse_it! {
         }
 
         Letter -> char { @['a' | 'b'] => self, }
-        pub Letters -> Vec<char> { CommaItems<Letter> => self, }
+        pub Letters { CommaItems<Letter> => self, }
     }
 }
 
 assert_eq!(grammar::Letters::default().parse("a,b").unwrap(), vec!['a', 'b']);
 ```
 
-`Item` is a grammar parameter. `Item::Output` is a compile-time projection: it denotes the Rust type produced by the supplied grammar expression according to its capture shape. In this call it denotes `char`. The compiler instantiates the template before analyzing the resulting grammar.
+`Item` is a grammar parameter. In a template's result type, `Item::Output` projects the materialized capture type of the supplied grammar expression. Here `Letter` supplies a `char`, so `CommaItems<Letter>` returns `Vec<char>`. `Letters` forwards that value as `self` and inherits its result type. The compiler instantiates the template before analyzing the resulting grammar.
 
 If the output is more complicated, you can declare an explicit Rust type parameter:
 
@@ -119,7 +119,9 @@ fn main() {
 }
 ```
 
-The two `Hidden` rules are private to their namespaces. The parser generator resolves rule imports, and rustc resolves Rust type and function imports in their lexical modules. `self::` and `super::` address the current and enclosing scope. Mark a rule and its containing module public to call it through a nested Rust path. All resolved rules participate in the same recursion analysis.
+The two `Hidden` rules are private to their namespaces. The parser generator resolves rule imports, and rustc resolves Rust type and function imports in their lexical modules. `self::` and `super::` address the current and enclosing scope. Import grammar rules by name, with a group or `as` alias as needed. Put `pub` on the concrete rule and its containing module to expose a nested Rust entry. All resolved rules participate in the same recursion analysis.
+
+A module can also use a grammar rule and a Rust type with the same name. The grammar position refers to the rule, while `-> Value` refers to the Rust type. A `use` path that could import both is ambiguous. See [name resolution](../reference/grammar.md#files-and-namespaces) for disambiguation.
 
 These rules infer their outputs because each action forwards `self` and the capture type is known. Give rules with arbitrary actions, unknown captures, or recursive output inference an explicit result type.
 
@@ -153,6 +155,6 @@ fn main() {
 
 The handwritten function works over the same input session. Its unsuccessful match is speculative, so an alternative can try from the original position. `#[consumes_input]` is a contract: a successful external rule must advance the token stream, and the runtime checks it. Do not use the annotation for a parser that may return successfully without consuming an event.
 
-A compiled external rule can also delegate to a compatible parser in another crate. To share grammar source across crates, a library may export a `macro_rules!` wrapper that passes the combined DSL to `parse_it!`. There is not yet a separate cross-crate grammar package/linker system.
+A compiled external rule can also delegate to a compatible parser in another crate. To share grammar source across crates, a library may export a `macro_rules!` wrapper that passes the combined DSL to `parse_it!`.
 
 Next: [Context, parameters, and state](context-state.md).

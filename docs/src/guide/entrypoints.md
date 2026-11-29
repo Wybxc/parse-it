@@ -11,10 +11,10 @@ A grammar describes one language, but different applications need different resu
 | `parse_prefix(source)` | Match the beginning and report the consumed bytes | `Result<Prefix<Output>, Error>` |
 | `parse_stream(&mut state)` | Read one rule from an existing session | `Result<Output, Error>` |
 | `parse_recovering(source)` | Complete parsing with explicit repairs | `ParseReport<Output>` |
-| `parse_syntax(source)` | Keep source structure, trivia and errors | `SyntaxTree` |
-| `parse_syntax_once(source)` | Build a tree in one strict pass | `SyntaxTree` |
+| `parse_syntax(source)` | Keep source structure, trivia and errors, with grammar-defined recovery | `SyntaxTree<'src>` |
+| `parse_syntax_once(source)` | Record a single strict pass | `SyntaxTree<'src>` |
 
-`parse_complete` is an alias for ordinary `parse`. For generated ordinary rules, import `ParseIt` to call its methods. The `check` specialization skips ordinary actions that merely construct values, but it must keep any computations that affect recognition. Handwritten implementations may use the trait's default `check`, which constructs and discards the result.
+For generated ordinary rules, import `ParseIt` to call these methods, including `parse_complete` as an alias for `parse`. The `check` specialization skips ordinary actions that merely construct values and keeps computations that affect recognition. Handwritten implementations may use the trait's default `check`, which constructs and discards the result.
 
 ## Parse more than one item from a session
 
@@ -41,9 +41,9 @@ A lexer event position is distinct from a byte offset. For example, a virtual in
 
 ## Parameters and environments
 
-A public parameterized rule accepts its arguments after the source or stream: `parser.parse(source, count)`. A managed rule uses the method suffix corresponding to its environment: `parse_with_context`, `parse_with_state`, `parse_with_recognition`, or `parse_with` for combinations. Environment arguments come before rule arguments. The equivalent check, prefix, recovery, and syntax methods follow the same convention.
+A public parameterized rule accepts its arguments after the source or stream, as in `parser.parse(source, count)`. A managed rule uses the method suffix corresponding to its environment. Use `parse_with_context`, `parse_with_state`, `parse_with_recognition`, or `parse_with` for combinations. Environment arguments come before rule arguments, in the order context, construction state, recognition state. Prefix, stream, check, recovery, and syntax methods follow the same convention. Generic Rust code can use [`ParseEntry`](../reference/runtime.md#parseentry-for-generic-libraries) to call any of the generated entries through a common trait.
 
-A managed stream begins with `session_with_state(source, &mut state)` or the corresponding suffix and borrows the environment until the session is dropped. Use `parse_stream_with_state` to advance it. Each accepted stream call commits its effects; a failed call rolls back under a transactional policy. A complete entry additionally checks EOF before committing.
+A managed stream begins with `session_with_state(source, &mut state)` or the corresponding suffix and borrows the environment until the session is dropped. To advance it, pass the session and any rule arguments to `parse_stream_with_state`. Each accepted stream call commits its effects. A failed call rolls back under a transactional policy. A complete entry additionally checks EOF before committing.
 
 If a recovery or syntax method may need to retry a move-only argument, pass `replay_argument(|| make_value())`. Cloneable arguments can be supplied directly. A single strict `parse_syntax_once` takes its argument without requiring replay. The [development migration guide](development-migration.md) gives a runnable example.
 
@@ -61,4 +61,4 @@ for diagnostic in tree.diagnostics() {
 
 `is_complete()` says whether the selected parse reached the end; inspect diagnostics to distinguish a valid tree from a recovered one. Even an incomplete tree retains the original source and its terminal diagnostic. Generated syntax methods use recognition for their initial strict pass and typed actions if a recovery pass is needed.
 
-For edits and stable token identities, continue with [Updating a syntax tree after an edit](syntax-edits.md). For generic libraries and handwritten parsers, see the [runtime API reference](../reference/runtime.md).
+For repeated edits, `SyntaxSession` can reuse work before the edit, and `SyntaxTree::reparse_with` can share eligible nodes with any compatible syntax entry. See [Updating a syntax tree after an edit](syntax-edits.md).

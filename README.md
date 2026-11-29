@@ -2,11 +2,11 @@
 
 *A user-friendly, opinionated parser generator for Rust.*
 
-See the [grammar reference](docs/src/reference/grammar.md) and
-[validation guide](docs/src/guide/validation.md) for the runnable grammar
-examples, syntax trees, and benchmark commands. Parse It supports Rust 1.87
-and later. See the [development migration guide](docs/src/guide/development-migration.md)
-for changes to parameterized entries.
+The [Parse It book](docs/src/intros.md) starts with a runnable parser and
+covers grammar composition, recovery, and syntax trees. Parse It supports
+Rust 1.87 and later. Use the
+[development migration guide](docs/src/guide/development-migration.md) to
+update a grammar from an earlier 0.4 snapshot.
 
 ## Example
 
@@ -57,7 +57,10 @@ fn main() {
 
 `ParseIt::parse` checks the complete token stream. Use `parse_prefix` to
 match a prefix and get both the result and the consumed byte range.
-`parse_stream` starts from an existing `ParserState`.
+`parse_stream` starts from an existing `ParserState`. Use `check` for
+recognition, `parse_syntax` for a lossless tree, or
+[`SyntaxSession`](docs/src/guide/syntax-edits.md) to reuse eligible work across
+source edits.
 
 Unbounded repetition (`*` and `+`) requires token progress on each successful
 iteration. A virtual token advances the token index even when no bytes are
@@ -70,11 +73,12 @@ tokens across alternatives and lookahead, so a stateful lexer scans each
 token once per input session. Token and parser outputs can borrow the
 source with `'src`.
 
-The [grammar reference](docs/src/reference/grammar.md) covers captures, spans,
-bounded repetition, semantic predicates, and fallible actions. The
-[migration guide](docs/src/guide/migration.md) describes API changes. The
-[language example](parse-it/examples/language.rs) combines borrowed ASTs,
-included grammar rules, check-only parsing, and error recovery.
+Use [grammar modules and templates](docs/src/guide/composition.md) to reuse
+rules and infer the result of simple forwarding rules. The
+[grammar reference](docs/src/reference/grammar.md) covers captures, spans,
+bounded repetition, predicates, and fallible actions. The
+[validation guide](docs/src/guide/validation.md) includes a Lua 5.4 front end,
+conformance checks, and commands for comparing the lexer backends.
 
 ## Error reporting
 
@@ -91,10 +95,11 @@ and `found(source)` extracts the relevant text when present. Use
 ## Error recovery
 
 Call `parse_recovering` to request a complete parse with grammar-defined
-repairs. It tries a strict parse first. On failure it retries with recovery
-enabled, so semantic actions can run again. Choices keep a matching strict
-alternative and can extend a repetition in that alternative if an item has
-an explicit recovery point. Use `^` to commit the current alternative.
+repairs. It tries a strict parse first and retries with recovery enabled
+when the failure permits repair. Semantic actions can run again during the
+retry. Choices keep a matching strict alternative and can extend a repetition
+in that alternative if an item has an explicit recovery point. Use `^` to
+commit the current alternative.
 
 ```rust
 use parse_it::{parse_it, ParseIt};
@@ -151,11 +156,3 @@ parsing expression grammars. Chumsky provides a Rust reference for explicit
 recovery strategies. [Error Reporting in Parsing Expression Grammars](https://arxiv.org/abs/1405.6646),
 [Syntax Error Recovery in Parsing Expression Grammars](https://arxiv.org/abs/1806.11150),
 [Chumsky recovery](https://docs.rs/chumsky/latest/chumsky/recovery/index.html).
-
-## Planned features
-
-- [x] Parser generation
-- [x] Lexer generation
-- [x] Error reporting
-- [x] Error recovery
-- [x] Grammar lints

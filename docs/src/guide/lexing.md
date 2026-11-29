@@ -66,6 +66,10 @@ On `ifdef`, the identifier rule can match all five characters; the keyword rule 
 
 Longest match is the default. Lexer patterns are regular expressions even when written as ordinary quoted Rust strings. Escape regex metacharacters such as `+` (`r"\+"`) and `.` (`r"\."`). A parser literal such as `"if"`, on the other hand, matches a **whole token lexeme** exactly; it is not a regex. With `CharLexer`, a multi-character keyword is not one token. Use `'i' 'f'` or introduce a lexer that emits the whole word.
 
+## Choose a matcher backend
+
+The default builds a bounded dense DFA on the first use of a lexer rule set in each thread and falls back to Thompson NFA when needed. To move DFA construction into macro expansion, put `#[parse_it(lexer_backend = "embedded")]` on the `#[lexer]` module. This can reduce first-use time for a rule set that fits in the embedded image. Use `"nfa"` to compare the Thompson backend under the same longest-match rules. All three preserve token selection and tie order. See [lexer configuration](../reference/lexer.md#selection-versus-implementation) for fallback and ordered-match behavior.
+
 ## Inspect tokens directly
 
 `LexIt` is the lexer interface. Instead of building a parser you can inspect the token stream, including failures:
@@ -101,6 +105,6 @@ This is often useful for identifiers and raw literals. The original string must 
 
 A lexer rule can include another named lexer or call a sublexer through `lex!(Rule)` or `lex_one!(Rule)`. This is useful for a quoted string, where the rules inside the quotes differ from those outside. A handwritten lexer can implement `LexIt` directly, maintain a mode stack, or emit virtual tokens for indentation. The parser buffers its input events so a speculative alternative does not run the lexer again for the same event.
 
-For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/117a662/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
+For an example of sublexers, see [the lexing example](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/examples/lexing.rs). For exact contracts and configuration, see the [lexer reference](../reference/lexer.md).
 
 Next: [Recursive grammars and expression trees](expressions.md).

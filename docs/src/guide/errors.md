@@ -23,7 +23,7 @@ An `#[label("identifier")]` annotation can give an initial mismatch a domain-spe
 
 A production that does not match is not necessarily a user error. It may simply be the wrong alternative. An `if` predicate returning false is an ordinary rejection; another alternative can still match. A fallible action `=>?` is different: the input has matched the grammar structure, but the conversion or validation failed. For example, converting a string of digits to `u64` may overflow. The error is propagated normally instead of quietly trying an unrelated production. `IntoDiagnostic` is the conversion interface for action errors.
 
-Lexer errors likewise propagate through ordinary choice, optional, and repetition. Explicit recovery can handle a recoverable lexical or semantic failure; a resource limit or unrecoverable lexical failure must not be treated as an ordinary mismatch.
+Lexer errors likewise propagate through ordinary choice, optional, and repetition. Explicit recovery can handle a recoverable lexical or semantic failure. Resource exhaustion, no-progress failures, and unrecoverable lexical errors end the entry without a repair retry.
 
 ## Commit a distinctive alternative
 

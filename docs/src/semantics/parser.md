@@ -12,7 +12,7 @@ Fix a finite token sequence `s` of length `n`. A position `i` is a number from z
 R[p](s, i) : Success(j) | Mismatch
 ```
 
-where a successful `j` satisfies `i <= j <= n`. A mismatch returns no committed cursor. We use a token index rather than a byte offset because virtual tokens can be zero bytes wide. This model leaves out diagnostics, resource limits, lexer errors, semantic values and effects. It is not yet the full runtime.
+where a successful `j` satisfies `i <= j <= n`. A mismatch returns no committed cursor. We use a token index because virtual tokens can be zero bytes wide. This recognition model abstracts over diagnostics, resource limits, lexer errors, semantic values and effects.
 
 For a terminal `a`, `R[a](s,i)` succeeds at `i+1` if the next token matches `a`; otherwise it fails. The expression `empty` succeeds at `i`. The expression `end` succeeds at `i` exactly when `i=n`. These primitives allow us to define more complex grammar expressions without talking about generated Rust code.
 
@@ -108,8 +108,7 @@ Left recursion is outside the simple structural evaluation above. General recurs
 
 The codegen tests include a Core Grammar value interpreter and an independent recognition model. Sampled DSL grammars are compiled as Rust in a downstream crate, then compared with the model and with the unoptimized implementation. The tests exercise sequences, choice, finite and unbounded repeats, lookahead and cuts. There are also tests for specific mutual-recursion derivations.
 
-These tests support the algebraic claims in their respective fragments and help find counterexamples. They are not a machine-checked proof of the complete generator. A useful next step for a proposed law is to state its observational equivalence precisely, prove it in the chosen model, and add a corresponding differential test for the generated implementation.
-
+The differential tests exercise the generated implementation and help find counterexamples. The model below states the precise conditions for laws that also have machine-checked proofs.
 
 ## Typed judgments and machine-checked laws
 
@@ -127,7 +126,7 @@ literal choice, erases unused construction work, and decides whether a rule
 can be memoized, deferred, or replayed after an edit. Opaque Rust code
 contributes a conservative effect.
 
-The [Rocq model](https://github.com/Wybxc/parse-it/blob/117a662/proofs/Grammar.v)
+The [Rocq model](https://github.com/Wybxc/parse-it/blob/081eeff/proofs/Grammar.v)
 machine-checks the capture monoid, capture erasure, typed instantiation,
 pure prefix distribution, dispatch on distinct literal heads, valid memo
 replay, and skipping a failed longest-match continuation. The model is

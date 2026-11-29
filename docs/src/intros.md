@@ -61,10 +61,10 @@ You can start with a character-by-character grammar and introduce a tokenizing l
 
 If you know Rust but have never written a parser, start with [Your first parser](getting-started.md). The learning chapters introduce one concept at a time: first grammar expressions and values, then lexers, recursive trees, composition, state, and errors.
 
-If you are already building a grammar, use the [parser grammar reference](reference/grammar.md) or [runtime API reference](reference/runtime.md) to look up a particular operation. They are not intended as the first chapters of a tutorial.
+If you are already building a grammar, use the [parser grammar reference](reference/grammar.md) or [runtime API reference](reference/runtime.md) to look up a particular operation. For editor work, start with [Updating a syntax tree after an edit](guide/syntax-edits.md). The [validation guide](guide/validation.md) points to larger examples, including the Lua 5.4 front end.
 
 If you are migrating from a released 0.3 version, start with [Migrating from 0.3 to 0.4](guide/migration.md). If you are interested in why the generator behaves as it does, the [semantics chapters](semantics/parser.md) and [Parser Calculus](blog/calculus.md) develop the underlying ideas separately from the usage guide.
 
 ## Version of this book
 
-This edition describes the 0.4 development API at repository revision `117a662`. It requires Rust 1.87 or later. The 0.4 development line is not a claim that a corresponding crate has been published. The next chapter shows how to use the pinned Git revision. Code examples use the API at that revision.
+This edition follows the 0.4 development API at repository revision `081eeff` and requires Rust 1.87 or later. The first tutorial pins that revision to keep its examples reproducible.

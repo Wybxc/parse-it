@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parse` requires complete input. Use `parse_prefix` to accept a prefix.
 - The lexer and parser use input sessions, fallible lexing, and outputs that can borrow from the source.
 - Sequence captures are flat. Typed terminals capture by default. Lexers default to longest match.
-- Standard parsing requires no cloned output. General seed-growing rules continue to use cloneable values.
+- Ordinary parsing and loop-lowered left recursion support move-only outputs. Eager seed growth uses cloneable outputs, and eligible rules can defer construction to return move-only values.
 - Generated syntax entries trace strict recognition and run typed recovery actions when needed.
 - The workspace supports Rust 1.87 and verifies it in CI.
 
@@ -24,11 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Labeled diagnostics, bounded repairs, and lossless syntax trees with token dependencies.
 - Language examples, independent reference and generated-code differential tests, and parsing benchmarks.
 - A shared parser entry protocol and prefix, stream, recovery, and syntax APIs for parameterized and managed rules.
-- Grammar namespaces and imports, associated output projections, and inferred capture shapes for templates.
+- Native grammar modules and imports, `Item::Output` for templates, and output inference for forwarding rules.
 - Edit-aware syntax trees with stable source-token identities and green node sharing.
 - RFC 8259 JSON and CommonMark fenced-block conformance tests.
-
-- Native grammar modules and imports, `Item::Output`, and inferred outputs for forwarding rules.
 - Dense and embedded DFA backends with a Thompson fallback.
 - Prefix computation replay for edited syntax sessions and opt-in deferred AST construction.
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.

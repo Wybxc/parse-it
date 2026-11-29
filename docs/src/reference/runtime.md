@@ -6,23 +6,23 @@ This chapter summarizes the public Rust interfaces used with generated grammars.
 
 | Operation | Return value | Position/effects |
 | --- | --- | --- |
-| `parse` / `parse_complete` | `Result<T, Error>` | Requires complete stream; commits on success |
+| `parse` | `Result<T, Error>` | Requires complete stream and commits on success |
 | `parse_prefix` | `Result<Prefix<T>, Error>` | Matches a prefix and returns consumed range |
 | `parse_stream` | `Result<T, Error>` | Advances an existing session on success |
 | `check` | `Result<(), Error>` | Recognizes complete input; no committed transactional changes |
-| `parse_recovering` | `ParseReport<T>` | Strict pass, then explicit recovery if appropriate |
-| `parse_syntax` | `SyntaxTree<'src>` | Strict recognition trace, then typed recovery if necessary |
-| `parse_syntax_once` | `SyntaxTree<'src>` | Single strict pass |
+| `parse_recovering` | `ParseReport<T>` | Strict value pass, then typed recovery after an eligible failure |
+| `parse_syntax` | `SyntaxTree<'src>` | Strict recognition trace, then typed recovery after an eligible failure |
+| `parse_syntax_once` | `SyntaxTree<'src>` | Single strict recognition trace |
 
-These contracts describe generated entries and the managed transaction policies. `SimpleState` is deliberately not rollback-capable. A handwritten parser may override trait defaults; the default `check` constructs and discards a value. `parse` accepts trailing trivia skipped by the lexer. A successful prefix can leave tokens unread.
+These contracts describe generated entries and the managed transaction policies. `SimpleState` retains speculative changes. A handwritten parser may override trait defaults. The default `check` constructs and discards a value. `parse` accepts trailing trivia skipped by the lexer. A successful prefix can leave tokens unread. No-progress failures, exhausted resource limits, and unrecoverable lexer errors end an attempt without a repair pass.
 
-Ordinary generated rules implement `ParseIt` with `type Lexer: LexIt` and GAT `type Output<'src>`. The trait exposes `parse_stream<'src>(&self, &mut ParserState<'src, Self::Lexer>) -> Result<Self::Output<'src>, Error>`. The output's source lifetime lets it borrow the input. Generated parameterized and managed rules expose inherent convenience methods rather than all sharing the ordinary `ParseIt` implementation.
+Ordinary generated rules implement `ParseIt` with `type Lexer: LexIt` and GAT `type Output<'src>`. The trait exposes `parse_stream<'src>(&self, &mut ParserState<'src, Self::Lexer>) -> Result<Self::Output<'src>, Error>` and `parse_complete` as an alias for `parse`. The output's source lifetime lets it borrow the input. Generated parameterized and managed rules expose the entry modes in the table as inherent methods. All three use the shared `ParseEntry` protocol.
 
-For parameterized entries, append rule arguments after the source (or existing session). For managed entries, use the suffix `_with_context`, `_with_state`, `_with_recognition`, or `_with` when several capabilities are present. Arguments are ordered context, construction state, recognition state, then rule parameters. A corresponding `session_with_state` (or environment suffix) constructs a session that borrows the environment. `replay_argument(factory)` supplies fresh arguments to retrying entry methods; cloneable values may be supplied directly. `parse_syntax_once` accepts a move-only value without retrying.
+For parameterized entries, append rule arguments after the source or existing session. For managed entries, use the suffix `_with_context`, `_with_state`, `_with_recognition`, or `_with` when several capabilities are present. Source-based calls list the context, construction state, and recognition state before the rule parameters, omitting any absent capability. For stream calls, install the environment with `session_with_state` or its equivalent, then pass the session and any rule arguments. `replay_argument(factory)` supplies fresh arguments to retrying methods. Cloneable values may be supplied directly. `parse_syntax_once` accepts a move-only value without retrying.
 
 ## `ParseEntry` for generic libraries
 
-The protocol works over an existing source session and a tuple of value arguments:
+Import `parse_it::parser::ParseEntry` to use the protocol over an existing source session. Arguments are passed as a tuple, including `()` for an entry with no rule arguments.
 
 ```rust,ignore
 pub trait ParseEntry<'src, L: LexIt, E: Environment = (), A = ()> {
@@ -36,7 +36,27 @@ pub trait ParseEntry<'src, L: LexIt, E: Environment = (), A = ()> {
 }
 ```
 
-The `parse_rule` and `recognize_rule` methods evaluate within the caller's speculative transaction. Higher-level helpers (`parse_input`, `parse_prefix_input`, `parse_complete_input`, `check_input`, `recover_input`, `syntax_input`, `syntax_once_input`) manage the corresponding entry boundary. Retry helpers receive an argument-producing closure. Ordinary users need not use this trait. See [entry.rs](https://github.com/Wybxc/parse-it/blob/117a662/parse-it/src/entry.rs) for the complete definition.
+The `parse_rule` and `recognize_rule` methods evaluate within the caller's speculative transaction. Higher-level helpers (`parse_input`, `parse_prefix_input`, `parse_complete_input`, `check_input`, `recover_input`, `syntax_input`, `syntax_once_input`) manage the corresponding entry boundary. Retry helpers receive an argument-producing closure. For example, `check_input` recognizes the remaining stream with a supplied argument and leaves the caller's cursor in place.
+
+```rust
+use parse_it::{parse_it, parser::ParseEntry, CharLexer, ParserState};
+
+parse_it! {
+    #[parser]
+    mod grammar {
+        type Lexer = parse_it::CharLexer;
+        pub Letters(count: usize) -> () { 'a'{count} => (), }
+    }
+}
+
+let input = ParserState::<CharLexer>::new("aaa");
+let rule = grammar::Letters::default();
+assert!(rule.check_input(&input, (3,)).is_ok());
+assert!(rule.check_input(&input, (2,)).is_err());
+assert_eq!(input.offset(), 0);
+```
+
+See [entry.rs](https://github.com/Wybxc/parse-it/blob/081eeff/parse-it/src/entry.rs) for the full trait.
 
 ## Input positions and handwritten parsers
 
@@ -90,10 +110,22 @@ A failed terminal match does not advance the original parser cursor. Checkpoints
 | `JournalState` | Undo operations recorded by `edit` |
 | `DeferredState` | Discard deferred operations; apply them at outermost commit |
 
-Full parsing commits only after its end check. `check` and syntax entries roll back their managed transactions on return according to the policy. Read-only context is fixed for the invocation. Mutable environments use conservative automatic memoization and general seed growth rejects them. See [effects semantics](../semantics/effects.md).
+Full parsing commits only after its end check. `check` and syntax entries roll back their managed transactions on return according to the policy. Read-only context is fixed for the invocation. A mutable environment disables automatic rule memoization. General seed growth requires a grammar without mutable environments. See [effects semantics](../semantics/effects.md).
 
 ## Syntax trees and edits
 
 `SyntaxTree` retains the source, root green node, diagnostics, completion status and dependency ranges. `GreenNode::children()` yields `SyntaxElement` values (node, token, error); `kind()` identifies a rule, including a qualified grammar name for namespaced rules. Leaf spans and token kinds describe matched, virtual, skipped or synthetic source structure. Concatenating the leaves' original source slices reconstructs the source; inserted leaves contribute no bytes.
 
-The consumed range covers accepted events. The inspected range can extend farther, including probes and failed branches. `token_id(&SyntaxToken)` gives an identity only for eligible nonempty matched leaves belonging to that tree. `reparse_with(new_source, old_replaced_span, parser)` validates the edit, reparses, preserves matching source-token IDs and shares qualifying prefix green nodes. Invalid edits or a callback returning a different source produce `SyntaxEditError`. `SyntaxSession` can also reuse validated, effect-free computations before the edit. For runnable examples, see [Updating a syntax tree after an edit](../guide/syntax-edits.md).
+The consumed range covers accepted events. The inspected range can extend farther, including probes and failed branches. `token_id(&SyntaxToken)` gives an identity only for eligible nonempty matched leaves belonging to that tree. Each tree borrows the source from its own revision.
+
+| Operation | Contract |
+| --- | --- |
+| `tree.reparse_with(new_source, replaced, parser)` | Runs the callback for the new source, preserves matching token IDs and shares qualifying prefix nodes |
+| `SyntaxSession::new(parser)` | Starts an editor session for a parser implementing `ParseIt` |
+| `session.parse(source)` | Starts a fresh history and resets the reuse counts |
+| `session.reparse(&previous, new_source, replaced)` | Applies one replacement. Passing the latest tree allows replay from the validated prefix. |
+| `session.reuse()` | Returns `SyntaxReuse { lexer_matches, parser_rules }` for the latest update |
+
+`replaced` is a half-open UTF-8 byte range in the old source. An invalid edit returns `SyntaxEditError::InvalidEdit` and leaves session history intact. A `reparse_with` callback returning a tree for a different source produces `SyntaxEditError::SourceMismatch`.
+
+Rule replay requires a replayable lexer and a successful strict recognition result from an eligible nonrecursive rule without parameters. Generated rules with effectful recognition or a runtime environment, and parser modules with debugging enabled or optimization disabled, use normal rule evaluation. Parameterized and managed entries can use `reparse_with` with a closure. See [Updating a syntax tree after an edit](../guide/syntax-edits.md).

@@ -2,7 +2,7 @@
 
 This guide covers changes within the unreleased 0.4 development line. A project coming from a published 0.3 version should first follow [Migrating from 0.3 to 0.4](migration.md).
 
-The workspace's minimum supported Rust version is 1.87. CI is configured to test stable and 1.87.0. The important API changes in this snapshot concern rules with arguments, syntax construction, and modular grammars.
+The workspace's minimum supported Rust version is 1.87. CI tests stable and 1.87.0.
 
 ## Choose how arguments are supplied
 
@@ -64,8 +64,19 @@ Prefer borrowed arguments when multiple speculative alternatives need the same v
 
 Generated `parse_syntax` and `parse_syntax_once` now trace recognition during the initial strict pass. This lets the parser build a concrete syntax tree without constructing an unnecessary AST. A repair pass may still need to execute typed actions, including recovery fallbacks.
 
-Do not depend on an ordinary AST action running just because a syntax entry was invoked. Move recognition conditions into predicates, fallible actions, or RecognitionState. Use a managed policy for state changes; handwritten `ParseIt` implementations may define their own syntax methods.
+Put conditions that affect matches in predicates, fallible actions, or `RecognitionState` so that recognition modes can evaluate them. Use a managed policy for state changes. Handwritten `ParseIt` implementations may define their own syntax methods.
+
+If your editor already uses `SyntaxTree::reparse_with`, that method still supports managed and parameterized parsers through a closure. With an ordinary entry, use `SyntaxSession` to reuse eligible lexer and parser work across successive edits. See [Updating a syntax tree after an edit](syntax-edits.md).
 
 ## Organize large grammars when it helps
 
-Existing fragments can move into nested `mod` blocks. Mark shared rules or templates `pub` and import them with `use`. The legacy `grammar` and `import` forms remain available. Use `Item::Output` in new templates and omit the result type of a simple forwarding rule when its capture type is known. See [Reusable and modular grammars](composition.md).
+Existing fragments can move into nested `mod` blocks. Mark shared rules or templates `pub` and import them with `use`.
+
+| Earlier DSL | Preferred spelling |
+| --- | --- |
+| `grammar expression { ... }` | `mod expression { ... }` |
+| `import expression::{Expr, Atom};` | `use expression::{Expr, Atom};` |
+| `Output<Item>` in a template's result type | `Item::Output` |
+| `Wrapper -> Type { Inner => self, }` | `Wrapper { Inner => self, }` when the capture type is inferable |
+
+The legacy forms remain available. An unqualified path in a legacy `import` starts at the grammar root. When converting an import inside a nested module, use `self::` or `super::` to name the target from the new lexical scope. See [Reusable and modular grammars](composition.md).

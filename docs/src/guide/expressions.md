@@ -77,7 +77,43 @@ The first production comes before the base case `Term`. If the base case comes f
 
 Left recursion in this expression style makes `1 + 2 + 3` into `Add(Add(1, 2), 3)`. A right-recursive grammar would put the inner tree on the right. For subtraction, associativity can change the numeric result, not just the tree's shape.
 
-If a grammar mixes left and right recursion in the same rule, the result can be less obvious. Prefer separate precedence rules and explicit associativity. General left recursion, including mutual recursion, uses bounded seed growth. General recursion with eager value construction uses cloneable output. The experimental `defer_actions = true` parser option admits move-only outputs for closed, effect-compatible derivations, and the loop-lowered expression form above can move its accumulator directly. See [execution effects](../semantics/effects.md) for the opt-in contract.
+If a grammar mixes left and right recursion in the same rule, the result can be less obvious. Prefer separate precedence rules and explicit associativity. General left recursion, including mutual recursion, uses bounded seed growth. Eager seed growth requires cloneable outputs. The loop-lowered expression form above can move its accumulator directly.
+
+## Defer construction in mutually recursive rules
+
+For eligible mutually recursive rules, `#[parse_it(defer_actions = true)]` lets seed growth store how to construct an output. Once parsing selects the final derivation, it runs the actions needed for that output. Here `Count` owns a value and deliberately omits `Clone`.
+
+```rust
+use parse_it::{parse_it, ParseIt};
+
+pub struct Count(usize);
+
+parse_it! {
+    #[parser]
+    #[parse_it(defer_actions = true)]
+    mod grammar {
+        use super::Count;
+        type Lexer = parse_it::CharLexer;
+
+        pub A -> Count {
+            left:B 'a' => Count(left.0 + 1),
+            'x' => Count(1),
+        }
+        B -> Count {
+            left:A 'b' => Count(left.0 + 1),
+            'y' => Count(1),
+        }
+    }
+}
+
+fn main() {
+    let parser = grammar::A::default();
+    assert!(parser.check("xbaba").is_ok());
+    assert_eq!(parser.parse("xbaba").unwrap().0, 5);
+}
+```
+
+Keep these actions free of observable side effects so their timing can change safely. The compiler selects eligible rules and their dependencies together. See the [left recursion reference](../reference/grammar.md#left-recursion) for the supported fragment.
 
 ## Build an AST or just recognize the input
 

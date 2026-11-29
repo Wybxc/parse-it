@@ -23,7 +23,7 @@ cargo run -p parse-it --example calc
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/117a662/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/081eeff/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -36,7 +36,7 @@ cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --doc
 ```
 
-The first two commands check style and lint regressions. The third runs unit and integration tests and example test targets. The fourth compiles the crate's documentation tests. Book pages are a separate artifact: build them with `mdbook build docs` (mdBook 0.5; optional theme and admonition preprocessors when installed). The existing CI also compiles the development-migration and syntax-edits snippets in a downstream Cargo crate. New tutorial examples should be added to equivalent downstream checks before publication.
+The first two commands check style and lints. The third runs unit and integration tests and example test targets. The fourth runs the crate's rustdoc tests. Build the book with `mdbook build docs` using mdBook 0.5. It uses the optional theme and admonition preprocessors when available. The stable CI job extracts Rust blocks from all book pages and runs the complete examples as doctests in a downstream Cargo crate. Partial DSL fragments are marked `rust,ignore`.
 
 ## Why compare implementations?
 
@@ -88,6 +88,12 @@ lexemes. Nested native grammar modules separate statements and expression
 precedence, and a template supplies left-associative levels. Source
 literals retain their raw spelling. Compilation and static scope checking
 are separate from this syntax front end. [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/manual.html#9)
+
+Run the example on a file to print its AST:
+
+```sh
+cargo run --locked -p parse-it --example lua -- path/to/program.lua
+```
 
 The tests compare the example with `luac -p` from Lua 5.4.9. They cover
 32 official UTF-8 chunks, the 55 valid and invalid combinations generated
@@ -162,9 +168,13 @@ Deferred construction took 0.088 ms and about 1,844 allocations. Peak
 allocation increased from 57,230 to 84,400 bytes.
 
 The editor tests compare 600 successive UTF-8 edits against fresh syntax
-trees. They compare node structure, diagnostics, completion, and a case
-where one lexer decision needs a character beyond the token's span.
+trees, checking node structure, diagnostics and completion. A separate case
+checks invalidation when the lexer inspects beyond a token's matched span.
 Replay statistics count reused computations separately from tree sharing.
+
+```sh
+cargo test --locked -p parse-it --test lex_backends --test incremental --test derivation
+```
 
 ### Machine-checked grammar model
 

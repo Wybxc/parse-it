@@ -86,7 +86,9 @@ For a pure rule the token position and invocation conditions may suffice. A cont
 
 The code generator propagates separate effect sets for value and recognition modes through the rule graph. It distinguishes opaque Rust, context, construction state, recognition state, user failure, dependent operations, cut and repair. These are conservative syntactic summaries; they do not prove the purity of arbitrary Rust. A literal value argument may permit caching when its called rule is otherwise eligible.
 
-Ordinary value mode can reuse safe strict mismatches; recognition mode can reuse successful end positions with diagnostic hints, inspected extents and syntax events when tracing. Memo tables are scoped to an invocation. Mutable environments retain conservative caching restrictions. The code generator does not in general replay arbitrary state deltas or defer every construction action. Memoization is a semantics-preserving optimization only under its stated conditions.
+Within an invocation, ordinary value mode can reuse safe strict mismatches. Recognition mode can reuse successful end positions with diagnostic hints, inspected extents and syntax events when tracing. A mutable environment disables automatic rule memoization.
+
+`SyntaxSession` keeps a separate cache across revisions. It can replay a successful strict rule result in the unchanged prefix if the rule's recognition effects qualify and all events it depended on are still valid. The dependency includes speculative reads and any farther reads by the lexer. See [syntax sessions](../guide/syntax-edits.md#reuse-lexer-selections-and-strict-rule-results).
 
 ## 7. Recursive growth and repair
 
@@ -96,10 +98,10 @@ Recovery makes the choice of candidate particularly important. A strict probe du
 
 Eager seed growth uses cloneable outputs, and general seed growth rejects mutable environments. For common direct left-recursive expression forms, loop lowering moves the accumulating AST. In the opt-in derivation fragment, the cache keeps a shared construction plan and the value phase executes selected plans via an explicit stack.
 
-Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler checks that a rule and all its dependencies use supported grammar operations. Opaque recognition, dependent arguments, state, and recovery prevent this lowering in the affected rules. If a predicate elsewhere needs a deferred value, the emitter builds the value for that dependency before evaluating the predicate.
+Use `#[parse_it(defer_actions = true)]` when ordinary construction actions can be delayed and their discarded executions carry no meaning. The compiler checks that a rule and all its dependencies use the [supported grammar operations](../reference/grammar.md#left-recursion). A module with a runtime environment or debugging enabled keeps eager construction. When a predicate in another rule needs a deferred value, the emitter builds it before evaluating the predicate.
 
 ## 8. Evidence and limits
 
 Tests cover rollback through both kinds of lookahead, failed complete entries, nested transaction policies, committed recovery in recursive components, memo transparency under depth limits, and syntax tracing across overlapping forks. The independent recognition model covers a smaller fragment; the Rust integration tests exercise richer behavior.
 
-A future formal effect algebra could state laws relating the modes and replay operations. At present these are operational contracts backed by tests and conservative analysis, not a complete proof that every possible Rust action satisfies them. See [Examples and validation](../guide/validation.md) for reproduction commands.
+The [Rocq model](parser.md#typed-judgments-and-machine-checked-laws) proves memo transparency when a cached observation equals the result on the same input. Transactional state, recovery and Rust actions are covered by the operational contracts and integration tests above. See [Examples and validation](../guide/validation.md) for reproduction commands.

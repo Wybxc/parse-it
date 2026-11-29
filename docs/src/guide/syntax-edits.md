@@ -60,30 +60,49 @@ For this reason the tree tracks both **consumed** and **inspected** event ranges
 
 ## Reuse lexer selections and strict rule results
 
-`SyntaxTree::reparse_with` builds a fresh tree through its callback and then shares eligible syntax nodes. For repeated edits, `SyntaxSession` can also skip lexer matcher transitions and successful, effect-free rule evaluations in the unchanged prefix.
+`SyntaxTree::reparse_with` builds a fresh tree through its callback and then shares eligible syntax nodes. For repeated edits with an ordinary `ParseIt` entry, `SyntaxSession` can also skip matcher transitions and reuse successful strict rule results in the unchanged prefix.
 
 ```rust
 use parse_it::{parse_it, ParseIt, Span, SyntaxSession};
 
 parse_it! {
+    #[lexer]
+    #[parse_it(replay_lexer = true)]
+    mod lex {
+        pub Tokens -> () {
+            r"\s+" => continue,
+            r"[ab;]" => (),
+        }
+    }
+
     #[parser]
     mod grammar {
-        type Lexer = parse_it::CharLexer;
-        pub Document -> () { Item+ => (), }
-        Item -> () { ['a' | 'b'] => (), }
+        type Lexer = super::lex::Tokens;
+        pub Document -> () { Item* => (), }
+        Item -> () { ['a' | 'b'] Expect<';'> => (), }
     }
 }
 
-let parser = grammar::Document::default();
-let mut session = SyntaxSession::new(parser);
-let before = session.parse("aaab");
-let after = session.reparse(&before, "aaaa", Span { start: 3, end: 4 }).unwrap();
-assert_eq!(after.root(), parser.parse_syntax("aaaa").root());
-assert!(session.reuse().parser_rules > 0);
+fn main() {
+    let parser = grammar::Document::default();
+    let mut session = SyntaxSession::new(parser);
+    let before = session.parse("a; a; a; a; a;");
+
+    let source = "a; a; a; a; b;";
+    let after = session.reparse(&before, source, Span { start: 12, end: 13 }).unwrap();
+    let fresh = parser.parse_syntax(source);
+    assert_eq!(after.root(), fresh.root());
+    assert_eq!(after.diagnostics(), fresh.diagnostics());
+    assert!(after.is_complete());
+    assert!(session.reuse().lexer_matches > 0);
+    assert!(session.reuse().parser_rules > 0);
+}
 ```
 
-The compiler selects strict recognition rules eligible for replay. The lexer must produce the same events and effects for the same validated prefix. `CharLexer` supports this by default. A generated lexer with repeatable actions may opt in with `#[parse_it(replay_lexer = true)]`. An ordinary handwritten lexer uses full evaluation unless it implements the `LexIt::REPLAYABLE` contract.
+Start a history with `session.parse(source)`, then pass each returned tree to the next `reparse` call. A tree from another history starts fresh evaluation. `reuse()` reports lexer selections and rule evaluations saved during the latest update. These counts are separate from token IDs and shared green nodes.
 
-Prefix validity covers the farthest byte lexing inspected as well as the parser's speculative event range. Lexer actions run again when the buffer needs their token values. Recovery and opaque rule effects keep their normal evaluation. The tree representation keeps absolute positions, and shifted, source-backed suffix leaves can keep token IDs through the existing edit API.
+The compiler selects rules whose strict recognition results can be replayed. `CharLexer` supports replay by default. For a generated lexer, the opt-in attribute is a promise that its actions and sublexers reproduce the same events and effects on the same prefix. Lexer actions run again when the buffer needs their token values. See the [lexer reference](../reference/lexer.md#replay-across-source-edits) for the contract.
+
+An edit invalidates computations whose inspected ranges cross the edit, even when their consumed text is unchanged. Recovery and rules that depend on opaque recognition effects are evaluated normally. The changed suffix is evaluated again, and matching suffix leaves can still retain their token IDs through the tree edit API.
 
 For the underlying ideas, see [Incremental Packrat Parsing](https://ohmjs.org/pubs/sle2017/incremental-packrat-parsing.pdf) and [Fast Incremental PEG Parsing](https://people.seas.harvard.edu/~chong/abstracts/YedidiaC2021.html).
