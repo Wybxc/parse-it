@@ -76,7 +76,12 @@ first success creates a seed, including a zero-width success. Later successes
 replace it only after consuming strictly more tokens. Equal-width results
 retain the earlier value. A committed or fatal failure ends growth for that
 member. Intermediate seeds are confined to the active group invocation, and
-only its final entry result is memoized. Cycles through lookahead are rejected.
+only its final entry result is memoized. Completed entries include the calling
+rule depth so a memo hit observes the same depth limit as a fresh evaluation.
+In a recovering parse, each candidate still prefers a matching strict
+alternative. A strict choice probe in the current growth round can extend an
+active recovery seed without performing additional repairs. Cycles through
+lookahead are rejected.
 
 Seed-growing actions and external parsers can run multiple times. Use
 side-effect-free code and cloneable output for these rules. The compiler

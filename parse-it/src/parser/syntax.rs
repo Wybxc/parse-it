@@ -120,6 +120,7 @@ impl<'src> SyntaxTree<'src> {
         let mut builder = TreeBuilder {
             stack: vec![Frame::new("<source>")],
             offset: 0,
+            last_token: None,
         };
         for event in events {
             match event {
@@ -132,11 +133,7 @@ impl<'src> SyntaxTree<'src> {
                         .finish(dependency);
                     builder.push(SyntaxElement::Node(node));
                 }
-                Event::Token(token) => {
-                    builder.fill(token.span.start, SyntaxTokenKind::Trivia);
-                    builder.offset = builder.offset.max(token.span.end);
-                    builder.push(SyntaxElement::Token(token));
-                }
+                Event::Token(token) => builder.token(token),
                 Event::Error(error) => builder.push(SyntaxElement::Error(error)),
             }
         }
@@ -201,6 +198,7 @@ impl Frame {
 struct TreeBuilder {
     stack: Vec<Frame>,
     offset: usize,
+    last_token: Option<TokenIndex>,
 }
 
 impl TreeBuilder {
@@ -210,6 +208,26 @@ impl TreeBuilder {
             .expect("source node is open")
             .children
             .push(element);
+    }
+
+    fn token(&mut self, mut token: SyntaxToken) {
+        if let Some(index) = token.index {
+            if self.last_token.is_some_and(|previous| index <= previous) {
+                return;
+            }
+            self.last_token = Some(index);
+        }
+        // A handwritten parser can advance to a fork that began before its
+        // current cursor. Earlier events may therefore already cover bytes.
+        if token.span.start < token.span.end {
+            if token.span.end <= self.offset {
+                return;
+            }
+            token.span.start = token.span.start.max(self.offset);
+        }
+        self.fill(token.span.start, SyntaxTokenKind::Trivia);
+        self.offset = self.offset.max(token.span.end);
+        self.push(SyntaxElement::Token(token));
     }
 
     fn fill(&mut self, end: usize, kind: SyntaxTokenKind) {

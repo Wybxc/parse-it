@@ -183,6 +183,7 @@ pub struct ParserState<'src, L: LexIt, E: Environment = ()> {
     position: Checkpoint,
     effects: ParseEffects,
     recovering: bool,
+    recovery_seed: Option<(TokenIndex, usize)>,
     tracing: bool,
     depth: usize,
     limits: ResourceLimits,
@@ -222,6 +223,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             position,
             effects: ParseEffects::default(),
             recovering: false,
+            recovery_seed: None,
             tracing: false,
             depth: 0,
             limits,
@@ -433,6 +435,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
             position: self.position,
             effects: ParseEffects::default(),
             recovering: self.recovering,
+            recovery_seed: self.recovery_seed,
             tracing: self.tracing,
             depth: self.depth,
             limits: self.limits,
@@ -620,6 +623,19 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
 
     pub(crate) fn is_recovering(&self) -> bool {
         self.recovering
+    }
+
+    pub(crate) fn enter_seed_growth(&mut self) {
+        if self.recovering {
+            self.recovery_seed = Some((self.position.index, self.repair_snapshot()));
+        }
+    }
+
+    pub(crate) fn sees_recovering_seed(&self) -> bool {
+        // A strict choice probe can extend the active seed while forbidding
+        // new repairs. A different cursor or repair history starts a new rule.
+        !self.recovering
+            && self.recovery_seed == Some((self.position.index, self.repair_snapshot()))
     }
 
     pub(crate) fn is_tracing(&self) -> bool {
@@ -1141,6 +1157,7 @@ impl<'src, L: LexIt, E: Environment> ParserState<'src, L, E> {
     ) -> Result<(), Failure> {
         let mut fork = self.fork();
         fork.recovering = false;
+        fork.recovery_seed = None;
         parser(&mut fork)
             .map(|_| ())
             .map_err(|failure| fork.resolve(failure).without_commit())

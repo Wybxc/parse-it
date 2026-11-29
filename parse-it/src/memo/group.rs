@@ -2,9 +2,9 @@ use std::cell::{Cell, RefCell};
 
 use rustc_hash::FxHashMap;
 
-use crate::{effects::Environment, ErrorKind, Failure, LexIt, ParserState};
+use crate::{effects::Environment, Failure, LexIt, ParserState};
 
-use super::{Key, Parsed};
+use super::{can_cache, FinishedKey, Key, MemoResult, Parsed};
 
 /// Growth shared by the mutually left-recursive rules of one component.
 #[doc(hidden)]
@@ -37,17 +37,12 @@ impl Growth<'_> {
     }
 }
 
-fn key<L: LexIt, E: Environment>(state: &ParserState<'_, L, E>) -> Key {
-    (
-        state.cursor(),
-        state.is_recovering(),
-        state.repair_snapshot(),
-    )
-}
-
 impl RecursionGroup {
     pub fn is_active<L: LexIt, E: Environment>(&self, state: &ParserState<'_, L, E>) -> bool {
-        self.active.borrow().contains_key(&key(state))
+        let active = self.active.borrow();
+        Key::new(state)
+            .active_keys(state)
+            .any(|key| active.contains_key(&key))
     }
 
     pub fn parse<'src, L: LexIt, E: Environment, T: Clone>(
@@ -63,17 +58,22 @@ impl RecursionGroup {
             !E::TRANSACTIONAL,
             "memoized rules require a read-only environment"
         );
-        let key = key(state);
-        if let Some(active) = self.active.borrow_mut().get_mut(&key) {
+        let key = Key::new(state);
+        let mut active = self.active.borrow_mut();
+        if let Some(active_key) = key.active_keys(state).find(|key| active.contains_key(key)) {
+            let active = active.get_mut(&active_key).unwrap();
             if !active.demanded[member] {
                 active.demanded[member] = true;
                 active.count += 1;
             }
-            return memo.replay(state, active.id);
+            let id = active.id;
+            return memo.replay(state, id);
         }
+        drop(active);
 
-        if let Some(result) = memo.finished.borrow().get(&key).cloned() {
-            return apply(state, result);
+        let finished = key.completed(state);
+        if let Some(result) = memo.finished.borrow().get(&finished).cloned() {
+            return result.map(|parsed| parsed.apply(state));
         }
 
         let id = self.next_id.get();
@@ -106,20 +106,18 @@ impl RecursionGroup {
             .unwrap_or_else(|| Err(state.error().into()));
         cleanup(&growth);
         self.active.borrow_mut().remove(&key);
-        if !state.is_tracing()
-            && !matches!(&result, Err(failure) if failure.error().kind() == ErrorKind::ResourceLimit)
-        {
-            memo.finished.borrow_mut().insert(key, result.clone());
+        if can_cache(state, &result) {
+            memo.finished.borrow_mut().insert(finished, result.clone());
         }
-        apply(state, result)
+        result.map(|parsed| parsed.apply(state))
     }
 }
 
 /// Typed seeds and completed invocations of one rule in a recursive component.
 #[doc(hidden)]
 pub struct GroupMemo<T> {
-    seeds: RefCell<FxHashMap<usize, Result<Parsed<T>, Failure>>>,
-    finished: RefCell<FxHashMap<Key, Result<Parsed<T>, Failure>>>,
+    seeds: RefCell<FxHashMap<usize, MemoResult<T>>>,
+    finished: RefCell<FxHashMap<FinishedKey, MemoResult<T>>>,
 }
 
 impl<T> Default for GroupMemo<T> {
@@ -140,7 +138,7 @@ impl<T: Clone> GroupMemo<T> {
         if let Some(result) = self.seeds.borrow().get(&id).cloned() {
             return match result {
                 Err(Failure::Mismatch(_)) => Err(state.error().into()),
-                other => apply(state, other),
+                other => other.map(|parsed| parsed.apply(state)),
             };
         }
         Err(state.error().into())
@@ -164,6 +162,7 @@ impl<T: Clone> GroupMemo<T> {
                 return true;
             }
         };
+        fork.enter_seed_growth();
         let result = parser(&mut fork).map_err(|failure| fork.resolve(failure));
         let mut seeds = self.seeds.borrow_mut();
         match result {
@@ -220,13 +219,4 @@ impl<T: Clone> GroupMemo<T> {
     pub fn clear(&self, growth: &Growth<'_>) {
         self.seeds.borrow_mut().remove(&growth.id);
     }
-}
-
-fn apply<L: LexIt, E: Environment, T>(
-    state: &mut ParserState<'_, L, E>,
-    result: Result<Parsed<T>, Failure>,
-) -> Result<T, Failure> {
-    let parsed = result?;
-    state.apply(parsed.end, parsed.effects);
-    Ok(parsed.value)
 }

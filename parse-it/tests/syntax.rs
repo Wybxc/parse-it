@@ -1,5 +1,14 @@
 use parse_it::{parse_it, GreenNode, ParseIt, SyntaxElement, SyntaxToken, SyntaxTokenKind};
 
+fn overlapping_fork(input: &mut parse_it::ParseInput<'_>) -> Result<(), parse_it::Failure> {
+    let mut fork = input.fork();
+    fork.parse_char('é')?;
+    fork.parse_char('b')?;
+    input.parse_char('é')?;
+    input.advance_to(&fork);
+    Ok(())
+}
+
 parse_it! {
     #[lexer]
     mod lexer {
@@ -8,6 +17,13 @@ parse_it! {
             r"\p{Alphabetic}+" => (),
             r"[();!?]" => (),
         }
+    }
+
+    #[parser]
+    mod external {
+        type Lexer = parse_it::CharLexer;
+        extern parser Overlap -> () = super::overlapping_fork;
+        pub Entry -> () { Overlap => (), }
     }
 
     #[parser]
@@ -143,4 +159,20 @@ fn seed_replay_preserves_rule_events_and_inspection_ranges() {
     };
     assert_eq!(chain.dependency().consumed.end.get(), 3);
     assert_eq!(chain.dependency().inspected.end.get(), 4);
+}
+
+#[test]
+fn advancing_a_handwritten_parser_over_an_overlapping_fork_keeps_each_byte_once() {
+    let source = "éb";
+    let tree = external::Entry::default().parse_syntax(source);
+    assert!(tree.is_complete());
+    let mut tokens = Vec::new();
+    leaves(tree.root(), &mut tokens, &mut Vec::new(), &mut 0);
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| &source[token.span.start..token.span.end])
+            .collect::<String>(),
+        source
+    );
 }

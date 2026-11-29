@@ -420,7 +420,7 @@ impl Rule {
         } else if self.iterative_prefix != 0 {
             emitter.iterate(self, &state)
         } else {
-            emitter.node(&self.body, &state, !self.left_recursive)
+            emitter.node(&self.body, &state, true)
         };
         let recovery = self.recovery.as_ref().filter(|_| !checking);
         let recovery_point = recovery.is_some();
