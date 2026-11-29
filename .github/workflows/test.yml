@@ -62,3 +62,12 @@ jobs:
           cargo test --locked -p parse-it --example language fuzz_utf8
       - name: Run documentation tests
         run: cargo test --locked --workspace --all-features --doc
+
+      - name: Test the guide snippets
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo build --locked -p parse-it --lib
+          for guide in development-migration syntax-edits; do
+            rustdoc --edition=2021 --test "docs/src/guide/$guide.md" \
+              --extern parse_it=target/debug/libparse_it.rlib -L dependency=target/debug/deps
+          done

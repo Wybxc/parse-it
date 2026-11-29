@@ -534,6 +534,45 @@ mod tests {
     }
 
     #[test]
+    fn memoization_distinguishes_literal_and_opaque_value_arguments() {
+        let Program { mut mods } = syn::parse2(quote::quote! {
+            #[parser]
+            mod memo {
+                type Lexer = parse_it::CharLexer;
+
+                fn argument() -> char { 'a' }
+
+                pub Entry -> () {
+                    Constant 'b' => (),
+                    Constant 'c' => (),
+                    Opaque 'd' => (),
+                    Opaque 'e' => (),
+                }
+                Constant -> () { Leaf('a') => (), }
+                Opaque -> () { Leaf(argument()) => (), }
+                Leaf(_argument: char) -> () { 'a' => (), }
+            }
+        })
+        .unwrap();
+        let Mod::Parser(parser) = mods.pop().unwrap() else {
+            panic!("expected a parser");
+        };
+        let grammar = parser.compile().unwrap();
+        let policy = |name: &str| {
+            grammar
+                .rules
+                .iter()
+                .find(|rule| rule.name == name)
+                .unwrap()
+                .memo
+        };
+        assert!(policy("Constant").emit_failures);
+        assert!(policy("Constant").check_results);
+        assert!(!policy("Opaque").emit_failures);
+        assert!(!policy("Opaque").check_results);
+    }
+
+    #[test]
     fn interpreter_and_generated_rust_agree_on_short_inputs() {
         fn walk(prefix: &mut String, depth: usize, compare: &mut impl FnMut(&str)) {
             compare(prefix);

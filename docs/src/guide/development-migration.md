@@ -31,12 +31,14 @@ parse_it! {
     }
 }
 
-let parser = grammar::Word::default();
-assert!(parser.parse_syntax_once("a;", Owned(3)).is_complete());
-assert_eq!(
-    parser.parse_recovering("a", replay_argument(|| Owned(3))).output,
-    Some(Owned(3))
-);
+fn main() {
+    let parser = grammar::Word::default();
+    assert!(parser.parse_syntax_once("a;", Owned(3)).is_complete());
+    assert_eq!(
+        parser.parse_recovering("a", replay_argument(|| Owned(3))).output,
+        Some(Owned(3))
+    );
+}
 ```
 
 A named capture can move into `Rule(value)`, lend a reference with
