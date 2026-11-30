@@ -5,13 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0]
+## [Unreleased]
+
+### 0.4.0 highlights
 
 Parse It 0.4 introduces a typed grammar DSL with flat captures, grammar templates
 and modules, and outputs that can borrow from their source. It also adds
 check-only parsing, transactional parsing state, and lossless syntax trees.
 
-### Changed
+### Migration and compatibility
 
 - `parse` requires complete input. Use `parse_prefix` to accept a prefix.
 - The lexer and parser use input sessions, fallible lexing, and outputs that can borrow from the source.
@@ -24,7 +26,7 @@ check-only parsing, transactional parsing state, and lossless syntax trees.
 - Generated syntax entries trace strict recognition and run typed recovery actions when needed.
 - The workspace supports Rust 1.87 and verifies it in CI.
 
-### Added
+### Core capabilities
 
 - Core Grammar capture and execution semantics, grammar templates, value parameters, file fragments, and external parsers.
 - Read-only context, transactional construction and recognition state, and a specialized syntax check.
@@ -40,7 +42,7 @@ check-only parsing, transactional parsing state, and lossless syntax trees.
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
 - CommonMark ATX heading checks and optional Rocq checking from the semantics chapters.
 
-### Fixed
+### Correctness
 
 - Erased captures still supply values needed by recognition inside the erased expression.
 - The published `left_rec` interface accepts `Memo<Cursor, Option<T>>`.

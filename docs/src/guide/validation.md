@@ -37,7 +37,7 @@ cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --doc
 ```
 
-The first two commands check style and lints. The third runs unit and integration tests and example test targets. The fourth runs the crate's rustdoc tests. Build the book with `mdbook build docs` using mdBook 0.5. It uses the optional theme and admonition preprocessors when available. The stable CI job extracts Rust blocks from all book pages and runs the complete examples as doctests in a downstream Cargo crate. Partial DSL fragments are marked `rust,ignore`.
+The first two commands check style and lints. The third runs unit and integration tests and example test targets. The fourth runs the crate's rustdoc tests. Build the book with `mdbook build docs` using mdBook 0.5. It uses the optional theme and admonition preprocessors when available. The stable CI job extracts Rust blocks from the README and all book pages and runs the complete examples as doctests in a downstream Cargo crate. Partial DSL fragments are marked `rust,ignore`.
 
 ## Why compare implementations?
 
@@ -291,6 +291,13 @@ The measurements describe this machine and workload. To repeat the
 runtime comparison, run `PARSE_IT_BENCH_CASES=60 cargo bench --locked
 -p parse-it --bench parsing` in both checkouts.
 [Comparison baseline](https://github.com/Wybxc/parse-it/commit/cdda378).
+
+### 0.4 release baseline
+
+The release baseline compares strict list parsing, lexer throughput, JSON,
+recovery, and syntax edits with a full tree traversal. It includes memory,
+clean build times, and conditions for reproducing the measurements.
+[0.4.0 release readiness](https://github.com/Wybxc/parse-it/blob/parse-it-v0.4.0/docs/release-readiness.md#performance-baseline).
 
 ### Machine-checked grammar model
 

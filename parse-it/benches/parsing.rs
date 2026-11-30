@@ -5,7 +5,9 @@ use std::{
     time::Instant,
 };
 
-use parse_it::{parse_it, LexIt, LexerState, ParseIt, Span, SyntaxSession};
+use parse_it::{
+    parse_it, LexIt, LexerState, ParseIt, Span, SyntaxElement, SyntaxSession, SyntaxTree,
+};
 
 #[allow(dead_code)]
 #[path = "../examples/json.rs"]
@@ -163,6 +165,27 @@ fn measure<T>(name: &str, count: usize, mut parse: impl FnMut() -> T) {
     );
 }
 
+fn walk_syntax(tree: &SyntaxTree<'_>) -> (usize, usize, usize) {
+    let mut pending = vec![tree.root().as_ref()];
+    let mut rules = 0;
+    let mut tokens = 0;
+    let mut covered = 0;
+    while let Some(node) = pending.pop() {
+        rules += 1;
+        for child in node.children() {
+            match child {
+                SyntaxElement::Node(node) => pending.push(node),
+                SyntaxElement::Token(token) => {
+                    tokens += 1;
+                    covered += token.span.end - token.span.start;
+                }
+                SyntaxElement::Error(_) => {}
+            }
+        }
+    }
+    (rules, tokens, covered)
+}
+
 fn main() {
     if cfg!(debug_assertions) {
         return;
@@ -243,6 +266,33 @@ fn main() {
         session.reuse()
     });
     assert_eq!(relocated.root(), fresh.root());
+
+    // Start new histories before measuring edits whose result is fully visited.
+    let mut session = SyntaxSession::new(parser);
+    let mut relocated = session.parse(&before);
+    let mut fresh = parser.parse_syntax(&before);
+    measure("syntax/full + walk", count, || {
+        walk_syntax(&parser.parse_syntax(black_box(&after)))
+    });
+    measure("syntax/fresh edit + walk", count, || {
+        let (next, replaced) = replacement(fresh.source());
+        fresh = fresh
+            .reparse_with(black_box(next), replaced, |source| {
+                parser.parse_syntax(source)
+            })
+            .unwrap();
+        walk_syntax(&fresh)
+    });
+    measure("syntax/reloc edit + walk", count, || {
+        let (next, replaced) = replacement(relocated.source());
+        relocated = session
+            .reparse(&relocated, black_box(next), replaced)
+            .unwrap();
+        walk_syntax(&relocated)
+    });
+    assert_eq!(relocated.root(), fresh.root());
+    assert_eq!(relocated.diagnostics(), fresh.diagnostics());
+    assert_eq!(walk_syntax(&relocated), walk_syntax(&fresh));
 
     measure("json/parse", count, || {
         json.parse(black_box(&document)).unwrap()

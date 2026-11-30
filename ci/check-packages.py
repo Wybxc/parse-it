@@ -47,19 +47,58 @@ def run(cargo, *args, cwd, capture=False, env=None):
     ).stdout
 
 
+def check_macro_diagnostics(cargo, consumer, target, env):
+    grammar = consumer / "src" / "grammar"
+    (grammar / "rejected.pit").write_text(
+        "type Lexer = parser_runtime::CharLexer;\n"
+        "pub Broken -> () { DoesNotExist => (), }\n"
+    )
+    binary = consumer / "src" / "bin"
+    binary.mkdir()
+    (binary / "invalid.rs").write_text("""use parser_runtime::parse_it;
+
+parse_it! {
+    #[parser]
+    #[parse_it(crate = "::parser_runtime")]
+    #[path = "src/grammar/rejected.pit"]
+    mod rejected;
+}
+
+parse_it! {
+    #[lexer]
+    #[parse_it(crate = "::parser_runtime")]
+    mod lex {
+        pub Tokens -> () { r"[" => (), }
+    }
+}
+
+fn main() {}
+""")
+    command = [*cargo, "check", "--locked", "--bin", "invalid", "--target-dir", str(target)]
+    print("+", *command, flush=True)
+    result = subprocess.run(command, cwd=consumer, env=env, capture_output=True, text=True)
+    assert result.returncode != 0, "invalid parser and lexer must fail to compile"
+    assert "proc macro panicked" not in result.stderr, result.stderr
+    for diagnostic in ("rejected.pit", "Parser `DoesNotExist` not found", "invalid lexer regex"):
+        assert diagnostic in result.stderr, result.stderr
+    print("File-backed parser and invalid lexer report DSL errors through rustc.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--msrv-bin", type=Path, help="Use an unpacked Rust 1.87.0 toolchain")
     args = parser.parse_args()
     env = os.environ.copy()
-    msrv = ["cargo", "+1.87.0"]
+    msrv_cargo = ["cargo", "+1.87.0"]
+    msrv_rustc = ["rustc", "+1.87.0"]
     if args.msrv_bin:
         bin_dir = args.msrv_bin.resolve()
-        msrv = [str(bin_dir / "cargo")]
+        msrv_cargo = [str(bin_dir / "cargo")]
+        msrv_rustc = [str(bin_dir / "rustc")]
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-    assert run(msrv, "--version", cwd=ROOT, capture=True, env=env).startswith("cargo 1.87.0 ")
-    assert run(["rustc", "+1.87.0"] if not args.msrv_bin else ["rustc"],
-               "--version", cwd=ROOT, capture=True, env=env).startswith("rustc 1.87.0 ")
+    for tool in (msrv_cargo, msrv_rustc):
+        version = run(tool, "--version", cwd=ROOT, capture=True, env=env)
+        assert version.split()[1] == "1.87.0", version
 
     release = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     expected_files = {}
@@ -113,8 +152,11 @@ def main():
             assert not (consumer / "Cargo.lock").exists()
             # The three patches come from the tarballs. All other dependencies resolve
             # from crates.io using the downstream edition's default resolver.
-            run(msrv, "run", "--target-dir", str(directory / "msrv-target"), cwd=consumer, env=env)
-            run(msrv, "tree", "--locked", cwd=consumer, env=env)
+            msrv_target = directory / "msrv-target"
+            run(msrv_cargo, "run", "--target-dir", str(msrv_target), cwd=consumer, env=env)
+            run(msrv_cargo, "tree", "--locked", cwd=consumer, env=env)
+            if edition == "2021":
+                check_macro_diagnostics(msrv_cargo, consumer, msrv_target, env)
 
 
 if __name__ == "__main__":
