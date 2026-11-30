@@ -90,4 +90,4 @@ explicit capture marker is written in the argument. An erased expression
 can retain its own values long enough to supply recognition dependencies.
 
 The Rocq model covers the pure capture laws above. The generated Rust tests
-exercise these boundaries directly. [Composition tests](https://github.com/Wybxc/parse-it/blob/dc8f25f/parse-it/tests/composition.rs).
+exercise these boundaries directly. [Composition tests](https://github.com/Wybxc/parse-it/blob/parse-it-v0.4.0/parse-it/tests/composition.rs).

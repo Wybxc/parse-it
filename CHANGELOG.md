@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0]
+
+Parse It 0.4 introduces a typed grammar DSL with flat captures, grammar templates
+and modules, and outputs that can borrow from their source. It also adds
+check-only parsing, transactional parsing state, and lossless syntax trees.
 
 ### Changed
 
@@ -30,12 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A shared parser entry protocol and prefix, stream, recovery, and syntax APIs for parameterized and managed rules.
 - Native grammar modules and imports, `Item::Output` for templates, and output inference for forwarding rules.
 - File modules with `mod name;` and crate-relative `#[path]`, and a shared `with_limits` adapter for generated ordinary entries.
-- Edit-aware syntax trees with stable source-token identities and green node sharing.
 - RFC 8259 JSON and CommonMark fenced-block conformance tests.
 - Dense and embedded DFA backends with a Thompson fallback.
-- Prefix computation replay for edited syntax sessions and opt-in deferred AST construction.
-- `defer_actions = "auto"` selects eligible construction plans for general recursive components whose outputs may be expensive to clone.
-- Demand-driven construction through structured captures, value arguments and named predicates. Eligible character-stream syntax rules can be relocated beyond an edit.
 - Automatic lexer replay for repeatable actions and one priority lookup per selected dense DFA match.
 - A Lua 5.4 source front end, a machine-checked grammar model, and a token-equivalent Logos benchmark.
 - CommonMark ATX heading checks and optional Rocq checking from the semantics chapters.
@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memo hits preserve depth limits, diagnostics, and tracked syntax reads.
 - Overlapping fork commits leave each byte of the original source in a lossless tree once.
 - Longest-match lexing tabulates failed continuations to avoid rescanning a shared nonaccepting tail.
+
+### Experimental
+
+- `SyntaxSession` can reuse eligible lexer and parser results, share green nodes,
+  and preserve source-token identities across edits. Suffix rule relocation is
+  available for qualified character streams.
+- `defer_actions` enables typed construction plans for eligible rules. The
+  `"auto"` setting selects plans for certain seed-growing components.
 
 See the [0.3 to 0.4 migration guide](docs/src/guide/migration.md).
 

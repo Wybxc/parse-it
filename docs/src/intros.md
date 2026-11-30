@@ -67,4 +67,4 @@ If you are migrating from a released 0.3 version, start with [Migrating from 0.3
 
 ## Version of this book
 
-This edition follows the 0.4 development API at repository revision `dc8f25f` and requires Rust 1.87 or later. The first tutorial pins that revision to keep its examples reproducible.
+This book covers Parse It 0.4.0 and requires Rust 1.87 or later. [Rust API documentation](https://docs.rs/parse-it/0.4.0).

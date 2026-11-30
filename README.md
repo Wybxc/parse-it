@@ -2,56 +2,94 @@
 
 *A user-friendly, opinionated parser generator for Rust.*
 
-The [Parse It book](docs/src/intros.md) starts with a runnable parser and
-covers grammar composition, recovery, and syntax trees. Parse It supports
-Rust 1.87 and later.
+Define lexers and grammars in Rust. Generate typed parsers that can borrow from
+the source, recover from errors, and retain the original text in a syntax tree.
+
+## Installation
+
+Parse It 0.4 supports Rust 1.87 and later. Follow the [Parse It book](docs/src/intros.md)
+for a first parser or the [migration guide](docs/src/guide/migration.md) for the
+upgrade from 0.3. [Rust API documentation](https://docs.rs/parse-it/0.4.0).
+
+```sh
+cargo add parse-it
+```
 
 ## Example
 
-```rust
-use parse_it::{ParseIt, parse_it};
+This small configuration language parses named settings and left-associative
+addition. The AST borrows names from the source and keeps integer literals as
+checked Rust values. One grammar template handles the list of settings.
 
-#[derive(Debug, Clone)]
-pub enum Instr {
-    Left,
-    Right,
-    Incr,
-    Decr,
-    Read,
-    Write,
-    Loop(Vec<Self>),
+```rust
+use parse_it::{parse_it, ParseIt};
+
+pub enum Token<'src> {
+    Name(&'src str),
+    Number(&'src str),
+    Punctuation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Expr<'src> {
+    Name(&'src str),
+    Number(u32),
+    Add(Box<Self>, Box<Self>),
 }
 
 parse_it! {
+    #[lexer]
+    mod lex {
+        use super::Token;
+
+        pub Tokens -> Token<'src> {
+            r"\s+" => continue,
+            r"[a-z_][a-z_0-9]*" => Token::Name(self),
+            r"[0-9]+" => Token::Number(self),
+            r"[+=();]" => Token::Punctuation,
+        }
+    }
+
     #[parser]
-    mod parse {
-        use super::Instr;
+    mod grammar {
+        use super::{Expr, Token};
 
-        type Lexer = parse_it::CharLexer;
+        type Lexer = super::lex::Tokens;
 
-        pub Brainfuck -> Vec<Instr> {
-            Primitive* => self,
+        pub Config -> Vec<(&'src str, Expr<'src>)> { Entries<Setting> => self, }
+
+        Entries<Item> -> Vec<Item::Output> { SeparatedTrailing<Item, ';'> => self, }
+        Setting -> (&'src str, Expr<'src>) { Token::Name(name) '=' ^ value:Sum => (name, value), }
+
+        Sum -> Expr<'src> {
+            lhs:Sum '+' ^ rhs:Atom => Expr::Add(Box::new(lhs), Box::new(rhs)),
+            Atom => self,
         }
 
-        Primitive -> Instr {
-            '<' => Instr::Left,
-            '>' => Instr::Right,
-            '+' => Instr::Incr,
-            '-' => Instr::Decr,
-            ',' => Instr::Read,
-            '.' => Instr::Write,
-            '[' Primitive+ ']' => Instr::Loop(self)
+        #[label("an identifier, integer, or parenthesized expression")]
+        Atom -> Expr<'src> {
+            Token::Name(name) => Expr::Name(name),
+            Token::Number(digits) =>? digits.parse::<u32>().map(Expr::Number),
+            '(' Sum ')' => self,
         }
     }
 }
 
 fn main() {
-    let parser = parse::Brainfuck::default();
-    let src = "--[>--->->->++>-<<<<<-------]>--.>---------.>--..+++.>----.>+++++++++.<<.+++.------.<-.>>+";
-    let instrs = parser.parse(src).unwrap();
-    println!("{:?}", instrs);
+    let parser = grammar::Config::default();
+    let source = "base = 2; total = base + 3 + 4";
+    println!("{:#?}", parser.parse(source).unwrap());
+
+    let incomplete = "total = base + ";
+    let error = parser.parse(incomplete).unwrap_err();
+    println!("{}", error.diagnostic().render(incomplete));
 }
 ```
+
+Run the [configuration example](parse-it/examples/config.rs) with
+`cargo run -p parse-it --example config`. The [JSON example](parse-it/examples/json.rs)
+checks a complete data format against JSONTestSuite. The [Lua 5.4 example](parse-it/examples/lua.rs)
+shows a larger grammar split across files. [Examples and validation](docs/src/guide/validation.md).
 
 `ParseIt::parse` checks the complete token stream. Use `parse_prefix` to
 match a prefix and get both the result and the consumed byte range.

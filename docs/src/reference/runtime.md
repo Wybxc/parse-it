@@ -1,6 +1,17 @@
 # Runtime API reference
 
-This chapter summarizes the public Rust interfaces used with generated grammars. For exact signatures of all fields and helpers, the source and rustdoc are authoritative at the book's revision. `ParseIt`, `LexIt`, and `parse_it!` are the main interfaces; `ParseEntry` is the shared execution protocol for advanced callers.
+This chapter summarizes the public Rust interfaces for Parse It 0.4. [Rust API documentation](https://docs.rs/parse-it/0.4.0).
+
+## Compatibility in 0.4
+
+| Interface | Scope |
+| --- | --- |
+| `parse_it!`, `ParseIt`, `LexIt` | Main DSL and Rust interfaces for generated or handwritten lexers and parsers |
+| `parser::ParseEntry` | Advanced protocol for executing a generated public rule on an existing input session |
+| `ParserState`, `ParseInput`, `LexerInput` | Supported handwritten input and extension APIs |
+| `SyntaxTree`, `GreenNode` | Lossless structure, traversal, positions, and diagnostics. Internal layout and pointer identity may change. |
+| `SyntaxSession`, `defer_actions` | Experimental in 0.4. Reuse eligibility, counters, and deferred construction strategy may change. |
+| `GroupMemo`, `DerivationArena`, other doc-hidden helpers | Internal protocol shared by the proc macro and generated code. Depend on the main `parse-it` crate. |
 
 ## Entry methods
 
@@ -56,7 +67,7 @@ assert!(rule.check_input(&input, (2,)).is_err());
 assert_eq!(input.offset(), 0);
 ```
 
-See [entry.rs](https://github.com/Wybxc/parse-it/blob/dc8f25f/parse-it/src/entry.rs) for the full trait.
+See the trait documentation for full signatures. [ParseEntry](https://docs.rs/parse-it/0.4.0/parse_it/parser/trait.ParseEntry.html).
 
 ## Input positions and handwritten parsers
 
@@ -133,4 +144,4 @@ The consumed range covers accepted events. The inspected range can extend farthe
 
 `replaced` is a half-open UTF-8 byte range in the old source. An invalid edit returns `SyntaxEditError::InvalidEdit` and leaves session history intact. A `reparse_with` callback returning a tree for a different source produces `SyntaxEditError::SourceMismatch`.
 
-Rule replay requires a replayable lexer and a successful strict recognition result from an eligible nonrecursive rule without parameters. With `CharLexer`, a rule that started in the unchanged suffix can also reuse its result with relocated bytes, event ranges and diagnostics. Generated lexers retain prefix reuse. Generated rules with effectful recognition or a runtime environment, and parser modules with debugging enabled or optimization disabled, use normal rule evaluation. Parameterized and managed entries can use `reparse_with` with a closure. See [Updating a syntax tree after an edit](../guide/syntax-edits.md).
+The experimental `SyntaxSession` guarantees the same syntax and diagnostics as a fresh evaluation for a valid edit under the documented lexer contract. Reuse counts and speed depend on the grammar and edit. Rule replay requires a replayable lexer and a successful strict recognition result from an eligible nonrecursive rule without parameters. With `CharLexer`, a rule that started in the unchanged suffix can also reuse its result with relocated bytes, event ranges and diagnostics. Generated lexers retain prefix reuse. Generated rules with effectful recognition or a runtime environment, and parser modules with debugging enabled or optimization disabled, use normal rule evaluation. Parameterized and managed entries can use `reparse_with` with a closure. See [Updating a syntax tree after an edit](../guide/syntax-edits.md).

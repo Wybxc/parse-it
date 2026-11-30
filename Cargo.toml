@@ -3,9 +3,18 @@ resolver = "2"
 members = ["parse-it", "parse-it-macros", "parse-it-codegen"]
 
 [workspace.package]
+version = "0.4.0"
+edition = "2021"
 rust-version = "1.87"
+license = "Apache-2.0"
+repository = "https://github.com/Wybxc/parse-it"
+readme = "README.md"
+keywords = ["parser", "grammar", "lexer", "peg", "proc-macro"]
+categories = ["parsing", "development-tools::procedural-macro-helpers"]
 
 [workspace.dependencies]
+parse-it-codegen = { version = "=0.4.0", path = "parse-it-codegen" }
+parse-it-macros = { version = "=0.4.0", path = "parse-it-macros" }
 proc-macro2 = "1.0.93"
 quote = "1.0.38"
 syn = { version = "2.0.98", features = ["full", "extra-traits", "visit", "visit-mut"] }

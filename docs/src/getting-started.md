@@ -13,13 +13,11 @@ cargo new parse-it-demo
 cd parse-it-demo
 ```
 
-For this development edition of the book, add the following dependency to the existing `[dependencies]` section of `Cargo.toml`:
+Install Parse It from crates.io. Rust imports use the crate name `parse_it`.
 
-```toml
-parse-it = { git = "https://github.com/Wybxc/parse-it.git", rev = "dc8f25f266ccbce454370622ee744d314dd5fc24" }
+```sh
+cargo add parse-it
 ```
-
-The hyphen in the package name becomes an underscore in Rust imports: `parse_it`. The pinned revision keeps the examples aligned with the documentation even as the development branch changes.
 
 ## Match one character
 

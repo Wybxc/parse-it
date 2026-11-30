@@ -1,13 +1,18 @@
 [package]
 name = "parse-it-macros"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
-license = "Apache-2.0"
-description = "A user-friendly, opinionated parser generator for Rust."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Procedural macro implementation for the Parse It parser and lexer generator."
+documentation = "https://docs.rs/parse-it-macros/0.4.0"
 
 [dependencies]
-parse-it-codegen = { version = "0.4.0", path = "../parse-it-codegen" }
+parse-it-codegen.workspace = true
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }

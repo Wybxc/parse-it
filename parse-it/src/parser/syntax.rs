@@ -53,6 +53,9 @@ pub enum SyntaxElement {
 }
 
 /// An immutable node in the lossless tree, positioned in a particular source.
+/// Traverse through [Self::children] and compare reuse with
+/// [Self::shares_structure_with]. The storage layout and pointer identity
+/// are implementation details.
 pub struct GreenNode {
     kind: &'static str,
     children: NodeChildren,

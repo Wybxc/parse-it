@@ -1,5 +1,7 @@
 mod fragments;
 mod modules;
+#[cfg(test)]
+mod mutation_tests;
 
 use std::{path::Path, rc::Rc};
 

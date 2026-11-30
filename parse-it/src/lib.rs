@@ -88,7 +88,7 @@ pub trait LexIt {
     /// The token type, which may borrow from the source.
     type Token<'src>;
 
-    /// Whether syntax sessions can replay this lexer's input-derived decisions.
+    /// Whether experimental syntax sessions can replay this lexer's input-derived decisions.
     ///
     /// This requires repeatable tokens and effects when scanning the same prefix
     /// in a fresh lexer. Source reads must go through the input API. Borrowing

@@ -1,12 +1,16 @@
 # Migrating from 0.3 to 0.4
 
-This guide is for an existing 0.3 project. If you are starting a new project, follow [Your first parser](../getting-started.md) instead. The 0.4 development line changes a few defaults deliberately: complete parsing is safer, captures compose predictably, and values can borrow from the original source.
+This guide is for an existing 0.3 project. If you are starting a new project, follow [Your first parser](../getting-started.md) instead. Parse It 0.4 uses complete parsing by default, defines flat capture shapes, and supports values borrowed from the original source.
 
-Before updating, keep a copy of your existing tests. In particular, test valid inputs, valid prefixes with invalid tails, whitespace, Unicode, and malformed inputs that used to be accepted. Update the dependency to the development revision specified in the introduction and use Rust 1.87 or later.
+Before updating, keep a copy of your existing tests. In particular, test valid inputs, valid prefixes with invalid tails, whitespace, Unicode, and malformed inputs that used to be accepted. Use Rust 1.87 or later and update the dependency.
+
+```sh
+cargo add parse-it@0.4
+```
 
 ## 1. Decide whether you mean a whole input or a prefix
 
-In 0.3, `parse` could succeed after consuming only a prefix. In 0.4 it checks the complete token stream. `parse_complete` still works as an alias. If you deliberately accept a prefix, migrate that call explicitly.
+In 0.3, `parse` could succeed after consuming only a prefix. In 0.4 it checks the complete token stream. 0.4 also provides `parse_complete` as an alias. If you deliberately accept a prefix, migrate that call explicitly.
 
 ```rust
 use parse_it::{parse_it, ParseIt, Span};
@@ -57,7 +61,7 @@ fn main() {
 
 For a handwritten `ParseIt` implementation, replace `type Output = T` with `type Output<'src> = T` (or a lifetime-dependent type) and update `parse_stream` accordingly.
 
-The parser now buffers tokens. Terminal patterns extract values from borrowed tokens, so `Copy` fields such as source references work without cloning. For an owned value that needs conversion, implement `parse_it::lexer::TryConvert<T>` on the token and use `<T>` explicitly. Ordinary AST rules no longer have a blanket `Clone` bound; eager seed-growing left-recursive rules use cloneable outputs. The [effects chapter](../semantics/effects.md) describes the opt-in derivation path for move-only values.
+The parser now buffers tokens. Terminal patterns extract values from borrowed tokens, so `Copy` fields such as source references work without cloning. For an owned value that needs conversion, implement `parse_it::lexer::TryConvert<T>` on the token and use `<T>` explicitly. The conversion still takes `&self`. A handwritten closure passed to `ParserState::parse_with` now receives a borrowed token and leaves the input position unchanged on mismatch. A parser checkpoint is now a `Checkpoint` tied to its session. Change a handwritten `memorize` table to `Memo<Checkpoint, T>`. Ordinary AST rules no longer have a blanket `Clone` bound; eager seed-growing left-recursive rules use cloneable outputs. The [effects chapter](../semantics/effects.md) describes the opt-in derivation path for move-only values.
 
 ## 4. Update handwritten lexers
 
@@ -94,6 +98,6 @@ describes the shared parser protocol for generated rules.
 
 ## 7. Choose the new execution modes deliberately
 
-`check` can skip AST construction. `parse_syntax` produces a lossless tree. Neither is a substitute for a required semantic side effect. Use predicates, fallible actions, and RecognitionState for decisions that determine acceptance. Use a transactional construction state for managed effects, with the policy that matches your application.
+`check` can skip AST construction. `parse_syntax` produces a lossless tree. Use `parse` to request the output and its ordinary construction actions. Use predicates, fallible actions, and RecognitionState for decisions that determine acceptance. Use a transactional construction state for managed effects, with the policy that matches your application.
 
-Use `#[parse_it(optimize = false)]` as a diagnostic comparison when you suspect a generated optimization is affecting behavior. It disables automatic literal dispatch and memoization, not every essential parsing algorithm.
+Use `#[parse_it(optimize = false)]` as a diagnostic comparison when you suspect a generated optimization is affecting behavior. It disables automatic literal dispatch, memoization, and syntax rule replay. Required parsing algorithms such as seed growth still run.

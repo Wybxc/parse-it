@@ -20,7 +20,9 @@ pub struct SyntaxReuse {
     pub parser_rules: usize,
 }
 
-/// An editor session that can reuse computations before a source edit.
+/// An editor session that can reuse computations across source edits.
+///
+/// Experimental in 0.4. Reuse eligibility and statistics may change.
 ///
 /// Generated ordinary parsers record strict rule results when their
 /// recognition effects allow replay. With [crate::CharLexer], an unchanged

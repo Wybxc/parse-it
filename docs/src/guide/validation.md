@@ -7,11 +7,12 @@ The examples are useful both for learning the API and for testing whether the ge
 If you have cloned the repository, run an example from the workspace root:
 
 ```sh
-cargo run -p parse-it --example calc
+cargo run -p parse-it --example config
 ```
 
 | Example | Start here if you want to learn... |
 | --- | --- |
+| `config` | A generated lexer, a borrowing AST, left-associative expressions and labeled diagnostics |
 | `brainfuck` | Simple recursive grammar, captures and repetitions |
 | `calc` | Direct left recursion and operator precedence |
 | `lexing` | Lexer rules, rule inclusion and a nested lexer |
@@ -23,7 +24,7 @@ cargo run -p parse-it --example calc
 | `c_declarations` | A C subset with recognition state and declarators |
 | `language` | Borrowed ASTs, fragments, recovery, check and CST |
 
-The [examples directory](https://github.com/Wybxc/parse-it/tree/dc8f25f/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
+The [examples directory](https://github.com/Wybxc/parse-it/tree/parse-it-v0.4.0/parse-it/examples) contains the full programs. Read the scope comment and tests for each. The JSON example implements a whole format. The Lua example covers the Lua 5.4 source grammar. The other examples document their particular subsets.
 
 ## Contributor checks
 
@@ -40,7 +41,7 @@ The first two commands check style and lints. The third runs unit and integratio
 
 ## Why compare implementations?
 
-A parser optimization is intended to change execution cost, not grammar meaning. The codegen tests therefore include a Core Grammar interpreter and an independent recognition model that generates small DSL programs. They compare generated Rust with reference behavior and compare optimized and unoptimized variants. These tests exercise consumed positions, output, diagnostics, and recognition. A second set generates equivalent grammars using sequence associativity, capture erasure, type annotations, and left distribution without cut. Tests compare complete observations where rule and choice boundaries are unchanged. For left distribution they compare recognition, values, and consumed positions. The downstream build also instantiates a template from a separate Cargo crate.
+A parser optimization is intended to change execution cost, not grammar meaning. The codegen tests therefore include a Core Grammar interpreter and an independent recognition model that generates small DSL programs. They compare generated Rust with reference behavior and compare optimized and unoptimized variants. These tests exercise consumed positions, output, diagnostics, and recognition. A second set generates equivalent grammars using sequence associativity, capture erasure, type annotations, and left distribution without cut. Tests compare complete observations where rule and choice boundaries are unchanged. For left distribution they compare recognition, values, and consumed positions. The downstream build also instantiates a template from a separate Cargo crate. A fixed seed mutates parser and lexer DSL tokens 1,536 times and checks that rejected grammars yield compiler diagnostics.
 
 The Rust-like language example mutates valid and invalid UTF-8 source. It compares strict parsing, checking, recovery, syntax trees, reconstructed source, diagnostic spans, and edited trees against fresh parsing. CI includes an additional grammar seed and 20,000 source mutations. To reproduce those checks:
 

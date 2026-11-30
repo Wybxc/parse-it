@@ -1,10 +1,15 @@
-//! Memoization for recursive grammar rules.
+//! Memoization for handwritten recursive grammar rules.
+//!
+//! `Memo`, `memorize`, and `left_rec` are supported extension APIs. The
+//! doc-hidden tables and derivation types are part of the generated-code protocol.
 
 mod derivation;
 mod group;
 
+#[doc(hidden)]
 pub use self::derivation::{Derivation, DerivationArena};
 
+#[doc(hidden)]
 pub use self::group::{GroupMemo, RecursionGroup};
 
 use std::{

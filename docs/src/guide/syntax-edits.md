@@ -2,6 +2,8 @@
 
 An editor rarely receives a complete, valid source file only once. Users insert characters, delete tokens, and temporarily leave expressions unfinished. A parser for an editor should preserve source text and useful references across such changes.
 
+Lossless syntax trees are supported in 0.4. `SyntaxSession` is experimental. Its observable tree and diagnostics follow fresh parsing under the documented lexer contract. How much of an earlier computation it reuses depends on the grammar and the edit.
+
 ## What a syntax tree keeps
 
 `parse_syntax` returns a lossless concrete syntax tree rather than the AST constructed by ordinary semantic actions. Successful rule invocations form nodes. Leaves describe tokens, skipped trivia, virtual tokens, discarded text, and synthetic repair tokens. Diagnostics explain errors. Even if parsing cannot finish, the tree retains the unparsed tail.

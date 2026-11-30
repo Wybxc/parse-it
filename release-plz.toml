@@ -1,4 +1,6 @@
 [workspace]
+# Publish only after the Release PR is merged.
+release_always = false
 # disable the changelog for all packages
 changelog_update = false
 
@@ -7,4 +9,4 @@ changelog_update = false
 name = "parse-it"
 changelog_update = true
 changelog_path = "./CHANGELOG.md"
-changelog_include = ["parse_it_codegen", "parse_it_macros"]
+changelog_include = ["parse-it-codegen", "parse-it-macros"]

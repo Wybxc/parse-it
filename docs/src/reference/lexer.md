@@ -33,7 +33,7 @@ The default selector chooses the greatest matched byte length and, among ties, t
 
 A lexer can declare parameters for sublexer use. The named-inclusion form and the explicit call form are different: inclusion contributes rules to the selecting lexer; a call starts a nested invocation after a rule has matched. Included lexers cannot require arguments. Recursive inclusion is rejected. A nested lexer has its own selector and uses the caller's source cursor; an unfinished nested token can report an EOF error. When composing lexers, keep the distinction between the current matched text and the full returned token span.
 
-For a tested example of a quoted string and nested lexer, consult [lexing.rs](https://github.com/Wybxc/parse-it/blob/dc8f25f/parse-it/examples/lexing.rs).
+For a tested example of a quoted string and nested lexer, consult [lexing.rs](https://github.com/Wybxc/parse-it/blob/parse-it-v0.4.0/parse-it/examples/lexing.rs).
 
 ## The `LexIt` interface
 

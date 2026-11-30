@@ -11,6 +11,7 @@ jobs:
   test:
     name: Rust ${{ matrix.toolchain }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +88,7 @@ jobs:
           mkdir "$guide_crate/src"
           cp Cargo.lock "$guide_crate/"
           cp -R docs/src "$guide_crate/book"
+          cp README.md "$guide_crate/book/README.md"
           cat > "$guide_crate/Cargo.toml" <<MANIFEST
           [package]
           name = "parse-it-guide-tests"
@@ -107,3 +109,34 @@ jobs:
                   source.write(f'#[doc = include_str!("../{path}")]\npub mod chapter_{index} {{}}\n')
           DOCS
           cargo test --offline --manifest-path "$guide_crate/Cargo.toml" --doc
+
+  portable:
+    name: Core tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the workspace
+        run: cargo build --locked --workspace
+      - name: Test the core runtime and downstream macro expansion
+        run: cargo test --locked --workspace --lib --tests
+
+  packages:
+    name: Release archives and unlocked Rust 1.87 consumers
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.87.0
+        run: rustup toolchain install 1.87.0 --profile minimal
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify packages and their downstream build
+        run: python3 ci/check-packages.py
